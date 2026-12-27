@@ -9,7 +9,9 @@ A 3D falling-sand sandbox and real-time strategy game built with Delphi (FMX), S
       
 <img height="500" alt="Unbenannt" src="https://github.com/user-attachments/assets/1c745e46-eeed-4611-8dba-b7f71110c4c4" />
 
-Sample Video: https://youtu.be/YC0kA5TJYKI   
+Sample Videos:  
+v0.6: https://youtu.be/9XfNDzpTM_0  
+v0.4: https://youtu.be/YC0kA5TJYKI     
 
 ## Features
 
