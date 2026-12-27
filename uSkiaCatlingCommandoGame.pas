@@ -1,5 +1,5 @@
 {*******************************************************************************
-  uSkiaCatlingCommandoGame v0.5 (Sandbox Battle Logic - pure simulation, no GL / Skia)
+  uSkiaCatlingCommandoGame v0.6 (Sandbox Battle Logic - pure simulation, no GL / Skia)
 ********************************************************************************
   Gameplay layer for the uSkiaCatlingCommando3D voxel sandbox
   ("Catling Command"):

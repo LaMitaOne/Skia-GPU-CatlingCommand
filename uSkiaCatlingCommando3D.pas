@@ -1,5 +1,5 @@
 {*******************************************************************************
-  TSkiaCatlingCommando3D v0.5 (Skia4Delphi + OpenGL 4.3 Compute Shader Hybrid)
+  TSkiaCatlingCommando3D v0.6 (Skia4Delphi + OpenGL 4.3 Compute Shader Hybrid)
 ********************************************************************************
 
   Real-time 3D voxel falling-sand RTS ("Catling Command") rendered inside an

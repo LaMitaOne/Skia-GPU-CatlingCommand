@@ -1,5 +1,5 @@
 {*******************************************************************************
-  uSkiaCatlingCommando3DShaders v0.5 (GLSL 4.30 compute shader sources)
+  uSkiaCatlingCommando3DShaders v0.6 (GLSL 4.30 compute shader sources)
 ********************************************************************************
   Pure GLSL source provider for TSkiaCatlingCommando3D
   (uSkiaCatlingCommando3D.pas). Every shader is returned by a function
