@@ -1,4 +1,4 @@
-# Skia GPU Catling Command v0.5
+# Skia GPU Catling Command v0.6
 
 A 3D falling-sand sandbox and real-time strategy game built with Delphi (FMX), Skia4Delphi, and OpenGL 4.3 compute shaders. Command **Catlings**, **Tanks**, and **Helicopters** across a destructible desert voxel battlefield, jump straight into any unit with direct control, or just mess around with sand, water, lava, acid, oil, wood, and explosives.
             
@@ -61,7 +61,38 @@ Open the included project files in Delphi (Win64, FMX with Skia4Delphi) or launc
 MIT
 
 
-latest Updates:
+latest Updates:  
+
+## v0.6
+
+### Gameplay & Units
+- Units automatically target and fire on the opposing rocket silo when in weapon range.
+- All units (tanks, Catlings, helicopters) now have 4x higher durability.
+- Tanks route around deep water and prefer dry ground, roads, and bridges over shallow crossings; Catlings swim across water when needed.
+- Tanks navigate slopes and ramps more smoothly and slide along steep edges instead of getting caught.
+- Building overhead structures such as wood roofs no longer teleports ground units onto the roof.
+- Walls and dams take lasting damage from artillery, tank shells, and rockets while remaining tougher than wood and soil.
+- Unsupported wood and wall overhangs collapse as debris after explosions.
+- Enemy Catlings are styled as Mouselings with rounded ears, a tapered snout, and a long trailing tail.
+
+### World, Weather & Visuals
+- Terrain generation blends calm plains, lakes, meandering rivers, distinct hills, and wider base-to-base roads.
+- Added physical snow (`mtSnow`) that settles on terrain and roofs and melts near fire, lava, blasts, or warm midday sun.
+- Replaced the 2D rain and snow overlay with physical open-sky precipitation rendered as visible falling droplets and snow powder.
+- Clouds remain at a fixed world altitude independent of terrain changes below.
+- Trees support local hit damage: canopy hits shed and ignite foliage, while trunk hits sever the upper tree into falling wood.
+- Varied unclipped SDF tree silhouettes (broadleaf, conifer, umbrella) with leafy bump detail and natural foliage palettes.
+- Tank shells and mortar rounds leave colored flight trails matching the selected payload type.
+- Unit headlights cast clearer forward beams in daylight and weather.
+- Water surfaces retain blue color and reflections across distance without washing into the sky gradient.
+
+### UI & Audio
+- Select tool is active on startup.
+- Added a `Unit Control` group header above the spawn buttons that switches directly to the Select tool.
+- Renamed the `Reset` button to `Reset Level`.
+- Added an FPS cap selector (`30`, `45`, `60`, `90`, `120`, `240`) in the `Settings` tab.
+- Added basic sound-effect playback for unit spawns and tree/Catling crushes.
+
 
 ## v0.5
 
@@ -94,6 +125,15 @@ latest Updates:
 - Added `RenderStyle` selector (`Voxel`, `Brick` with top-face studs and plastic specular, and `Toon` cel-shading with ink outlines)
 - Lowered minimap opacity so terrain reads clearly underneath
 - Added `4x4x4` brick occupancy skipping, dirty-brick wake tracking, compact local AO taps, and `0.75x` dynamic render scaling strictly during active camera movement
+
+
+----
+
+Includes:
+- **Royalty free audios from** (https://www.pavsmusic.com/free-sound-pack-kits/      
+- **[Skia CustomThreadedBase](https://github.com/LaMitaOne/SkiaCustomThreadedBase)**  
+- **[MiniAudio for Delphi (3D Spatial Audio, MP3/WAV/FLAC & DSP)](https://github.com/LaMitaOne/MiniAudio4Delphi)**       
+- **[TinySoundFont for Delphi](https://github.com/LaMitaOne/TinySoundFont4Delphi)**     
 
 
 ----
