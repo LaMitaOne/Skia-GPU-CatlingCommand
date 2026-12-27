@@ -4,8 +4,7 @@ A 3D falling-sand sandbox and real-time strategy game built with Delphi (FMX), S
             
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LaMitaOne/Skia-GPU-CatlingCommando)    
       
-
-<img height="500" alt="download" src="https://github.com/user-attachments/assets/b7370e72-9136-4e64-80a5-a8062f64877d" />
+<img height="500" alt="Unbenannt" src="https://github.com/user-attachments/assets/1c745e46-eeed-4611-8dba-b7f71110c4c4" />
 
 Sample Video: https://youtu.be/YC0kA5TJYKI   
 
@@ -93,6 +92,7 @@ latest Updates:
 - Added an FPS cap selector (`30`, `45`, `60`, `90`, `120`, `240`) in the `Settings` tab.
 - Added basic sound-effect playback for unit spawns and tree/Catling crushes.
 
+<img height="500" alt="download" src="https://github.com/user-attachments/assets/b7370e72-9136-4e64-80a5-a8062f64877d" />
 
 ## v0.5
 
