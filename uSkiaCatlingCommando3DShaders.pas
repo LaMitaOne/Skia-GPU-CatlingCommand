@@ -677,12 +677,16 @@ begin
   Result := Result + '  // Power falls off linearly towards the rim (2D formula)'#10;
   Result := Result + '  int power = int(float(force) - dist * float(force) / (rad + 1.0));'#10;
   Result := Result + '  if (power <= 0) return;'#10;
-  Result := Result + '  // Explosives chain-detonate instead of burning'#10;
+  Result := Result + '  // Bottom floor bed (p.y <= 2, matches SRC_COMMANDS) never blasts open'#10;
+  Result := Result + '  if (p.y <= 2 && mat == MAT_SOIL) return;'#10;
+  Result := Result + '  // Explosives chain-detonate and consume themselves'#10;
   Result := Result + '  if (mat == MAT_NITRO || mat == MAT_POWDER) {'#10;
   Result := Result + '    if (!queued) {'#10;
   Result := Result + '      queueBlast(voxIndex(p), mat == MAT_NITRO ? 20u : 12u, mat == MAT_NITRO ? 15u : 8u);'#10;
   Result := Result + '      queued = true;'#10;
   Result := Result + '    }'#10;
+  Result := Result + '    cur = makeVox(MAT_FIRE, rndSeed);'#10;
+  Result := Result + '    mat = MAT_FIRE;'#10;
   Result := Result + '    return;'#10;
   Result := Result + '  }'#10;
   Result := Result + '  // The blast centre turns into fire (2D: SetCell(X, Y, mtFire)); solids resist.'#10;
@@ -710,7 +714,8 @@ begin
   Result := Result + '  // Solids take integrity damage and burst once their HP is gone'#10;
   Result := Result + '  // (wall / wood / plant / ice; unit armor was handled above)'#10;
   Result := Result + '  if (isSolidMat(mat)) {'#10;
-  Result := Result + '    int integ = int(voxInteg(cur)) - power;'#10;
+  Result := Result + '    int dmg = (mat == MAT_SOIL) ? max(power / 2, 1) : power;'#10;
+  Result := Result + '    int integ = int(voxInteg(cur)) - dmg;'#10;
   Result := Result + '    if (integ <= 0) {'#10;
   Result := Result + '      cur = packVox(MAT_EMPTY, 0u, 0u, 0u, 0u);'#10;
   Result := Result + '      mat = MAT_EMPTY;'#10;
@@ -725,6 +730,7 @@ begin
   Result := Result + '    cur = setVoxVel(cur, min(nv, 127u));'#10;
   Result := Result + '  }'#10;
   Result := Result + '}'#10;
+
   Result := Result + ''#10;
   Result := Result + 'void main() {'#10;
   Result := Result + '  ivec3 p = ivec3(gl_GlobalInvocationID);'#10;

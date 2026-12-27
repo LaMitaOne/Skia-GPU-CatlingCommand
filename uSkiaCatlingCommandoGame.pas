@@ -3,7 +3,6 @@
 ********************************************************************************
   Gameplay layer for the uSkiaCatlingCommando3D voxel sandbox
   ("Catling Command"):
-
     - TSbxUnit: standard unit types (Catling / sukSoldier, Tank / sukTank,
       Heli / sukHeli) stored in ONE shared unit list. Ground units keep
       compact destructible footprints: a catling is 2x1x1, a tank 10 voxels
@@ -49,14 +48,12 @@
       ("Only Build" disables AI and enemy fire completely). MAT_STEAM (id
       12) never counts as ground: tanks ignore it completely and catlings
       feel at most <= 0.05 voxels/tick lateral drift.
-
   The host (uSkiaCatlingCommando3D) calls, once per fixed tick (25 Hz):
   SetWorld / SetHeightmap / SetSurfaceMap / Update(Dt, HeliInput,
   ControlInput) and drains the produced Blasts, Walls, DugCells and
   StampClears/StampWrites into the GPU command pipeline. All simulation
   state is owned by the worker thread; the host submits user intents via
   locked pending flags.
-
   Author:  Lara Miriam Tamy Reschke
   License: MIT
 *******************************************************************************}
@@ -112,7 +109,6 @@ const
     the maximum of 48 player + 8 enemy units. }
   SBX_MAX_PLAYER_UNITS = 48;
   SBX_MAX_ENEMY_UNITS = 8;
-
   { Compact unit clusters: a tank is exactly 10 voxels (a FULL 2x3 bottom
     tub of 6 voxels + the 2x2 turret centred on top), a catling exactly
     2 voxels (a flat 2x1x1 silhouette lying lengthwise at ground level).
@@ -184,7 +180,6 @@ const
     seconds after the shot, so the shell cleanly leaves the launcher area
     (it starts clearly above the terrain, see FireArc). }
   SBX_MORTAR_GRACE = 0.15;
-
   { The ROCKET SILO is a single destructible ANCHOR voxel (mtWall, built by
     the host in BuildPresetCommands) sitting directly on the flat floor at
     (SiloX, BaseH + SBX_SILO_ANCHOR_DY, SiloZ). The silo stays operational
@@ -200,7 +195,6 @@ const
     visible for this long (seconds, counted down with the frame Dt by the
     game layer and uploaded to the render pass). }
   SBX_LASER_TIME = 0.18;
-
   { TRACK MARKS. Ground units moving faster than SBX_TRACK_MIN_SPEED drop
     an oriented streak every ~SBX_TRACK_DROP_DIST voxels; the records live
     in a ring buffer of SBX_TRACK_MAX entries and age out after
@@ -210,19 +204,16 @@ const
   SBX_TRACK_MAX_AGE = 18.0;
   SBX_TRACK_MIN_SPEED = 0.25;
   SBX_TRACK_DROP_DIST = 1.4;
-
   { FLAT GROUND DUST PUFFS - short warm sand veils (ring buffer,
     SBX_DUST_MAX entries) behind rolling tanks, at catling dig steps and at
     mortar impacts. Visual only: they never affect the heightmap,
     pathfinding or unit weights. }
   SBX_DUST_MAX = 32;
-
   { Steam weight principle (see header): tanks ignore steam completely, a
     catling feels at most this tiny sideways breath per tick - never a
     permanent lift off the ground. The heightmap never reports steam as
     ground anyway (the shader excludes gases), so this is pure flavour. }
   SBX_STEAM_CATLING_NUDGE = 0.05;
-
   { SHORT-LIVED RADIAL FLASHES - a fixed pool of up to 8 active point
     flashes (explosions, shots, burning wrecks) rendered by SRC_RENDER as
     quadratic-attenuated light. Intensity decays by this factor per 25 Hz
@@ -230,7 +221,6 @@ const
   SBX_FLASH_MAX = 8;
   SBX_FLASH_DECAY = 0.78;
   SBX_FLASH_MIN = 0.02;
-
   { TERRAIN SLOPE ALIGNMENT - ground units sample the heights this far
     ahead / behind / left / right along the heading, clamp the derived
     pitch / roll to this bound (radians) and ease toward the target. }
@@ -241,7 +231,6 @@ const
     angle up to this factor; a step higher than SBX_MAX_STEP is a cliff
     and blocks the move outright. }
   SBX_SLOPE_SPEED_MIN = 0.72;
-
   { HYBRID SDF TREE CANOPIES - the host mirrors every planted trunk anchor
     into the tree record list; soft crowns render above intact trunks. A
     tank driving over the anchor clears the record. }
@@ -255,21 +244,20 @@ type
   TSbxUnitKind = (sukTank, sukSoldier, sukHeli);
 
   TSbxProjKind = (pkMortar, pkRocket, pkShell, pkEnemyShell);
-
   { Catling animation state for the 3D SDF renderer (evalCatlingSDF reads
     this via the unit render buffer; the pure game layer only owns the
     value). 0 = idle/move, 1 = dig, 2 = shoot, 3 = freak-out, 4 = vomit. }
+
   TSbxCatState = (csIdle = 0, csDig = 1, csShoot = 2, csFreakOut = 3, csVomit = 4);
-
   { Castle core module kinds (one of each per field half, see SetArenaGround). }
-  TSbxModuleKind = (smkMortar, smkRamp, smkPad);
 
+  TSbxModuleKind = (smkMortar, smkRamp, smkPad);
   { CPU-side explosion request handed to the DETONATE pass of the shader. }
+
   TSBXBlast = record
     VX, VY, VZ: Integer;   // blast centre (voxel coords)
     Radius, Force: Integer;
   end;
-
   { One unit-voxel stamp, written by the SRC_UNITS compute pass. The flags
     are encoded by the host into a single uint (bit layout in SRC_UNITS):
       Mat        - SBX_MAT_* id (clear records: 0 = plain armor clear)
@@ -277,6 +265,7 @@ type
       Payload    - material balls also displace liquids and gases
       ClusterID  - T-1000 wreck lineage id 0..31 (armor + debris)
       DebrisClear- clear mode: remove ID-tagged wreck debris at this cell }
+
   TSBXStamp = record
     X, Y, Z: Integer;      // absolute grid cell
     Mat: Integer;           // SBX_MAT_* id
@@ -285,30 +274,30 @@ type
     ClusterID: Integer;     // wreck cluster lineage id 0..31
     DebrisClear: Boolean;   // clear phase: remove wreck debris of ClusterID
   end;
-
     { Estimated resting place of one far-flung wreck voxel (loose part). The
       voxel itself lives in the GPU grid; this record only marks the pickup
       target for a damaged tank driving back into the collection radius. }
+
   TSbxLoosePart = record
     X, Z: Single;          // estimated resting position (voxel coords)
     Y: Integer;            // estimated resting height (voxel coords)
   end;
-
   { One short-lived CPU-side steam puff marker (weight principle). Puffs are
     registered when OUR OWN water charge flashes on hot ground (the only
     steam event the pure game layer can know about - the shader creates the
     real voxels). A live puff never carries a unit: it only applies the tiny
     catling breath of SBX_STEAM_CATLING_NUDGE; tanks ignore it completely.
     Life mirrors the shader tuning (24u at -2u per tick = 12 ticks). }
+
   TSbxSteamPuff = record
     X, Z: Single;          // puff centre (voxel coords)
     Life: Single;          // seconds left on the marker
   end;
-
   { Wreck field of one exploded tank: the reform site of a T-1000 cluster.
     While ReformT counts down the debris settles; then either enough
     same-id voxels are left near the site to form an emergency tank, or the
     field disbands and the scattered parts stay as inert voxels. }
+
   TSbxWreckField = class
   public
     ID: Integer;           // cluster lineage id 1..31
@@ -322,46 +311,46 @@ type
     constructor Create;
     destructor Destroy; override;
   end;
-
   { Enemy AI wall request -> host AddBoxCmd(mtWall). }
+
   TSBXWall = record
     X0, X1, Y0, Y1, Z0, Z1: Integer;
   end;
-
   { One dug-out cell of a catling 1:1 dig step. The host drains this list
     after Update and frees exactly these cells with an air paint command, so
     the game layer never needs grid read access. }
+
   TSBXDugCell = record
     X, Y, Z: Integer;
   end;
-
   { One oriented TRACK streak on the ground. XZ centre, heading (DirX /
     DirZ), streak width, age and lifetime - the host uploads the ring
     buffer into the FX SSBO and SRC_RENDER darkens MAT_SAND softly under
     the streaks. Pure render marker: no voxel of the grid is ever changed
     by it. }
+
   TSbxTrackMark = record
     X, Z, DirX, DirZ, Width, Age, MaxAge: Single;
   end;
-
   { One FLAT GROUND DUST PUFF (visual only) - a short warm sand veil behind
     a rolling tank, at a catling dig step or a mortar impact. Never affects
     the heightmap, pathfinding or unit weights. }
+
   TSbxDustPuff = record
     X, Y, Z, Radius, Age, MaxAge: Single;
   end;
-
   { One active point flash of the fixed 8-slot pool: position + radius
     (voxel units) and colour + intensity. The host uploads the live slots
     into uFlashPosRad / uFlashColInt every render frame. }
+
   TSBXFlash = record
     X, Y, Z, Radius: Single;      // posAndRadius (vec4)
     R, G, B, Intensity: Single;   // colorAndIntensity (vec4)
   end;
-
   { One hybrid SDF tree anchor: the trunk / anchor cells stay real voxels;
     the record feeds the soft SDF crown (radius, trunk height, sway phase,
     palm flag) while the anchor column still stands. }
+
   TSBXTree = record
     X, Y, Z: Single;              // anchor base (voxel units)
     CrownR: Single;               // crown radius (voxels)
@@ -369,10 +358,10 @@ type
     Phase: Single;                // wind sway phase offset
     Palm: Boolean;                // leaning palm crown
   end;
-
   { Live settings of the Settings tab (page 2 of the right-hand
     PageControl). The host owns the UI copy and applies the values to the
     camera input and the shader uniforms every frame. }
+
   TCommandSettings = record
     InvertMouseX: Boolean;        // flip the orbit drag X axis
     InvertMouseY: Boolean;        // flip the orbit drag Y axis
@@ -400,8 +389,8 @@ type
       tracer core and trail of the flight. }
     Payload: Integer;
   end;
-
   { heli record kept for the cockpit / minimap / respawn mirror. }
+
   TSbxHeli = record
     Alive: Boolean;
     HP, MaxHP: Integer;
@@ -413,7 +402,6 @@ type
     RocketSide: Integer;
   end;
 
-
   { Heli input state, filled by the host from the keyboard (worker thread);
     drives the FHeli respawn mirror (the unified direct control uses
     TSbxControlInput below). }
@@ -421,7 +409,6 @@ type
     Fwd, Back, TurnLeft, TurnRight, Up, Down: Boolean;
     ThrottleUp, ThrottleDown, FireRocket: Boolean;
   end;
-
   { Unified direct-control input: the host fills ONE of these per tick for
     whichever unit FControlledUnitIdx points at - catling, tank or heli.
     The per-kind meaning:
@@ -434,16 +421,17 @@ type
       Heli:    MoveFwd/Back/Left/Right = WASD fly, Up/Down = Q/E climb /
                descend (min SBX_HELI_MIN_TERRAIN over the terrain),
                Fire = board laser / rocket salve. }
+
   TSbxControlInput = record
     MoveFwd, MoveBack, MoveLeft, MoveRight: Boolean;
     Up, Down: Boolean;          // heli climb / descend, catling nudge
     TurretYaw: Single;          // tank: absolute turret angle (radians)
     Fire, Dig, Special: Boolean; // LMB / RMB-or-E / Q of the direct mode
   end;
-
   { A Tank, Catling or Heli as a destructible voxel cluster (the heli is a
     regular member of this class - kind sukHeli - and flies instead of
     walking A* paths). }
+
   TSbxUnit = class
   public
     Kind: TSbxUnitKind;
@@ -612,7 +600,7 @@ type
 
     { Resolved weather of the Settings tab (0 clear, 1 rain, 2 snow) - the
       sparse precipitation seeding of Update reads it. Set by the host. }
-    FWeather: Integer;
+      FWeather: Integer;
 
     FHeli: TSbxHeli;
     { Heli record kept for the cockpit / minimap (respawn state and
@@ -782,7 +770,6 @@ type
     function GetStampClearCount: Integer;
     function GetStampWrite(Index: Integer): TSBXStamp;
     function GetStampWriteCount: Integer;
-
 
     { T-1000 wreck reflow }
     function AllocClusterID: Integer;
@@ -954,7 +941,6 @@ type
   end;
 
 implementation
-
 { =============================================================================
   TSbxUnit
 ============================================================================= }
@@ -1045,9 +1031,7 @@ function TSbxUnit.LocalAt(LX, LY, LZ: Integer): Integer;
 begin
   Result := LX + FW * (LY + FH * LZ);
 end;
-
 { Builds the destructible voxel footprint mask (1 = alive).
-
   COMPACT CLUSTERS ("Catling Command" tuning):
     - Tank: exactly 10 voxels - a 2(x) x 2(y) x 3(z) box whose BOTTOM layer
       (LY = 0) is a full 2x3 tub (6 voxels) and whose top layer carries a
@@ -1055,6 +1039,7 @@ end;
     - Catling (sukSoldier): a FLAT, elongated 2 x 1 x 1 silhouette - FW = 2,
       FH = 1, FD = 1: two voxels lying lengthwise on the ground.
   Small masks also keep the stamp lists short (2 / 10 records per restamp). }
+
 procedure TSbxUnit.BuildShape;
 var
   LX, LY, LZ: Integer;
@@ -1149,7 +1134,6 @@ begin
   else
     Result := 'Catling';
 end;
-
 { =============================================================================
   TSbxWreckField
 ============================================================================= }
@@ -1173,7 +1157,6 @@ begin
   Loose.Free;
   inherited;
 end;
-
 { =============================================================================
   TSandboxGame
 ============================================================================= }
@@ -1303,12 +1286,12 @@ begin
   if FHeightValid then
     System.Move(Data[0], FHeight[0], Length(FHeight));
 end;
-
 { The host feeds the surface material id of every column's topmost solid
     voxel (the GPU writes it in SRC_HEIGHTMAP). The buried-tank check and
     the catling dig step classify bulk matter (sand / salt / gunpowder /
     wood) through it - the pure game layer has no direct grid read
     access. }
+
 procedure TSandboxGame.SetSurfaceMap(const Data: TBytes; Valid: Boolean);
 begin
   FSurfaceValid := Valid and (Length(Data) = FGridW * FGridZ);
@@ -1319,10 +1302,10 @@ begin
     System.Move(Data[0], FSurface[0], Length(FSurface));
   end;
 end;
-
 { Water bed map of every column: Y of the supporting solid cell below the
   water top (the GPU heightmap writes it in SRC_HEIGHTMAP). Feeds the A*
   water-depth rules of the ground units. Same layout as FHeight. }
+
 procedure TSandboxGame.SetBedMap(const Data: TBytes; Valid: Boolean);
 begin
   FBedValid := Valid and (Length(Data) = FGridW * FGridZ);
@@ -1333,10 +1316,8 @@ begin
     System.Move(Data[0], FBed[0], Length(FBed));
   end;
 end;
-
 { =============================================================================
   CASTLE CORE MODULES (mortar tower / tank ramp / heli pad per field half)
-
   The host builds the module SHAPES into the arena around the core positions
   computed here (ModuleCore is the single source of truth - both sides must
   agree on the exact core cell). A module stays functional while something
@@ -1359,11 +1340,11 @@ begin
   FSideBaseH[0] := FBaseH;
   FSideBaseH[1] := FBaseH;
 end;
-
 { Ground line of ONE half of the field. The dam arena raises the
   reservoir-side half onto its dry shoreline terrace (DamWaterY + 2), so
   that side's modules, silo and spawn gates follow the terrace top while
   the other half keeps the global arena line. }
+
 procedure TSandboxGame.SetSideGround(ASide: Integer; ABaseH: Integer);
 begin
   if (ASide < 0) or (ASide > 1) then
@@ -1430,7 +1411,6 @@ begin
     CY := SideBaseH(Side) + 3;     // top of the pad beacon pillar
   end;
 end;
-
 { Centre column of the ROCKET SILO of a side. The silo is a SINGLE
     destructible anchor voxel standing directly on the flat arena floor
     (ModulePos of smkMortar = base X, Z = D/6 - the single agreed position
@@ -1439,6 +1419,7 @@ end;
     see FireMortar / UpdateAI. The HOST stamps the mtWall anchor voxel at
     this position in BuildPresetCommands, the visible ring / hatch look is a
     pure render SDF (evalSiloSDF in uSkiaCatlingCommando3DShaders.pas). }
+
 function TSandboxGame.SiloPos(Side: Integer; out CX, CY, CZ: Integer): Boolean;
 begin
   Result := ModulePos(Side, smkMortar, CX, CZ) and (SideBaseH(Side) >= 1);
@@ -1446,7 +1427,6 @@ begin
     Exit;
   CY := SideBaseH(Side);
 end;
-
 { Operational state of the rocket silo. The WHOLE silo is one anchor
     voxel (mtWall at SiloX, BaseH + 1, SiloZ) - intact means exactly this
     cell is still wall: the column still reaches BaseH + 1 AND its surface
@@ -1454,6 +1434,7 @@ end;
     column, so blasting / shovelling the anchor away drops the column back
     to the sand floor). A destroyed silo locks the mortar of that side
     ("SILO LOST") until a Reset / new arena rebuilds the anchor. }
+
 function TSandboxGame.SiloIntact(Side: Integer): Boolean;
 var
   CX, CY, CZ: Integer;
@@ -1503,13 +1484,13 @@ begin
   // "attack the base" instead of a plain ground move.
   Result := (X >= EnemyBaseX - FGridW div 10) and (X < FGridW) and (Z >= (FGridZ div 2) - (FGridZ div 5)) and (Z <= (FGridZ div 2) + (FGridZ div 5));
 end;
-
 { "Only Build": a calm physics sandbox - the enemy army disappears without a
   wreck, every enemy projectile is stopped and the AI stays silent until the
   mode is switched off again. The player keeps all building tools.
   The actual removal runs inside the next Update: this method is called by
   the host right before Update, which clears the stamp lists first - a
   cleanup queued here directly would be thrown away unseen. }
+
 procedure TSandboxGame.SetOnlyBuild(Value: Boolean);
 begin
   if FOnlyBuild = Value then
@@ -1518,9 +1499,9 @@ begin
   if Value then
     FOnlyBuildCleanup := True; // executed at the top of the next Update
 end;
-
 { Stores the resolved weather (0 clear, 1 rain, 2 snow) for the precipitation
   seeding of Update. }
+
 procedure TSandboxGame.SetWeather(AWeather: Integer);
 begin
   FWeather := EnsureRange(AWeather, 0, 2);
@@ -1541,13 +1522,13 @@ begin
   SBXSeed := SBXSeed * 1664525 + 1013904223;
   Result := (SBXSeed shr 8) and $FFFFFF / 16777216.0;
 end;
-
 { SPARSE PRECIPITATION. Rain (FWeather = 1) seeds 1 to 2 random open-sky
   cells per tick with water, snow (FWeather = 2) with SBX_MAT_SNOW, both near
   the ceiling row FGridH - 2. The cells only land where the column below is
   open sky (HeightAt < the seeded Y - 1), so the drops fall freely and gather
   as puddles in craters, dig bowls and open tunnels while dry ridges shed
   them sideways - the map never floods at this drip rate. }
+
 procedure TSandboxGame.SeedPrecipitation;
 var
   Drops, K, X, Z, Y: Integer;
@@ -1581,10 +1562,10 @@ begin
     FWrites.Add(S);
   end;
 end;
-
 { Removes the whole enemy army without wreck debris, stops every enemy
   projectile and disbands the enemy wreck fields (called by Update when
   "Only Build" was just switched on). }
+
 procedure TSandboxGame.RemoveEnemyArmy;
 var
   I: Integer;
@@ -1613,22 +1594,22 @@ begin
     if FWrecks[I].IsEnemy then
       FWrecks.Delete(I);
 end;
-
 { Height of the topmost SOLID voxel per column. The GPU heightmap pass
   excludes every gas (fire / steam) and both unit armor ids, so this value
   is always real terrain: STEAM NEVER COUNTS AS GROUND HERE, and no unit
   voxel ever fakes a ground height (see SRC_HEIGHTMAP). }
+
 function TSandboxGame.HeightAt(X, Z: Integer): Integer;
 begin
   if (X < 0) or (X >= FGridW) or (Z < 0) or (Z >= FGridZ) or (not FHeightValid) then
     Exit(0);
   Result := FHeight[X + FGridW * Z];
 end;
-
 { Depth of the water standing on a column. The heightmap reports the water
   surface as the topmost solid voxel of a flooded column, so the depth is
   the distance down to the supporting solid cell in FBed. Columns without
   a water top (or before the bed map arrives) report 0 - dry ground. }
+
 function TSandboxGame.WaterDepth(X, Z: Integer): Integer;
 var
   Top, Bed: Integer;
@@ -1645,12 +1626,12 @@ begin
   if Bed < Top then
     Result := Top - Bed;
 end;
-
 { Ground level of the column, searched from the unit's own foot height:
   a column height up to SBX_MAX_STEP above BaseY counts as a walkable
   step, everything higher (a roof, floating wood above the unit) is
   ignored so a unit never teleports onto overhanging structures. Falls
   of any depth follow the terrain down as before. }
+
 function TSandboxGame.GroundFrom(X, Z, BaseY: Integer): Integer;
 var
   H: Integer;
@@ -1661,10 +1642,10 @@ begin
   else
     Result := H + 1;
 end;
-
 { Walkable = inside the field with a solid ground column. Steam and fire are
   invisible here by construction (the heightmap never reports gases), so
   FindPath and UpdateUnits can never route a unit over a steam puff. }
+
 function TSandboxGame.Walkable(X, Z: Integer): Boolean;
 begin
   Result := (X >= 1) and (X < FGridW - 1) and (Z >= 1) and (Z < FGridZ - 1) and FHeightValid and (FHeight[X + FGridW * Z] >= 2);
@@ -1739,8 +1720,8 @@ function TSandboxGame.GetWallCount: Integer;
 begin
   Result := FWalls.Count;
 end;
-
 { Dug-out catling cells - read once by the host per tick. }
+
 function TSandboxGame.GetDugCell(Index: Integer): TSBXDugCell;
 begin
   Result := FDugCells[Index];
@@ -1750,9 +1731,9 @@ function TSandboxGame.GetDugCellCount: Integer;
 begin
   Result := FDugCells.Count;
 end;
-
 { Drains ONE dug cell (oldest first) and removes it from the list. The
   host turns every drained cell into an exact air paint command. }
+
 function TSandboxGame.PopDugCell: TSBXDugCell;
 begin
   Result := FDugCells[0];
@@ -1778,7 +1759,6 @@ function TSandboxGame.GetStampWriteCount: Integer;
 begin
   Result := FWrites.Count;
 end;
-
 { ---- track marks + dust puffs (pure render ring buffers) ------------- }
 
 function TSandboxGame.GetTrack(Index: Integer): TSbxTrackMark;
@@ -1800,15 +1780,15 @@ function TSandboxGame.GetDustCount: Integer;
 begin
   Result := FDust.Count;
 end;
-
 { Public terrain height query (HeightAt wrapper) - the host resolves the
     picked start / end points of the dig tool with it. }
+
 function TSandboxGame.TerrainY(X, Z: Integer): Integer;
 begin
   Result := HeightAt(X, Z);
 end;
-
 { Local unit footprint cell -> absolute grid cell (Rot = 90-degree steps). }
+
 procedure SBXLocalToWorld(Rot, OX, OY, OZ, LX, LY, LZ, FW, FD: Integer; out WX, WY, WZ: Integer);
 begin
   case Rot and 3 of
@@ -1841,11 +1821,11 @@ function SBXQuantRot(Angle: Single): Integer;
 begin
   Result := ((Round(Angle / (PI * 0.5)) mod 4) + 4) mod 4;
 end;
-
 { Smooth angle interpolation on the shortest arc. DeltaAngle moves Cur
     towardsDst by at most Step radians per tick - units turn with a real,
     continuous rotation rate instead of snapping between the 4 quantized
     stamp directions, and the result stays normalized to [0, 2Pi). }
+
 function SBXDeltaAngle(Cur, Dst, Step: Single): Single;
 var
   D: Single;
@@ -1865,10 +1845,8 @@ begin
   while Result >= 2 * PI do
     Result := Result - 2 * PI;
 end;
-
 { =============================================================================
   A* PATHFINDING (8-neighbour grid search over the XZ ground plane)
-
   RAM / freeze safety:
     - GScore / Parent / Closed and the open heap are allocated ONCE for
       FGridW * FGridZ cells before the loop starts; nothing is ever grown
@@ -1881,7 +1859,6 @@ end;
     - Path reconstruction walks Parent[] with a strict step cap and cycle
       guards (Parent[Cur] = Cur or an already emitted node aborts), so a
       corrupted parent chain can never inflate the result array.
-
   Movement model:
     - 8 neighbours: 4 cardinals cost 1.0, 4 diagonals cost 1.414; diagonals
       are only entered when BOTH adjacent cardinals are walkable with an
@@ -1897,6 +1874,7 @@ end;
       water, so dry routes win first. Helicopters never run A* (they fly
       straight to the order point) and stay unaffected by water depth.
 ============================================================================= }
+
 function TSandboxGame.FindPath(SX, SZ, TX, TZ: Integer; AKind: TSbxUnitKind): TList<TPoint>;
 var
   N, StartIdx, TargetIdx, Cur, IdxN, NX, NZ, CX2, CZ2, I, K: Integer;
@@ -1937,8 +1915,8 @@ var
       J := P;
     end;
   end;
-
   { Pops the node with the smallest F value. }
+
   function HeapPop: Integer;
   var
     J, C, TN, TF: Integer;
@@ -2206,7 +2184,6 @@ begin
     end;
   end;
 end;
-
 { =============================================================================
   COMBAT
 ============================================================================= }
@@ -2227,7 +2204,6 @@ begin
   SpawnFlash(B.VX, B.VY, B.VZ, 3.0 + Radius * 0.8, 1.0, 0.62, 0.24, Min(2.0, 0.8 + Force * 0.12));
  // if Assigned(FAudio) then
  //   FAudio.PlayLiveNote(36, 0.9);
-
 end;
 
 { Carves an explosion sphere out of every unit footprint mask (the GPU
@@ -2355,7 +2331,6 @@ begin
 //    FAudio.PlayLiveNote(38, 0.85);
 
 end;
-
 { Mortar / AI shell with a clean throw parabola to the target (fixed
   flight time, gravity solved backwards - lands exactly on the target
   column). The launch point is lifted CLEARLY above the terrain - at least
@@ -2363,6 +2338,7 @@ end;
   launcher bed / a sand pile and stick there. The parabola still solves for
   the exact target, and the first SBX_MORTAR_GRACE seconds ignore ground
   collisions at the launch point (see UpdateProjectiles). }
+
 procedure TSandboxGame.FireArc(OX, OY, OZ, TX, TY, TZ: Single; AKind: TSbxProjKind; Enemy: Boolean);
 var
   P: TSbxProjectile;
@@ -2440,10 +2416,8 @@ begin
   crosshair column. }
   FireArc(SX + 0.5, SY + 5.0, SZ + 0.5, TX, TY, TZ, pkMortar, False);
 end;
-
 { =============================================================================
   UNIT COLLISION BOOKKEEPING (no placeholder cubes)
-
   Living units (catlings, tanks, helis) are rendered FLUIDLY by their
   procedural 3D SDFs (evalCatlingSDF / evalTankSDF / the heli SDF in
   SRC_RENDER). UpdateUnitOccupancy only refreshes the unit's internal
@@ -2452,6 +2426,7 @@ end;
   live EXCLUSIVELY as loose team debris cubes scattered by KillUnit, which
   tumble freely through the powder physics and rest on the sand.
 ============================================================================= }
+
 procedure TSandboxGame.StampUnit(U: TSbxUnit);
 var
   ExtX, ExtZ, OX, OY, OZ: Integer;
@@ -2482,9 +2457,7 @@ begin
   U.LastRot := U.Rot;
   U.StampDirty := False;
 end;
-
 { A unit that lost too many voxels dies and scatters.
-
   REAL TEAM DEBRIS: every destroyed unit scatters EXACTLY as many loose
   TEAM ARMOR voxels (MAT_ARMOR_P = 17 player / MAT_ARMOR_E = 18 enemy) as
   it still owned voxels (tank = 10, catling = 2, heli = 6). The armor
@@ -2494,12 +2467,12 @@ end;
   visible on the sand as blue (player) / red (enemy) cubes. This is the
   ONLY use of the armor materials - living units are rendered by their
   SDFs and stamp nothing.
-
   TANKS (T-1000 reflow): every surviving voxel becomes id-tagged
   Wood/team-armor debris that carries the unit's cluster id and a knockback
   velocity - voxels with a small velocity stay near the site, the rest
   flies off and is tracked as loose parts. After the settling pause the
   wreck field reforms an emergency tank from the near pile (UpdateWrecks). }
+
 procedure TSandboxGame.KillUnit(U: TSbxUnit; BlastForce: Integer);
 var
   LX, LY, LZ, WX, WY, WZ, I, Vel, K, TeamArmor: Integer;
@@ -2697,7 +2670,6 @@ begin
     FAudio.PlaySoundEffect(FSfxDir + '43 - Useful Sound 23.wav', 0.75);
 
 end;
-
 { Spawn button path for ground units. A small SPIRAL SEARCH around the
   requested column finds the first FREE, OPEN spot in front of the base
   exit - the column must be walkable real terrain (no wall, no roof: its
@@ -2708,13 +2680,13 @@ end;
   onto a module tower or onto another unit. The unit rests at Y = HeightAt
   + 0.5 (sub-voxel Single, never BELOW the terrain), and the bookkeeping
   update makes it visible at once. }
+
 procedure TSandboxGame.SpawnUnitAtBase(AKind: TSbxUnitKind; AIsEnemy: Boolean; AX, AZ: Integer);
 var
   Ring, K, DX, DZ, SX, SZ: Integer;
   Found: Boolean;
   U: TSbxUnit;
   Sep: Single;
-
   { A spawn column is FREE when it is walkable real ground, carries no wall
     / roof (surface not WALL and height close to the arena ground line) and
     no other unit stands within the lateral separation distance. }
@@ -2793,7 +2765,6 @@ begin
     U.BaseY := Max(1, HeightAt(SX, SZ) + 1);
   end;
 end;
-
 { "Heli +" spawns a new player heli unit hovering over the own base at
   Y = REAL TERRAIN HEIGHT + 10.0 - the heightmap value of the actual spawn
   column (when valid), falling back to the arena ground line BaseH while
@@ -2803,6 +2774,7 @@ end;
   column on a small ring (the angle steps depend on the number of already
   LIVING helis of the same team, the radius grows slowly with the count),
   so several helis never share exactly the same coordinate. }
+
 procedure TSandboxGame.SpawnHeliUnit(AIsEnemy: Boolean; AX, AZ: Integer);
 var
   U: TSbxUnit;
@@ -2832,9 +2804,9 @@ begin
   U.PosY := EnsureRange(HoverY, 4, FGridH - 6);
   U.BaseY := Max(1, Round(U.PosY) - 1);
 end;
-
 { Is any live unit's centre within R voxels of the column? (spawn search
   helper - keeps new units from stacking on an existing one). }
+
 function TSandboxGame.OccupiedByUnit(X, Z: Integer; R: Single): Boolean;
 var
   I: Integer;
@@ -2844,11 +2816,11 @@ begin
     if (not FUnits[I].Dying) and (Hypot(FUnits[I].CX - X, FUnits[I].CZ - Z) < R) then
       Exit(True);
 end;
-
 { Lateral minimum distance of a unit kind - a catling keeps ~2.2 voxels to
   every neighbour, a tank ~3.8; helis hold no lateral box (they fly well
   above the ground traffic). Pairs always use the LARGER of the two
   distances so a tank never squeezes onto a catling. }
+
 function TSandboxGame.SeparationOf(U: TSbxUnit): Single;
 begin
   if U = nil then
@@ -2860,10 +2832,10 @@ begin
   else
     Result := SBX_SEP_CATLING;
 end;
-
 { Quietly retires a unit of the enemy army (Only Build switch). Living
   units stamp NO armor voxels into the grid, so there is no footprint left
   to clear - the unit simply disappears from the list. }
+
 procedure TSandboxGame.RemoveUnitClean(U: TSbxUnit);
 begin
   if U = nil then
@@ -2871,7 +2843,6 @@ begin
   // no grid action required: the SDF renderer stops drawing the unit the
   // moment it leaves FUnits.
 end;
-
 { =============================================================================
   PER-TICK UPDATES
 ============================================================================= }
@@ -3548,7 +3519,6 @@ begin
       FProjectiles[I] := P;
   end;
 end;
-
 { =============================================================================
   HELICOPTER (flight model lifted from SkiaVoxelComanche: throttle, lerped
   velocity = inertia, lerped nose pitch, rockets alternating left/right)
@@ -3691,7 +3661,6 @@ begin
     FHeli.FireCd := SBX_HELI_ROCKET_CD;
   end;
 end;
-
 { =============================================================================
   HELI RTS UNITS (sukHeli) - straight flight over any terrain
 ============================================================================= }
@@ -3701,6 +3670,7 @@ end;
   flies STRAIGHT over trenches, water and sand piles and eases its
   altitude towards HeightAt(x, z) + SBX_HELI_HOVER every tick; it can
   therefore never be buried and never needs a walkable column. }
+
 procedure TSandboxGame.UpdateHeliUnits(Dt: Single);
 var
   I: Integer;
@@ -3772,7 +3742,6 @@ begin
       StampUnit(U);
   end;
 end;
-
 { =============================================================================
   BURIED TANKS
 ============================================================================= }
@@ -3784,6 +3753,7 @@ end;
   counts as one covered cell. >= 4 covered cells freeze the tank
   (Buried = True, no extra damage, status "BURIED"); catlings shoveling
   the piles away drop the count below 4 and the tank drives on at once. }
+
 procedure TSandboxGame.UpdateBuriedTanks;
 const
   BULK: array[0..2] of Integer = (SBX_MAT_SAND, SBX_MAT_SALT, SBX_MAT_POWDER);
@@ -3838,11 +3808,11 @@ begin
     end;
   end;
 end;
-
 { A driving tank clears the tree cells in its hull band (BaseY .. BaseY+3):
   every wood / plant column over the tracks is freed through FDugCells and
   puffs dust, so tanks run over small trees. Wall columns always hold, and
   the canopy above the cleared trunk drops through the falling-plant rule. }
+
 procedure TSandboxGame.CrushTreesUnderTank(U: TSbxUnit);
 const
   CRUSH: array[0..1] of Integer = (SBX_MAT_WOOD, SBX_MAT_PLANT);
@@ -3883,7 +3853,6 @@ begin
         end;
     end;
 end;
-
 { LATERAL XZ SEPARATION of all living ground units - the standing
   companion of the avoidance steering in UpdateUnits. Every unit that sits
   closer than the per-kind minimum distance (catling ~2.2 / tank ~3.8
@@ -3897,6 +3866,7 @@ end;
   another unit - the terrain follow in UpdateUnits exclusively reads the
   real terrain heightmap (which excludes unit voxels), so stacking is
   structurally impossible. }
+
 procedure TSandboxGame.UpdateUnitSeparation;
 const
   SEPARATION_SPEED = 1.2;   // voxels/s push per overlapping neighbour
@@ -3946,7 +3916,6 @@ begin
     end;
   end;
 end;
-
 { =============================================================================
   CATLING 1:1 DIG
 ============================================================================= }
@@ -3965,6 +3934,7 @@ end;
   grabbed and increments U.DigStepsDone - the dig callers end the order
   on their own once the counter reaches SBX_DIG_MAX_STEPS (small hollow,
   then rest). }
+
 function TSandboxGame.TryCatlingDigStep(U: TSbxUnit): Boolean;
 var
   FwdX, FwdZ, PerpX, PerpZ: Single;
@@ -3977,7 +3947,6 @@ var
   BX, BZ, BestY, BestMat: Integer;
   { Bowl carve state: freed cell count, ring cell coordinates, rim level. }
   BowlN, RX, RY, RZ, RimY: Integer;
-
   { Drops the grabbed material 7..12 voxels behind the catling with a wide
     -5..+5 lateral scatter, preferring the lowest column of the drop zone
     so the spoil spreads into a low natural mound instead of a tall wall. }
@@ -4224,7 +4193,6 @@ begin
   DropDustPuff(FX + 0.5, FY + 0.8, FZ + 0.5, 1.6, 0.9 + SBXRnd * 0.5);
   Result := True;
 end;
-
 { One mass-conserving TUNNEL dig step of a catling. The catling carves the
   3-wide standing lane (the three perpendicular columns ahead, dug
   top-down to the tunnel floor DigTunY, four cells of clearance above the
@@ -4240,13 +4208,13 @@ end;
   vector, also through already empty front cells, and the order ends ON
   ITS OWN at DigEnd (DigOrder := False, CatState = csIdle) or when an
   undiggable wall blocks the way.
-
   ENGINE NOTE: the heightmap only reports the TOPMOST solid voxel per
   column - a covered tunnel would be invisible to the game layer. The
   lane is therefore dug as an open cut at the fixed tunnel height, wide
   enough for tanks to drive in; the cohesive SOIL keeps the cut walls and
   shoulders standing, and everything stays trackable through heightmap +
   surface map like the regular dig step. }
+
 function TSandboxGame.TryCatlingTunnelStep(U: TSbxUnit): Boolean;
 var
   DX, DZ, Len, FwdX, FwdZ, PerpX, PerpZ: Single;
@@ -4464,7 +4432,6 @@ begin
     U.CatT := 0;
   end;
 end;
-
 { =============================================================================
   UNIFIED DIRECT CONTROL
 ============================================================================= }
@@ -4485,6 +4452,7 @@ end;
       rocket salvo. The nose follows the steering (Pitch lerps with speed).
   The frame Dt is clamped to <= 0.05 s by the caller, so a hitch can never
   teleport the unit across the field. }
+
 procedure TSandboxGame.UpdateControlledUnit(Dt: Single; const Input: TSbxControlInput);
 var
   U: TSbxUnit;
@@ -4619,7 +4587,6 @@ begin
     if Input.MoveRight then
       U.Angle := SBXDeltaAngle(U.Angle, U.Angle + SBX_HELI_ROT * 0.9 * Dt, 10.0);
 
-
     // mouse turret: absolute yaw, smoothed
     U.TurretYaw := SBXDeltaAngle(U.TurretYaw, Input.TurretYaw, SBX_TURN_RATE * 0.8 * Dt);
     // LMB = cannon (blocked while buried - see above)
@@ -4693,9 +4660,9 @@ begin
     end;
   end;
 end;
-
 { The controlled catling vomits a short MAT_ACID burst in front of itself
   (payload stamps, only into empty / liquid cells). }
+
 procedure TSandboxGame.VomitAcidAt(U: TSbxUnit);
 var
   DX, DY, DZ, X, Y, Z: Integer;
@@ -4728,10 +4695,8 @@ begin
         FWrites.Add(S);
       end;
 end;
-
 { =============================================================================
   STEAM PUFF MARKERS (weight principle, see header)
-
   The shader alone decides when real steam voxels exist (water on fire/lava,
   < 0.12, life 24u at -2u/tick, killed 3 voxels below the ceiling). The pure
   game layer never sees gas voxels - the heightmap excludes them - so no unit
@@ -4741,6 +4706,7 @@ end;
   the breath lookup is never called for sukTank, and no damage, buoyancy or
   push exists anywhere for steam.
 ============================================================================= }
+
 procedure TSandboxGame.UpdateSteamPuffs(Dt: Single);
 var
   I: Integer;
@@ -4759,7 +4725,6 @@ begin
   while FSteamPuffs.Count > 16 do
     FSteamPuffs.Delete(0);
 end;
-
 
 { Lateral breath strength a catling feels at (X, Z): the closest live puff
   contributes up to SBX_STEAM_CATLING_NUDGE (<= 0.05 voxels / tick), falling
@@ -4781,10 +4746,8 @@ begin
       Result := F;
   end;
 end;
-
 { =============================================================================
   TRACK MARKS + FLAT DUST PUFFS (pure render ring buffers)
-
   The marks are pure VISUAL state: they never modify a single voxel, never
   affect the heightmap / pathfinding / unit weights - the host uploads them
   into the FX SSBO every render frame and SRC_RENDER draws them (streaks
@@ -4795,6 +4758,7 @@ end;
 
 { Drops one oriented track streak into the ring buffer (heading gets
   normalized; the oldest streak leaves first once the cap is reached). }
+
 procedure TSandboxGame.DropTrackMark(X, Z, DirX, DirZ, Width: Single);
 var
   M: TSbxTrackMark;
@@ -4812,9 +4776,9 @@ begin
   while FTracks.Count > SBX_TRACK_MAX do
     FTracks.Delete(0);   // ring buffer: the oldest streak leaves first
 end;
-
 { Drops one flat ground dust puff marker (MaxAge clamped to 0.9..1.5 s - a
   short veil, never a lasting cloud). }
+
 procedure TSandboxGame.DropDustPuff(X, Y, Z, Radius, MaxAge: Single);
 var
   D: TSbxDustPuff;
@@ -4829,8 +4793,8 @@ begin
   while FDust.Count > SBX_DUST_MAX do
     FDust.Delete(0);     // ring buffer: the oldest puff leaves first
 end;
-
 { Ages the track marks + dust puffs and removes the expired records. }
+
 procedure TSandboxGame.UpdateFx(Dt: Single);
 var
   I: Integer;
@@ -4856,13 +4820,13 @@ begin
       FDust[I] := D;
   end;
 end;
-
 { =============================================================================
   RADIAL FLASH POOL (short-lived point lights)
 ============================================================================= }
 
 { Drops a new flash into the weakest slot of the fixed pool (the lowest
   intensity, or the first free slot). }
+
 procedure TSandboxGame.SpawnFlash(X, Y, Z, Radius, R, G, B, Intensity: Single);
 var
   I, Slot: Integer;
@@ -4891,9 +4855,9 @@ begin
   if Slot + 1 > FFlashCount then
     FFlashCount := Slot + 1;
 end;
-
 { Decays every live flash by SBX_FLASH_DECAY per 25 Hz tick; the pool
   compacts once the intensities drop below SBX_FLASH_MIN. }
+
 procedure TSandboxGame.UpdateFlashes;
 var
   I, Live: Integer;
@@ -4910,10 +4874,10 @@ begin
   end;
   FFlashCount := Live;
 end;
-
 { Scatters MAT_FIRE cells into the crown area around (CX, CY, CZ): a few
   open cells near the blast ignite and burn out on their own (the GPU
   fire rule spreads them onto neighbouring wood / leaf cells). }
+
 procedure TSandboxGame.SpawnTreeFires(CX, CY, CZ, Radius, Force: Integer);
 var
   DX, DY, DZ, Cnt, MaxCells: Integer;
@@ -4945,7 +4909,6 @@ begin
         Inc(Cnt);
       end;
 end;
-
 { =============================================================================
   TERRAIN SLOPE ALIGNMENT (ground units)
 ============================================================================= }
@@ -4954,6 +4917,7 @@ end;
   along its heading (~1.5 voxels out), derives the clamped pitch / roll
   angles and eases the unit toward them. The returned SpeedFactor slows
   uphill drives; Cliff reports a step higher than SBX_MAX_STEP ahead. }
+
 procedure TSandboxGame.UpdateUnitSlope(U: TSbxUnit; out SpeedFactor: Single; out Cliff: Boolean);
 var
   FwdX, FwdZ, RgtX, RgtZ: Single;
@@ -5017,7 +4981,6 @@ begin
     SpeedFactor := 1.0 - (EnsureRange(ArcTan(Climb), 0.0, SBX_SLOPE_MAX_ANG) / SBX_SLOPE_MAX_ANG) * (1.0 - SBX_SLOPE_SPEED_MIN);
 end;
 
-
 { =============================================================================
   HYBRID SDF TREE ANCHORS
 ============================================================================= }
@@ -5033,8 +4996,8 @@ procedure TSandboxGame.ClearTrees;
 begin
   FTrees.Clear;
 end;
-
 { Index of the tree anchored at (X, Z), -1 when none stands there. }
+
 function TSandboxGame.TreeAt(X, Z: Integer): Integer;
 var
   I: Integer;
@@ -5064,16 +5027,15 @@ function TSandboxGame.GetTreeCount: Integer;
 begin
   Result := FTrees.Count;
 end;
-
 { =============================================================================
   MINIMAL ENEMY AI
-
   The AI only SPAWNS standard units from time to time on free sand ground
   (the spawn path runs through SpawnUnitAtBase's wall/unit-free spiral
   search), sends them across and lobs the occasional mortar shell. FWalls
   stays empty; the host's BuildGameCommands wall loop finds nothing to
   stamp.
 ============================================================================= }
+
 procedure TSandboxGame.UpdateAI(Dt: Single);
 var
   I, EX, EY, EZ: Integer;
@@ -5213,7 +5175,6 @@ begin
   FHeli.VelZ := 0;
   FHeli.VelY := 0;
 end;
-
 { Victory watch of the active arena. The win condition covers the WHOLE
   enemy force: every enemy unit of any kind (tanks, catlings and the
   helicopters alike) plus every enemy structure (the rocket silo anchor,
@@ -5223,6 +5184,7 @@ end;
   next-arena rebuild is requested through FNextLevelPending (the host
   draws a fresh FArenaSeed, clears the pending debris / orders and
   triggers the new preset). }
+
 procedure TSandboxGame.UpdateVictory(Dt: Single);
 var
   I: Integer;
@@ -5261,9 +5223,9 @@ begin
   if (not EnemyLeft) and (not StructuresLeft) and FGameStarted then
     FVictoryTimer := 3.0;
 end;
-
 { Plain A* move order: clears any attack target first, and also a
   standing DIG ORDER - a unit sent somewhere stops digging. }
+
 procedure TSandboxGame.OrderSelected(TX, TZ: Integer);
 var
   I: Integer;
@@ -5280,7 +5242,6 @@ begin
       OrderUnit(FUnits[I], TX, TZ);
     end;
 end;
-
 { HIDE HOLE order (short click of the dig tool) - every selected catling
   walks to the clicked start point and digs a small hollow there with the
   regular 1:1 TryCatlingDigStep loop (the heap grows behind / outward).
@@ -5289,6 +5250,7 @@ end;
   from enemy auto-acquisition) until a new order releases it. TY is the
   picked surface height - informational, the hollow is dug relative to the
   catling's own standing level. }
+
 procedure TSandboxGame.OrderSelectedDigHole(TX, TY, TZ: Integer);
 var
   I: Integer;
@@ -5314,7 +5276,6 @@ begin
     OrderUnit(U, TX, TZ);   // walk there; digging starts on arrival
   end;
 end;
-
 { TUNNEL order (drag of the dig tool) - every selected catling walks to
   DigStart first and then carves the 3-wide standing lane along the line
   to DigEnd at the fixed tunnel height (TryCatlingTunnelStep: 1:1 spoil
@@ -5322,6 +5283,7 @@ end;
   DigStart -> DigEnd vector). The order ends ON ITS OWN at DigEnd
   (DigOrder := False, CatState = csIdle). EY is the picked end surface
   height - informational, the stop check is XZ based. }
+
 procedure TSandboxGame.OrderSelectedDigTunnel(SX, SY, SZ, EX, EY, EZ: Integer);
 var
   I, TunY: Integer;
@@ -5354,9 +5316,9 @@ begin
     OrderUnit(U, SX, SZ);   // walk to DigStart; the lane dig starts there
   end;
 end;
-
 { HUD query of the Dig button - True while at least one SELECTED catling
   carries the standing dig order right now. }
+
 function TSandboxGame.AnySelectedCatlingDigging: Boolean;
 var
   I: Integer;
@@ -5366,8 +5328,8 @@ begin
     if (not FUnits[I].Dying) and FUnits[I].Selected and (FUnits[I].Kind = sukSoldier) and (FUnits[I].DigOrder or (FUnits[I].CatState = Ord(csDig))) then
       Exit(True);
 end;
-
 { "Shoot": every selected unit chases and engages exactly this enemy. }
+
 procedure TSandboxGame.OrderSelectedAttackUnit(T: TSbxUnit);
 var
   I: Integer;
@@ -5386,9 +5348,9 @@ begin
       OrderUnit(FUnits[I], Round(T.CX), Round(T.CZ));
     end;
 end;
-
 { Attack-move to a point (e.g. the enemy base): the units drive there along
   A* and auto-engage everything that comes into range on the way. }
+
 procedure TSandboxGame.OrderSelectedAttackPoint(TX, TZ: Integer);
 var
   I: Integer;
@@ -5405,8 +5367,8 @@ begin
       OrderUnit(FUnits[I], TX, TZ);
     end;
 end;
-
 { Short click of the Select/Shoot tool: select exactly this unit. }
+
 procedure TSandboxGame.SelectSingle(U: TSbxUnit);
 var
   I: Integer;
@@ -5414,7 +5376,6 @@ begin
   for I := 0 to FUnits.Count - 1 do
     FUnits[I].Selected := (FUnits[I] = U) and (not FUnits[I].Dying);
 end;
-
 { =============================================================================
   DIRECT CONTROL TAKEOVER / RELEASE
 ============================================================================= }
@@ -5422,6 +5383,7 @@ end;
 { Hotkey F / Control button: takes over the FIRST selected own unit (any
   kind - catling, tank or heli alike) and returns it. A dying or missing
   selection yields nil and leaves the RTS camera active. }
+
 function TSandboxGame.ControlSelectedUnit: TSbxUnit;
 var
   I: Integer;
@@ -5442,17 +5404,17 @@ begin
       Exit(FUnits[I]);
     end;
 end;
-
 { F / Esc: hand the controlled unit back to the RTS camera. The unit keeps
   its position, heading and selection - the RTS layer simply resumes its
   regular UpdateUnits handling on the next tick without any snap. }
+
 procedure TSandboxGame.ReleaseControl;
 begin
   FControlledUnitIdx := -1;
 end;
-
 { The currently controlled unit (nil when the RTS camera is active or the
   index went stale, e.g. because the unit died - Update repairs that). }
+
 function TSandboxGame.ControlledUnit: TSbxUnit;
 begin
   if (FControlledUnitIdx < 0) or (FControlledUnitIdx >= FUnits.Count) then
@@ -5469,9 +5431,9 @@ begin
   for I := 0 to FUnits.Count - 1 do
     FUnits[I].Selected := False;
 end;
-
 { SELECT ALL - tanks, catlings and helis of the player side share one
   selection; the identical orders then apply to all of them. }
+
 procedure TSandboxGame.SelectAllOwn;
 var
   I: Integer;
@@ -5479,13 +5441,13 @@ begin
   for I := 0 to FUnits.Count - 1 do
     FUnits[I].Selected := (not FUnits[I].Dying) and (not FUnits[I].IsEnemy);
 end;
-
 { =============================================================================
   PICKING + QUERIES (Select/Shoot tool)
 ============================================================================= }
 
 { Finds the unit whose stamped footprint contains the given armor voxel
   (inverse of SBXLocalToWorld for the unit's current stamp rotation). }
+
 function TSandboxGame.UnitAt(X, Y, Z: Integer): TSbxUnit;
 var
   I, LX, LY, LZ: Integer;
@@ -5536,7 +5498,6 @@ begin
     if (not FUnits[I].Dying) and (FUnits[I].Serial = ID) then
       Exit(FUnits[I]);
 end;
-
 { =============================================================================
   T-1000 WRECK REFLOW (reform, pickup, merging)
 ============================================================================= }
@@ -5544,6 +5505,7 @@ end;
 { Smallest cluster id 1..31 not used by any live unit or wreck field. The
   ids ride in the five unused spawn bits of a voxel, so 31 is the hard
   limit; 0 means "no lineage" (plain untagged behavior). }
+
 function TSandboxGame.AllocClusterID: Integer;
 var
   ID, I: Integer;
@@ -5571,9 +5533,9 @@ begin
     if FWrecks[I].ID = ID then
       Exit(FWrecks[I]);
 end;
-
 { Closes the first blueprint hole in the mask (hull cells come first in the
   local index order - exactly "half the hull plus a chain"). }
+
 function TSandboxGame.FillMaskHole(U: TSbxUnit): Boolean;
 var
   I: Integer;
@@ -5592,8 +5554,8 @@ begin
       Exit(True);
     end;
 end;
-
 { Removes one still-filled mask voxel (donor side of the wreck merging). }
+
 function TSandboxGame.TakeMaskVoxel(U: TSbxUnit): Boolean;
 var
   I: Integer;
@@ -5611,10 +5573,10 @@ begin
       Exit(True);
     end;
 end;
-
 { Settling + reform of the wreck fields. After the pause enough same-id
   voxels must have stayed near the site ("about half the hull plus a
   chain") - then the pile is consumed and an emergency tank drives on. }
+
 procedure TSandboxGame.UpdateWrecks(Dt: Single);
 var
   I, K, X, Y, Z, GX, GZ, GY, Need, Cnt: Integer;
@@ -5705,11 +5667,11 @@ begin
     W.DebrisNear := 0; // the pile is gone - what is left are the loose parts
   end;
 end;
-
 { Loose-part pickup: a damaged tank driving through the collection radius
   pulls the scattered voxels of its own lineage back home (voxVel flight in
   the PLAN pass is the flavour - the clear stamp removes the debris cell,
   the filled mask hole closes the blueprint gap). }
+
 procedure TSandboxGame.UpdatePickup;
 var
   I, K, Got: Integer;
@@ -5754,11 +5716,11 @@ begin
       end;
   end;
 end;
-
 { Wreck merging: two damaged units of the same kind and team passing close
   transfer mask voxels from the weaker hull to the stronger one - two half
   wrecks can become one whole unit again. The donor always keeps at least
   the death threshold of its own blueprint. }
+
 procedure TSandboxGame.UpdateMerging;
 var
   I, J, K, Give: Integer;
@@ -5800,7 +5762,6 @@ begin
       Don.StampDirty := True;
     end;
 end;
-
 { =============================================================================
   MORTAR MATERIAL CHARGES
 ============================================================================= }
@@ -5808,6 +5769,7 @@ end;
 { Lands a ball of the payload material one step ahead of the impact along
   the flight direction (small forward impulse); every voxel carries a little
   knockback so the ball tumbles into the trench / gate it is thrown at. }
+
 procedure TSandboxGame.SpawnMaterialBall(PX, PY, PZ, VX, VZ: Single; AMat: Integer);
 var
   Len, FX, FZ: Single;
@@ -5855,7 +5817,6 @@ begin
         FWrites.Add(S);
       end;
 end;
-
 { =============================================================================
   MAIN TICK
 ============================================================================= }
