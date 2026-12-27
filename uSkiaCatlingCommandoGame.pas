@@ -22,7 +22,10 @@
     - A* pathfinding over XZ with bounded memory: preallocated arrays,
       MAX_ASTAR_EXPANSIONS = 1024 caps the worst case (closest reached node
       on failure), 8-neighbour search (1.414 diagonal cost, corner guards,
-      slope / deep-water penalties) prefers gentle sand ramps.
+      slope / deep-water penalties) prefers gentle sand ramps. Water depth
+      is measured against the supporting solid cell: tanks wade shallow
+      water at +8.0 and never enter depth >= 2, catlings swim every depth
+      (+4.0 shallow / +8.0 deeper), helicopters ignore water (no A* path).
     - Mortar shells: parabolic throw carrying either a powder blast or a
       compact material ball (Sand / Water / Oil / Lava / Nitro) with a small
       forward impulse on impact.
@@ -63,11 +66,11 @@ unit uSkiaCatlingCommandoGame;
 {$Q-}
 {$R-}
 
-
 interface
 
 uses
-  System.SysUtils, System.Math, System.Types, System.Generics.Collections;
+  System.SysUtils, System.Math, System.Types, System.Generics.Collections,
+  Yutani.Audio;
 
 const
   { Material ids - mirror TMaterialType in uSkiaCatlingCommando3D.pas / MAT_* in GLSL.
@@ -77,6 +80,7 @@ const
   SBX_MAT_WATER = 2;
   SBX_MAT_WALL = 3;
   SBX_MAT_WOOD = 4;
+  SBX_MAT_FIRE = 5;       // matches MAT_FIRE (blast-ignited leaf / wood cells)
   SBX_MAT_POWDER = 6;
   SBX_MAT_NITRO = 7;
   SBX_MAT_OIL = 10;
@@ -89,9 +93,14 @@ const
   SBX_MAT_ARMOR_P = 17;   // player team armor (cyan)  - matches MAT_ARMOR_P
   SBX_MAT_ARMOR_E = 18;   // enemy team armor (red)   - matches MAT_ARMOR_E
   SBX_MAT_SOIL = 19;     // cohesive subsoil        - matches MAT_SOIL
+  SBX_MAT_SNOW = 20;     // slow-settling snow      - matches MAT_SNOW
 
   { Combat tuning }
   SBX_MAX_STEP = 3;        // max walkable height difference between columns
+  { Hit points per unit mask voxel: a blast first drains the cell HP and
+    only clears the mask bit at zero (4 = every unit takes four times the
+    damage). }
+  SBX_UNIT_VOXEL_HP = 4;
   SBX_TANK_RANGE = 26.0;
   SBX_SOLDIER_RANGE = 15.0;
   SBX_TANK_CD = 3.2;
@@ -244,13 +253,13 @@ type
     they do and flies straight to its target at HeightAt(x, z) +
     SBX_HELI_HOVER - no A* path, no burying. }
   TSbxUnitKind = (sukTank, sukSoldier, sukHeli);
+
   TSbxProjKind = (pkMortar, pkRocket, pkShell, pkEnemyShell);
 
   { Catling animation state for the 3D SDF renderer (evalCatlingSDF reads
     this via the unit render buffer; the pure game layer only owns the
     value). 0 = idle/move, 1 = dig, 2 = shoot, 3 = freak-out, 4 = vomit. }
-  TSbxCatState = (csIdle = 0, csDig = 1, csShoot = 2, csFreakOut = 3,
-    csVomit = 4);
+  TSbxCatState = (csIdle = 0, csDig = 1, csShoot = 2, csFreakOut = 3, csVomit = 4);
 
   { Castle core module kinds (one of each per field half, see SetArenaGround). }
   TSbxModuleKind = (smkMortar, smkRamp, smkPad);
@@ -374,6 +383,7 @@ type
     TimeOfDay: Single;            // 0.0 .. 24.0 hours
     RenderStyle: Integer;         // 0 voxel, 1 brick, 2 clay
     WeatherMode: Integer;         // 0 auto, 1 clear, 2 rain, 3 snow
+    FpsCap: Integer;              // render rate limit: 30/45/60/90/120/240
   end;
 
   TSbxProjectile = record
@@ -386,6 +396,9 @@ type
     SBX_MORTAR_GRACE, ground collisions right at the launch point are
     ignored so an arcing mortar never detonates in its own launcher bed. }
     Age: Single;
+    { Mortar charge of the shot (0 = blast, else SBX_MAT_*): colours the
+      tracer core and trail of the flight. }
+    Payload: Integer;
   end;
 
   { heli record kept for the cockpit / minimap / respawn mirror. }
@@ -460,6 +473,10 @@ type
     FireCd: Single;
     FW, FH, FD: Integer;     // local footprint dims (x/y/z)
     Mask: TBytes;            // FW*FH*FD, 1 = voxel still alive
+    { Hit points of every mask voxel (parallel to Mask, 4 = fresh cell):
+      a blast first drains the cell HP and only clears the mask bit at
+      zero, so every unit takes four times the damage. }
+    MaskHP: TBytes;
     Blueprint: TBytes;       // original footprint (holes can heal back into it)
     Alive, Total: Integer;   // live voxels / voxels at spawn
     Selected: Boolean;
@@ -553,10 +570,19 @@ type
     FHeight. }
     FSurface: TBytes;
     FSurfaceValid: Boolean;
+    { Water BED map: Y of the supporting solid cell below the water top of
+      a flooded column (same layout as FHeight; equals the column top on
+      dry ground). The A* water rules read the depth as top - bed. }
+    FBed: TBytes;
+    FBedValid: Boolean;
     FAwaitingTerrain: Boolean;
     FGameStarted: Boolean;
     FGameTime: Single;
     FTick: Cardinal;
+
+    //Sound
+    FAudio: TYutaniAudioEngine;
+    FSfxDir: string;
 
     FUnits: TObjectList<TSbxUnit>;
     FProjectiles: TList<TSBXProjectile>;
@@ -583,6 +609,10 @@ type
     { Hybrid SDF tree anchors of the arena scatter (mirrored by the host on
       every build; a crushed / collapsed anchor leaves the list). }
     FTrees: TList<TSBXTree>;
+
+    { Resolved weather of the Settings tab (0 clear, 1 rain, 2 snow) - the
+      sparse precipitation seeding of Update reads it. Set by the host. }
+    FWeather: Integer;
 
     FHeli: TSbxHeli;
     { Heli record kept for the cockpit / minimap (respawn state and
@@ -627,8 +657,21 @@ type
     FAITankNext: Boolean;
 
     function HeightAt(X, Z: Integer): Integer;
+    { Depth of the water standing on a column: the distance between the
+      water surface (topmost solid voxel of a flooded column) and the
+      supporting solid cell below it. Dry columns report 0. }
+    function WaterDepth(X, Z: Integer): Integer;
+    { Ground of a column searched from the unit's foot height: steps up to
+      SBX_MAX_STEP above BaseY count, higher structures are ignored, so
+      units never teleport onto roofs / overhangs above them. }
+    function GroundFrom(X, Z, BaseY: Integer): Integer;
     function Walkable(X, Z: Integer): Boolean;
-    function FindPath(SX, SZ, TX, TZ: Integer): TList<TPoint>;
+    { Seeds 1 to 2 random open-sky cells near the grid ceiling with the
+      precipitation material of the resolved weather (rain = water, snow =
+      snow) so puddles gather in craters and drifts pile on exposed surfaces
+      without flooding the map. }
+    procedure SeedPrecipitation;
+    function FindPath(SX, SZ, TX, TZ: Integer; AKind: TSbxUnitKind): TList<TPoint>;
     procedure EmitBlast(VX, VY, VZ, Radius, Force: Integer);
     procedure DamageAt(VX, VY, VZ, Radius, Force: Integer);
     procedure FireShell(U: TSbxUnit; TX, TY, TZ: Single);
@@ -686,13 +729,15 @@ type
       and decays every live intensity by SBX_FLASH_DECAY per tick. }
     procedure SpawnFlash(X, Y, Z, Radius, R, G, B, Intensity: Single);
     procedure UpdateFlashes;
+    { Scatters MAT_FIRE cells into the leaf cluster around a hit crown so
+      explosion heat visibly ignites parts of the shattered foliage. }
+    procedure SpawnTreeFires(CX, CY, CZ, Radius, Force: Integer);
     { Terrain slope alignment: samples the ground heights ahead / behind /
       left / right of the unit along its heading, clamps the derived pitch /
       roll to SBX_SLOPE_MAX_ANG and eases the unit's angles toward them.
       Returns the uphill speed factor (1.0 flat .. SBX_SLOPE_SPEED_MIN steep)
       and reports a blocking cliff in Cliff. }
-    procedure UpdateUnitSlope(U: TSbxUnit; out SpeedFactor: Single;
-      out Cliff: Boolean);
+    procedure UpdateUnitSlope(U: TSbxUnit; out SpeedFactor: Single; out Cliff: Boolean);
     { The controlled catling vomits a short MAT_ACID burst in front. }
     procedure VomitAcidAt(U: TSbxUnit);
     { Steam puff markers: registered when our water charge flashes on hot
@@ -768,18 +813,22 @@ type
     procedure SetHeightmap(const Data: TBytes; Valid: Boolean);
     { Surface material map of the topmost voxel (bulk-matter checks) }
     procedure SetSurfaceMap(const Data: TBytes; Valid: Boolean);
+    { Water bed map: Y of the supporting solid cell below the water top }
+    procedure SetBedMap(const Data: TBytes; Valid: Boolean);
     procedure SetArenaGround(ABaseH: Integer);
     { Per-half ground line of the dam arena shoreline terrace. }
     procedure SetSideGround(ASide: Integer; ABaseH: Integer);
     function SideBaseH(ASide: Integer): Integer;
     procedure SetOnlyBuild(Value: Boolean);
     procedure RemoveEnemyArmy;
+    { Resolved weather of the Settings tab (0 clear, 1 rain, 2 snow) - drives
+      the sparse precipitation seeding inside Update. }
+    procedure SetWeather(AWeather: Integer);
 
     { Fixed-tick simulation step (host passes TICK dt + the unified direct
     control input; HeliInput stays for the sbmHeli special case, which only
     drives the respawn mirror). }
-    procedure Update(Dt: Single; const HeliInput: TSbxHeliInput;
-      const ControlInput: TSbxControlInput);
+    procedure Update(Dt: Single; const HeliInput: TSbxHeliInput; const ControlInput: TSbxControlInput);
 
     { Host intents (called on the worker thread) }
     procedure SpawnUnit(AKind: TSbxUnitKind; AIsEnemy: Boolean; AX, AZ: Integer);
@@ -787,8 +836,7 @@ type
     spot (small spiral search - skips walls and other units), Y = HeightAt
     + 0.5 sub-voxel rest; used by the spawn buttons so a new unit is
     instantly visible (StampUnit runs immediately). }
-    procedure SpawnUnitAtBase(AKind: TSbxUnitKind; AIsEnemy: Boolean;
-      AX, AZ: Integer);
+    procedure SpawnUnitAtBase(AKind: TSbxUnitKind; AIsEnemy: Boolean; AX, AZ: Integer);
     { Spawn a heli unit hovering over the base at Y = BaseH + 10. }
     procedure SpawnHeliUnit(AIsEnemy: Boolean; AX, AZ: Integer);
     procedure OrderSelected(TX, TZ: Integer);
@@ -834,8 +882,7 @@ type
     function UnitBySerial(ID: Integer): TSbxUnit;
     function InEnemyBase(X, Z: Integer): Boolean;
     function ModuleIntact(Side: Integer; Kind: TSbxModuleKind): Boolean;
-    function ModuleCore(Side: Integer; Kind: TSbxModuleKind;
-      out CX, CY, CZ: Integer): Boolean;
+    function ModuleCore(Side: Integer; Kind: TSbxModuleKind; out CX, CY, CZ: Integer): Boolean;
     { ROCKET SILO of a base - the single anchor column (the destructible
     mtWall voxel sits at CX, BaseH + 1, CZ); CY is the ground line BaseH.
     Every mortar launches fixed at (CX, CY + 5.0, CZ). The visible ring /
@@ -1074,6 +1121,14 @@ begin
   // Keep the pristine blueprint: blast holes are mask cells that were 1
   // here, and ONLY those may heal again (T-1000 pickup / wreck merging).
   Blueprint := Copy(Mask);
+  // Fresh hit points for every alive cell: 4 HP per voxel (units take
+  // four times the blast damage before a cell dies).
+  SetLength(MaskHP, Length(Mask));
+  for LX := 0 to Length(Mask) - 1 do
+    if Mask[LX] <> 0 then
+      MaskHP[LX] := SBX_UNIT_VOXEL_HP
+    else
+      MaskHP[LX] := 0;
 end;
 
 function TSbxUnit.CenterY: Single;
@@ -1134,13 +1189,19 @@ begin
   FWrites := TList<TSBXStamp>.Create;
   FWrecks := TObjectList<TSBXWreckField>.Create(True);
   FSteamPuffs := TList<TSbxSteamPuff>.Create;
-    FDugCells := TList<TSBXDugCell>.Create;
+  FDugCells := TList<TSBXDugCell>.Create;
   { track marks + dust puffs (pure render ring buffers) }
   FTracks := TList<TSbxTrackMark>.Create;
   FDust := TList<TSbxDustPuff>.Create;
   { hybrid SDF tree anchors of the current arena }
   FTrees := TList<TSBXTree>.Create;
   FFlashCount := 0;
+
+  FSfxDir := ExtractFilePath(ParamStr(0)) + 'Game Design Sound Effects - Pavs Music\';
+  FAudio := TYutaniAudioEngine.Create;
+  FAudio.InitAudio;
+  if FileExists(ExtractFilePath(ParamStr(0)) + '8bitsf.SF2') then
+    FAudio.LoadSoundfont(ExtractFilePath(ParamStr(0)) + '8bitsf.SF2');
 
   FOnlyBuild := False;
   FMortarPayload := 0;      // Blast is the default mortar charge
@@ -1159,6 +1220,7 @@ begin
   FTracks.Free;
   FDugCells.Free;
   FSteamPuffs.Free;
+  FreeAndNil(FAudio);
   FWrecks.Free;
   FClears.Free;
   FWrites.Free;
@@ -1176,12 +1238,15 @@ begin
   FGridW := W;
   FGridH := H;
   FGridZ := D;
+  FWeather := 0;   // a fresh world starts under a clear sky
   SetLength(FHeight, W * D);
   if Length(FHeight) > 0 then
     FillChar(FHeight[0], Length(FHeight), 0);
   FHeightValid := False;
   FSurfaceValid := False;
   SetLength(FSurface, 0);
+  FBedValid := False;
+  SetLength(FBed, 0);
   FAwaitingTerrain := True;
   FGameStarted := False;
   FGameTime := 0;
@@ -1255,6 +1320,20 @@ begin
   end;
 end;
 
+{ Water bed map of every column: Y of the supporting solid cell below the
+  water top (the GPU heightmap writes it in SRC_HEIGHTMAP). Feeds the A*
+  water-depth rules of the ground units. Same layout as FHeight. }
+procedure TSandboxGame.SetBedMap(const Data: TBytes; Valid: Boolean);
+begin
+  FBedValid := Valid and (Length(Data) = FGridW * FGridZ);
+  if FBedValid then
+  begin
+    if Length(FBed) <> FGridW * FGridZ then
+      SetLength(FBed, FGridW * FGridZ);
+    System.Move(Data[0], FBed[0], Length(FBed));
+  end;
+end;
+
 { =============================================================================
   CASTLE CORE MODULES (mortar tower / tank ramp / heli pad per field half)
 
@@ -1301,8 +1380,7 @@ begin
     Result := FSideBaseH[ASide];
 end;
 
-function TSandboxGame.ModulePos(Side: Integer; Kind: TSbxModuleKind;
-  out CX, CZ: Integer): Boolean;
+function TSandboxGame.ModulePos(Side: Integer; Kind: TSbxModuleKind; out CX, CZ: Integer): Boolean;
 begin
   // Side 0 = player half, Side 1 = enemy half. The three modules spread
   // along Z so they never collide with the base platforms (Z = D/2) or the
@@ -1315,15 +1393,16 @@ begin
   else
     CX := EnemyBaseX;
   case Kind of
-    smkMortar: CZ := FGridZ div 6;
-    smkRamp: CZ := FGridZ div 3;
+    smkMortar:
+      CZ := FGridZ div 6;
+    smkRamp:
+      CZ := FGridZ div 3;
   else
     CZ := (5 * FGridZ) div 6;
   end;
 end;
 
-function TSandboxGame.ModuleCore(Side: Integer; Kind: TSbxModuleKind;
-  out CX, CY, CZ: Integer): Boolean;
+function TSandboxGame.ModuleCore(Side: Integer; Kind: TSbxModuleKind; out CX, CY, CZ: Integer): Boolean;
 begin
   // Core voxel of the module: the block whose survival gates the function.
   Result := ModulePos(Side, Kind, CX, CZ);
@@ -1339,14 +1418,14 @@ begin
     SiloIntact. }
       CY := SideBaseH(Side) + SBX_SILO_ANCHOR_DY;
     smkRamp:
-    begin
+      begin
       // centre of the highest ramp step, rising towards the battlefield
-      if Side = 0 then
-        CX := CX + 4
-      else
-        CX := CX - 4;
-      CY := SideBaseH(Side) + 3;
-    end;
+        if Side = 0 then
+          CX := CX + 4
+        else
+          CX := CX - 4;
+        CY := SideBaseH(Side) + 3;
+      end;
   else
     CY := SideBaseH(Side) + 3;     // top of the pad beacon pillar
   end;
@@ -1422,9 +1501,7 @@ function TSandboxGame.InEnemyBase(X, Z: Integer): Boolean;
 begin
   // Generous box around the enemy base platform - clicks in here count as
   // "attack the base" instead of a plain ground move.
-  Result := (X >= EnemyBaseX - FGridW div 10) and (X < FGridW)
-    and (Z >= (FGridZ div 2) - (FGridZ div 5))
-    and (Z <= (FGridZ div 2) + (FGridZ div 5));
+  Result := (X >= EnemyBaseX - FGridW div 10) and (X < FGridW) and (Z >= (FGridZ div 2) - (FGridZ div 5)) and (Z <= (FGridZ div 2) + (FGridZ div 5));
 end;
 
 { "Only Build": a calm physics sandbox - the enemy army disappears without a
@@ -1440,6 +1517,69 @@ begin
   FOnlyBuild := Value;
   if Value then
     FOnlyBuildCleanup := True; // executed at the top of the next Update
+end;
+
+{ Stores the resolved weather (0 clear, 1 rain, 2 snow) for the precipitation
+  seeding of Update. }
+procedure TSandboxGame.SetWeather(AWeather: Integer);
+begin
+  FWeather := EnsureRange(AWeather, 0, 2);
+end;
+
+const
+  SBX_GRAV_MORTAR = 30.0;   // parabola gravity (voxels/s^2)
+  SBX_GRAV_ROCKET = 18.0;
+  SBX_GRAV_SHELL = 6.0;
+
+var
+  { Deterministic LCG - the game logic runs exclusively on the worker
+    thread, so no locking is required (System.Random is not thread-safe). }
+  SBXSeed: Cardinal = $2F6E2B1;
+
+function SBXRnd: Single;
+begin
+  SBXSeed := SBXSeed * 1664525 + 1013904223;
+  Result := (SBXSeed shr 8) and $FFFFFF / 16777216.0;
+end;
+
+{ SPARSE PRECIPITATION. Rain (FWeather = 1) seeds 1 to 2 random open-sky
+  cells per tick with water, snow (FWeather = 2) with SBX_MAT_SNOW, both near
+  the ceiling row FGridH - 2. The cells only land where the column below is
+  open sky (HeightAt < the seeded Y - 1), so the drops fall freely and gather
+  as puddles in craters, dig bowls and open tunnels while dry ridges shed
+  them sideways - the map never floods at this drip rate. }
+procedure TSandboxGame.SeedPrecipitation;
+var
+  Drops, K, X, Z, Y: Integer;
+  S: TSBXStamp;
+begin
+  if (FWeather <> 1) and (FWeather <> 2) then
+    Exit;
+  if (FGridW < 8) or (FGridH < 8) or (FGridZ < 8) then
+    Exit;   // tiny test worlds collect nothing
+  Drops := 1 + Trunc(SBXRnd * 2.0);   // 1..2 cells per tick
+  for K := 0 to Drops - 1 do
+  begin
+    X := 1 + Trunc(SBXRnd * (FGridW - 2));
+    Z := 1 + Trunc(SBXRnd * (FGridZ - 2));
+    Y := FGridH - 2 - Trunc(SBXRnd * 3.0);   // ceiling band of 3 rows
+    { Open sky only: the column below the seeded cell holds no terrain this
+      high up, so the drop falls freely instead of sealing a vault. }
+    if HeightAt(X, Z) >= Y - 1 then
+      Continue;
+    S.X := X;
+    S.Y := Y;
+    S.Z := Z;
+    if FWeather = 1 then
+      S.Mat := SBX_MAT_WATER
+    else
+      S.Mat := SBX_MAT_SNOW;
+    S.Vel := 0;
+    S.Payload := False;
+    S.ClusterID := 0;
+    S.DebrisClear := False;
+    FWrites.Add(S);
+  end;
 end;
 
 { Removes the whole enemy army without wreck debris, stops every enemy
@@ -1485,13 +1625,49 @@ begin
   Result := FHeight[X + FGridW * Z];
 end;
 
+{ Depth of the water standing on a column. The heightmap reports the water
+  surface as the topmost solid voxel of a flooded column, so the depth is
+  the distance down to the supporting solid cell in FBed. Columns without
+  a water top (or before the bed map arrives) report 0 - dry ground. }
+function TSandboxGame.WaterDepth(X, Z: Integer): Integer;
+var
+  Top, Bed: Integer;
+begin
+  Result := 0;
+  if (X < 0) or (X >= FGridW) or (Z < 0) or (Z >= FGridZ) then
+    Exit;
+  if (not FHeightValid) or (not FBedValid) or (not FSurfaceValid) then
+    Exit;
+  if FSurface[X + FGridW * Z] <> SBX_MAT_WATER then
+    Exit;
+  Top := FHeight[X + FGridW * Z];
+  Bed := FBed[X + FGridW * Z];
+  if Bed < Top then
+    Result := Top - Bed;
+end;
+
+{ Ground level of the column, searched from the unit's own foot height:
+  a column height up to SBX_MAX_STEP above BaseY counts as a walkable
+  step, everything higher (a roof, floating wood above the unit) is
+  ignored so a unit never teleports onto overhanging structures. Falls
+  of any depth follow the terrain down as before. }
+function TSandboxGame.GroundFrom(X, Z, BaseY: Integer): Integer;
+var
+  H: Integer;
+begin
+  H := HeightAt(X, Z);
+  if H + 1 > BaseY + SBX_MAX_STEP then
+    Result := BaseY   // blocked above the step height: stay on the level
+  else
+    Result := H + 1;
+end;
+
 { Walkable = inside the field with a solid ground column. Steam and fire are
   invisible here by construction (the heightmap never reports gases), so
   FindPath and UpdateUnits can never route a unit over a steam puff. }
 function TSandboxGame.Walkable(X, Z: Integer): Boolean;
 begin
-  Result := (X >= 1) and (X < FGridW - 1) and (Z >= 1) and (Z < FGridZ - 1)
-    and FHeightValid and (FHeight[X + FGridW * Z] >= 2);
+  Result := (X >= 1) and (X < FGridW - 1) and (Z >= 1) and (Z < FGridZ - 1) and FHeightValid and (FHeight[X + FGridW * Z] >= 2);
 end;
 
 function TSandboxGame.PlayerBaseX: Integer;
@@ -1632,45 +1808,28 @@ begin
   Result := HeightAt(X, Z);
 end;
 
-const
-  SBX_GRAV_MORTAR = 30.0;   // parabola gravity (voxels/s^2)
-  SBX_GRAV_ROCKET = 18.0;
-  SBX_GRAV_SHELL = 6.0;
-
-var
-  { Deterministic LCG - the game logic runs exclusively on the worker
-    thread, so no locking is required (System.Random is not thread-safe). }
-  SBXSeed: Cardinal = $2F6E2B1;
-
-function SBXRnd: Single;
-begin
-  SBXSeed := SBXSeed * 1664525 + 1013904223;
-  Result := (SBXSeed shr 8) and $FFFFFF / 16777216.0;
-end;
-
 { Local unit footprint cell -> absolute grid cell (Rot = 90-degree steps). }
-procedure SBXLocalToWorld(Rot, OX, OY, OZ, LX, LY, LZ, FW, FD: Integer;
-  out WX, WY, WZ: Integer);
+procedure SBXLocalToWorld(Rot, OX, OY, OZ, LX, LY, LZ, FW, FD: Integer; out WX, WY, WZ: Integer);
 begin
   case Rot and 3 of
     1:
-    begin
-      WX := OX + LZ;
-      WY := OY + LY;
-      WZ := OZ + FW - 1 - LX;
-    end;
+      begin
+        WX := OX + LZ;
+        WY := OY + LY;
+        WZ := OZ + FW - 1 - LX;
+      end;
     2:
-    begin
-      WX := OX + FW - 1 - LX;
-      WY := OY + LY;
-      WZ := OZ + FD - 1 - LZ;
-    end;
+      begin
+        WX := OX + FW - 1 - LX;
+        WY := OY + LY;
+        WZ := OZ + FD - 1 - LZ;
+      end;
     3:
-    begin
-      WX := OX + FD - 1 - LZ;
-      WY := OY + LY;
-      WZ := OZ + LX;
-    end;
+      begin
+        WX := OX + FD - 1 - LZ;
+        WY := OY + LY;
+        WZ := OZ + LX;
+      end;
   else
     WX := OX + LX;
     WY := OY + LY;
@@ -1731,8 +1890,14 @@ end;
     - Extra cost for height differences makes tanks prefer gentle sand ramps
       over steep crater edges; deep water columns (height below the ground
       line minus 4) carry an extra penalty as well.
+    - Water depth rules per unit kind, measured between the water surface
+      and the supporting solid cell of the neighbour column: tanks pay
+      +8.0 step costs on shallow water (depth 1) and never enter depth >= 2;
+      catlings swim every depth and pay +4.0 on shallow and +8.0 on deeper
+      water, so dry routes win first. Helicopters never run A* (they fly
+      straight to the order point) and stay unaffected by water depth.
 ============================================================================= }
-function TSandboxGame.FindPath(SX, SZ, TX, TZ: Integer): TList<TPoint>;
+function TSandboxGame.FindPath(SX, SZ, TX, TZ: Integer; AKind: TSbxUnitKind): TList<TPoint>;
 var
   N, StartIdx, TargetIdx, Cur, IdxN, NX, NZ, CX2, CZ2, I, K: Integer;
   G, Parent, Heap, HeapF: array of Integer;
@@ -1742,9 +1907,12 @@ var
   DXs, DZs: array[0..7] of Integer;
   StepCost: array[0..7] of Single;
   DH, WCur, WNext: Integer;
+  WDepth: Integer;    // water depth of the neighbour column
+  WaterCost: Integer; // soft step surcharge of the water depth (0 = dry)
 
   { Pushes (Node, F) onto the binary heap. The heap arrays are pre-allocated
     for N + 1 slots, so no SetLength can ever run inside the search loop. }
+
   procedure HeapPush(Node, F: Integer);
   var
     J, P, TN, TF: Integer;
@@ -1760,8 +1928,12 @@ var
       P := (J - 1) div 2;
       if HeapF[P] <= HeapF[J] then
         Break;
-      TN := Heap[P]; Heap[P] := Heap[J]; Heap[J] := TN;
-      TF := HeapF[P]; HeapF[P] := HeapF[J]; HeapF[J] := TF;
+      TN := Heap[P];
+      Heap[P] := Heap[J];
+      Heap[J] := TN;
+      TF := HeapF[P];
+      HeapF[P] := HeapF[J];
+      HeapF[J] := TF;
       J := P;
     end;
   end;
@@ -1785,8 +1957,12 @@ var
           Inc(C);
         if HeapF[J] <= HeapF[C] then
           Break;
-        TN := Heap[J]; Heap[J] := Heap[C]; Heap[C] := TN;
-        TF := HeapF[J]; HeapF[J] := HeapF[C]; HeapF[C] := TF;
+        TN := Heap[J];
+        Heap[J] := Heap[C];
+        Heap[C] := TN;
+        TF := HeapF[J];
+        HeapF[J] := HeapF[C];
+        HeapF[C] := TF;
         J := C;
       end;
     end;
@@ -1802,10 +1978,30 @@ begin
     Adj := False;
     for I := 1 to 6 do
     begin
-      if Walkable(TX + I, TZ) then begin TX := TX + I; Adj := True; Break; end;
-      if Walkable(TX - I, TZ) then begin TX := TX - I; Adj := True; Break; end;
-      if Walkable(TX, TZ + I) then begin TZ := TZ + I; Adj := True; Break; end;
-      if Walkable(TX, TZ - I) then begin TZ := TZ - I; Adj := True; Break; end;
+      if Walkable(TX + I, TZ) then
+      begin
+        TX := TX + I;
+        Adj := True;
+        Break;
+      end;
+      if Walkable(TX - I, TZ) then
+      begin
+        TX := TX - I;
+        Adj := True;
+        Break;
+      end;
+      if Walkable(TX, TZ + I) then
+      begin
+        TZ := TZ + I;
+        Adj := True;
+        Break;
+      end;
+      if Walkable(TX, TZ - I) then
+      begin
+        TZ := TZ - I;
+        Adj := True;
+        Break;
+      end;
     end;
     if not Adj then
       Exit;
@@ -1817,10 +2013,30 @@ begin
     Adj := False;
     for I := 1 to 6 do
     begin
-      if Walkable(SX + I, SZ) then begin SX := SX + I; Adj := True; Break; end;
-      if Walkable(SX - I, SZ) then begin SX := SX - I; Adj := True; Break; end;
-      if Walkable(SX, SZ + I) then begin SZ := SZ + I; Adj := True; Break; end;
-      if Walkable(SX, SZ - I) then begin SZ := SZ - I; Adj := True; Break; end;
+      if Walkable(SX + I, SZ) then
+      begin
+        SX := SX + I;
+        Adj := True;
+        Break;
+      end;
+      if Walkable(SX - I, SZ) then
+      begin
+        SX := SX - I;
+        Adj := True;
+        Break;
+      end;
+      if Walkable(SX, SZ + I) then
+      begin
+        SZ := SZ + I;
+        Adj := True;
+        Break;
+      end;
+      if Walkable(SX, SZ - I) then
+      begin
+        SZ := SZ - I;
+        Adj := True;
+        Break;
+      end;
     end;
     if not Adj then
       Exit;
@@ -1854,14 +2070,30 @@ begin
   HeapPush(StartIdx, Abs(SX - TX) + Abs(SZ - TZ));
 
   // ---- 8-neighbour offsets: cardinals first, then the 4 diagonals ---------
-  DXs[0] := 1;  DZs[0] := 0;  StepCost[0] := 1.0;
-  DXs[1] := -1; DZs[1] := 0;  StepCost[1] := 1.0;
-  DXs[2] := 0;  DZs[2] := 1;  StepCost[2] := 1.0;
-  DXs[3] := 0;  DZs[3] := -1; StepCost[3] := 1.0;
-  DXs[4] := 1;  DZs[4] := 1;  StepCost[4] := ASTAR_DIAG_COST;
-  DXs[5] := 1;  DZs[5] := -1; StepCost[5] := ASTAR_DIAG_COST;
-  DXs[6] := -1; DZs[6] := 1;  StepCost[6] := ASTAR_DIAG_COST;
-  DXs[7] := -1; DZs[7] := -1; StepCost[7] := ASTAR_DIAG_COST;
+  DXs[0] := 1;
+  DZs[0] := 0;
+  StepCost[0] := 1.0;
+  DXs[1] := -1;
+  DZs[1] := 0;
+  StepCost[1] := 1.0;
+  DXs[2] := 0;
+  DZs[2] := 1;
+  StepCost[2] := 1.0;
+  DXs[3] := 0;
+  DZs[3] := -1;
+  StepCost[3] := 1.0;
+  DXs[4] := 1;
+  DZs[4] := 1;
+  StepCost[4] := ASTAR_DIAG_COST;
+  DXs[5] := 1;
+  DZs[5] := -1;
+  StepCost[5] := ASTAR_DIAG_COST;
+  DXs[6] := -1;
+  DZs[6] := 1;
+  StepCost[6] := ASTAR_DIAG_COST;
+  DXs[7] := -1;
+  DZs[7] := -1;
+  StepCost[7] := ASTAR_DIAG_COST;
 
   while HeapCount > 0 do
   begin
@@ -1901,13 +2133,32 @@ begin
       DH := Abs(WNext - WCur);
       if DH > SBX_MAX_STEP then
         Continue;
+      // water depth of the neighbour column decides per unit kind
+      WDepth := WaterDepth(NX, NZ);
+      WaterCost := 0;
+      if WDepth >= 1 then
+      begin
+        if AKind = sukTank then
+        begin
+          if WDepth >= 2 then
+            Continue;   // deep water: tanks never enter
+          WaterCost := 8000;   // shallow water: tanks pay +8.0
+        end
+        else
+        begin
+          if WDepth = 1 then
+            WaterCost := 4000   // shallow water: swimming catlings pay +4.0
+          else
+            WaterCost := 8000;  // deeper water: catlings swim at +8.0
+        end;
+      end;
       IdxN := NX + FGridW * NZ;
       if Closed[IdxN] then
         Continue;
       // Gentle sand ramps beat steep crater edges: height deltas cost extra,
       // and columns deep below the arena ground line (deep water / trench
       // floors) carry an additional penalty so tanks keep to dry land.
-      NewG := G[Cur] + Trunc(StepCost[I] * 1000) + DH * DH * 400;
+      NewG := G[Cur] + Trunc(StepCost[I] * 1000) + DH * DH * 400 + WaterCost;
       if WNext < FBaseH - 4 then
         NewG := NewG + 800; // deep water / trench floor surcharge
       if NewG < G[IdxN] then
@@ -1948,7 +2199,8 @@ begin
     // backtrack produced target..start -> reverse into start..target
     for I := 0 to Result.Count div 2 - 1 do
     begin
-      CX2 := Result[I].X; CZ2 := Result[I].Y;
+      CX2 := Result[I].X;
+      CZ2 := Result[I].Y;
       Result[I] := Result[Result.Count - 1 - I];
       Result[Result.Count - 1 - I] := Point(CX2, CZ2);
     end;
@@ -1972,8 +2224,10 @@ begin
   B.Force := Force;
   FBlasts.Add(B);
   { Radial explosion flash: warm orange core, intensity scales with force. }
-  SpawnFlash(B.VX, B.VY, B.VZ, 3.0 + Radius * 0.8,
-    1.0, 0.62, 0.24, Min(2.0, 0.8 + Force * 0.12));
+  SpawnFlash(B.VX, B.VY, B.VZ, 3.0 + Radius * 0.8, 1.0, 0.62, 0.24, Min(2.0, 0.8 + Force * 0.12));
+ // if Assigned(FAudio) then
+ //   FAudio.PlayLiveNote(36, 0.9);
+
 end;
 
 { Carves an explosion sphere out of every unit footprint mask (the GPU
@@ -1983,7 +2237,9 @@ end;
 procedure TSandboxGame.DamageAt(VX, VY, VZ, Radius, Force: Integer);
 var
   I, LX, LY, LZ, WX, WY, WZ: Integer;
+  K: Integer;   // flat mask index of the damaged cell
   U: TSbxUnit;
+  T: TSBXTree;  // tree record of a trunk / crown blast
   DX, DY, DZ: Single;
   R2, BestD, Dist, Power: Single;
 begin
@@ -2007,8 +2263,7 @@ begin
         begin
           if U.Mask[U.LocalAt(LX, LY, LZ)] = 0 then
             Continue;
-          SBXLocalToWorld(U.LastRot, U.LastOX, U.LastOY, U.LastOZ,
-            LX, LY, LZ, U.FW, U.FD, WX, WY, WZ);
+          SBXLocalToWorld(U.LastRot, U.LastOX, U.LastOY, U.LastOZ, LX, LY, LZ, U.FW, U.FD, WX, WY, WZ);
           DX := WX - VX;
           DY := WY - VY;
           DZ := WZ - VZ;
@@ -2017,8 +2272,17 @@ begin
           Power := Force - Dist * Force / (Radius + 1.0);
           if Power > 0 then
           begin
-            U.Mask[U.LocalAt(LX, LY, LZ)] := 0;
-            Dec(U.Alive);
+            { Every mask voxel carries SBX_UNIT_VOXEL_HP hit points: the
+              blast drains one per hit and only clears the cell at zero. }
+            K := U.LocalAt(LX, LY, LZ);
+            if U.MaskHP[K] > 1 then
+              Dec(U.MaskHP[K])
+            else
+            begin
+              U.Mask[K] := 0;
+              U.MaskHP[K] := 0;
+              Dec(U.Alive);
+            end;
           end;
         end;
     // Compact clusters: a catling dies as soon as it loses ONE voxel, a tank
@@ -2039,6 +2303,22 @@ begin
       if U.Alive <= SBX_SOLDIER_DIE_AT then
         KillUnit(U, Force);
     end;
+  end;
+  { Trees: a blast overlapping the trunk or crown volume tears the local
+    cells (the GPU pass shatters wood / leaves into falling debris and
+    partly sets them on fire); the soft SDF crown goes with the damaged
+    anchor at once so it never keeps floating over broken voxel cells. }
+  for I := FTrees.Count - 1 downto 0 do
+  begin
+    T := FTrees[I];
+    if Sqr(T.X - VX) + Sqr(T.Z - VZ) > Sqr(Radius + 2.5) then
+      Continue;
+    if (VY < T.Y - 2.0 - Radius) or (VY > T.Y + T.TrunkH + T.CrownR + 2.0 + Radius) then
+      Continue;   // blast far below the roots or above the crown
+    FTrees.Delete(I);
+    { a fire-hot blast ignites some neighbouring leaf cells }
+    if Force >= 6 then
+      SpawnTreeFires(Round(T.X), Round(T.Y + T.TrunkH), Round(T.Z), Radius, Force);
   end;
 end;
 
@@ -2067,9 +2347,13 @@ begin
   P.VZ := DZ / Len * Spd;
   P.Life := 2.5;
   P.Age := 0;   // freshly launched (grace clock starts at 0)
+  P.Payload := 0;   // cannon shells always carry the blast palette
   FProjectiles.Add(P);
   { Muzzle flash at the barrel mouth: short bright white-yellow pop. }
   SpawnFlash(P.X, P.Y, P.Z, 1.6, 1.0, 0.92, 0.70, 0.9);
+//  if Assigned(FAudio) then
+//    FAudio.PlayLiveNote(38, 0.85);
+
 end;
 
 { Mortar / AI shell with a clean throw parabola to the target (fixed
@@ -2079,8 +2363,7 @@ end;
   launcher bed / a sand pile and stick there. The parabola still solves for
   the exact target, and the first SBX_MORTAR_GRACE seconds ignore ground
   collisions at the launch point (see UpdateProjectiles). }
-procedure TSandboxGame.FireArc(OX, OY, OZ, TX, TY, TZ: Single;
-  AKind: TSbxProjKind; Enemy: Boolean);
+procedure TSandboxGame.FireArc(OX, OY, OZ, TX, TY, TZ: Single; AKind: TSbxProjKind; Enemy: Boolean);
 var
   P: TSbxProjectile;
   T, GroundY, LiftY, VY0, VY1: Single;
@@ -2091,8 +2374,7 @@ begin
     T := 2.4;
   // start well above the terrain at the launch column;
   // max(GroundY + 4, requested Y) guarantees clear air.
-  GroundY := HeightAt(Round(EnsureRange(OX, 1, FGridW - 2)),
-    Round(EnsureRange(OZ, 1, FGridZ - 2)));
+  GroundY := HeightAt(Round(EnsureRange(OX, 1, FGridW - 2)), Round(EnsureRange(OZ, 1, FGridZ - 2)));
   LiftY := Max(GroundY + 4.0, OY);
   { Arc ceiling: the apex of the free parabola stays at or below
     FGridH - 3 so shots stay inside the visible sky volume. When the free
@@ -2116,7 +2398,27 @@ begin
   P.VY := VY1;
   P.Life := T + 1.5;
   P.Age := 0;
+  { the tracer trail colours itself after the mortar charge of the shot }
+  if AKind = pkMortar then
+    P.Payload := FMortarPayload
+  else
+    P.Payload := 0;
   FProjectiles.Add(P);
+  { muzzle flash at the launch: short bright pop tinted after the payload }
+  case P.Payload of
+    SBX_MAT_SAND:
+      SpawnFlash(P.X, P.Y, P.Z, 1.8, 0.90, 0.80, 0.45, 0.9);
+    SBX_MAT_WATER:
+      SpawnFlash(P.X, P.Y, P.Z, 1.8, 0.35, 0.70, 1.00, 0.9);
+    SBX_MAT_OIL:
+      SpawnFlash(P.X, P.Y, P.Z, 1.8, 0.75, 0.50, 0.20, 0.9);
+    SBX_MAT_LAVA:
+      SpawnFlash(P.X, P.Y, P.Z, 1.8, 1.00, 0.42, 0.12, 0.9);
+    SBX_MAT_NITRO:
+      SpawnFlash(P.X, P.Y, P.Z, 1.8, 0.30, 0.95, 0.40, 0.9);
+  else
+    SpawnFlash(P.X, P.Y, P.Z, 1.8, 1.00, 0.85, 0.45, 0.9);
+  end;
 end;
 
 procedure TSandboxGame.FireMortar(TX, TY, TZ: Single);
@@ -2229,8 +2531,7 @@ begin
           begin
             if U.Mask[U.LocalAt(LX, LY, LZ)] = 0 then
               Continue;
-            SBXLocalToWorld(U.LastRot, U.LastOX, U.LastOY, U.LastOZ,
-              LX, LY, LZ, U.FW, U.FD, WX, WY, WZ);
+            SBXLocalToWorld(U.LastRot, U.LastOX, U.LastOY, U.LastOZ, LX, LY, LZ, U.FW, U.FD, WX, WY, WZ);
             { No armor footprint to free - living units never stamp armor voxels into
     the grid, so there is no ghost-write race and no clear pass here. }
             S.X := WX;
@@ -2349,13 +2650,11 @@ begin
   SpawnFlash(U.CX, U.BaseY + 1.0, U.CZ, 4.0, 1.0, 0.45, 0.12, 1.4);
   { The directly controlled unit died - hand control back to the RTS camera
     at once (FControlledUnitIdx would point at a dying list entry). }
-  if (FControlledUnitIdx >= 0) and (FControlledUnitIdx < FUnits.Count)
-    and (FUnits[FControlledUnitIdx] = U) then
+  if (FControlledUnitIdx >= 0) and (FControlledUnitIdx < FUnits.Count) and (FUnits[FControlledUnitIdx] = U) then
     FControlledUnitIdx := -1;
 end;
 
-procedure TSandboxGame.SpawnUnit(AKind: TSbxUnitKind; AIsEnemy: Boolean;
-  AX, AZ: Integer);
+procedure TSandboxGame.SpawnUnit(AKind: TSbxUnitKind; AIsEnemy: Boolean; AX, AZ: Integer);
 var
   U: TSbxUnit;
   SideH: Integer;
@@ -2394,6 +2693,9 @@ begin
   U.FireCd := 1.0 + SBXRnd * 2.0;
   FUnits.Add(U);
   StampUnit(U);
+  if FGameStarted and Assigned(FAudio) then
+    FAudio.PlaySoundEffect(FSfxDir + '43 - Useful Sound 23.wav', 0.75);
+
 end;
 
 { Spawn button path for ground units. A small SPIRAL SEARCH around the
@@ -2406,8 +2708,7 @@ end;
   onto a module tower or onto another unit. The unit rests at Y = HeightAt
   + 0.5 (sub-voxel Single, never BELOW the terrain), and the bookkeeping
   update makes it visible at once. }
-procedure TSandboxGame.SpawnUnitAtBase(AKind: TSbxUnitKind; AIsEnemy: Boolean;
-  AX, AZ: Integer);
+procedure TSandboxGame.SpawnUnitAtBase(AKind: TSbxUnitKind; AIsEnemy: Boolean; AX, AZ: Integer);
 var
   Ring, K, DX, DZ, SX, SZ: Integer;
   Found: Boolean;
@@ -2417,14 +2718,12 @@ var
   { A spawn column is FREE when it is walkable real ground, carries no wall
     / roof (surface not WALL and height close to the arena ground line) and
     no other unit stands within the lateral separation distance. }
+
   function SpawnColumnFree(X, Z: Integer): Boolean;
   begin
     { The height band follows the half's own ground line: on dam arenas the
     reservoir-side terrace accepts its own spawn height. }
-    Result := Walkable(X, Z)
-      and (Abs(HeightAt(X, Z) - SideBaseH(Ord(AIsEnemy))) <= 6)
-      and ((not FSurfaceValid) or (FSurface[X + FGridW * Z] <> SBX_MAT_WALL))
-      and (not OccupiedByUnit(X, Z, Sep));
+    Result := Walkable(X, Z) and (Abs(HeightAt(X, Z) - SideBaseH(Ord(AIsEnemy))) <= 6) and ((not FSurfaceValid) or (FSurface[X + FGridW * Z] <> SBX_MAT_WALL)) and (not OccupiedByUnit(X, Z, Sep));
   end;
 
 begin
@@ -2515,8 +2814,7 @@ begin
   // count the already living helis of this team -> the ring offset below
   N := 0;
   for I := 0 to FUnits.Count - 1 do
-    if (not FUnits[I].Dying) and (FUnits[I].Kind = sukHeli)
-      and (FUnits[I].IsEnemy = AIsEnemy) then
+    if (not FUnits[I].Dying) and (FUnits[I].Kind = sukHeli) and (FUnits[I].IsEnemy = AIsEnemy) then
       Inc(N);
   Ang := N * 2.4;                    // ~137 degree steps: well spread ring
   R := 2.6 + 0.9 * (N mod 5);        // 2.6..6.2 voxels, slowly widening
@@ -2596,7 +2894,7 @@ begin
     FLastPathLen := 1;
     Exit;
   end;
-  P := FindPath(Round(U.CX), Round(U.CZ), TX, TZ);
+  P := FindPath(Round(U.CX), Round(U.CZ), TX, TZ, U.Kind);
   if P = nil then
     Exit;
   // remember the outcome for the status line (host reads LastPathFound /
@@ -2619,6 +2917,8 @@ var
   NY: Integer;
   SlopeF: Single;    // uphill speed factor of the slope alignment
   CliffBlk: Boolean; // cliff ahead blocks the move
+  TngX, TngZ: Single; // contour-tangent slide at a blocking cliff
+  SiloX, SiloY, SiloZ: Integer; // enemy silo anchor of the auto-target
   SlopeF2: Single;   // slope factor of the controlled unit
   Cliff2: Boolean;   // cliff flag of the controlled unit
 begin
@@ -2669,7 +2969,7 @@ begin
       else
       begin
         U.Rot := SBXQuantRot(U.Angle);
-        NY := HeightAt(Round(U.CX), Round(U.CZ)) + 1;
+        NY := GroundFrom(Round(U.CX), Round(U.CZ), U.BaseY);
         if NY <> U.BaseY then
         begin
           U.BaseY := NY;
@@ -2759,6 +3059,47 @@ begin
           BestD := D;
         end;
       end;
+    { Enemy rocket silo: an intact enemy silo inside weapon range draws
+      fire like a unit - turret and body turn onto it and the weapon
+      shoots at its anchor. }
+    if (Best = nil) and SiloIntact(Ord(not U.IsEnemy)) then
+    begin
+      if SiloPos(Ord(not U.IsEnemy), SiloX, SiloY, SiloZ) then
+      begin
+        D := Hypot(SiloX + 0.5 - U.CX, SiloZ + 0.5 - U.CZ);
+        if D <= Rng then
+        begin
+          if U.Kind = sukTank then
+            U.TurretYaw := ArcTan2(SiloZ + 0.5 - U.CZ, SiloX + 0.5 - U.CX)
+          else
+            U.DesiredAngle := ArcTan2(SiloZ + 0.5 - U.CZ, SiloX + 0.5 - U.CX);
+          if U.FireCd <= 0 then
+          begin
+            if U.Kind = sukHeli then
+            begin
+              FireShell(U, SiloX + 0.5, SiloY + 1.0, SiloZ + 0.5);
+              U.LaserTX := SiloX + 0.5;
+              U.LaserTY := SiloY + 1.0;
+              U.LaserTZ := SiloZ + 0.5;
+              U.LaserVisTimer := SBX_LASER_TIME;
+            end
+            else if U.Kind = sukSoldier then
+            begin
+              U.LaserTX := SiloX + 0.5;
+              U.LaserTY := SiloY;
+              U.LaserTZ := SiloZ + 0.5;
+              U.LaserVisTimer := SBX_LASER_TIME;
+              FireShell(U, SiloX + 0.5, SiloY, SiloZ + 0.5);
+              U.CatState := Ord(csShoot);
+              U.CatT := 0.30;
+            end
+            else
+              FireShell(U, SiloX + 0.5, SiloY, SiloZ + 0.5);
+            U.FireCd := CD;
+          end;
+        end;
+      end;
+    end;
     if Assigned(Best) then
     begin
       if U.Kind = sukTank then
@@ -2895,8 +3236,23 @@ begin
           UpdateUnitSlope(U, SlopeF, CliffBlk);
           if CliffBlk then
           begin
-            // vertical cliff above the step height: the move is refused
-            U.DesiredAngle := U.Angle + 0.6;
+            { Vertical cliff above the step height: slide sideways along
+              the hill contour. The tangent keeps the unit moving at full
+              speed along the blocking ridge line, so a ramp crest or a
+              terraced slope never pins the tank. }
+            TngX := -MVZ / MVLen;
+            TngZ := MVX / MVLen;
+            { pick the tangent direction that still follows the intended
+              travel (positive dot with the desired move vector) }
+            if (TngX * MVX + TngZ * MVZ) < 0.0 then
+            begin
+              TngX := -TngX;
+              TngZ := -TngZ;
+            end;
+            U.CX := U.CX + TngX * U.Speed * SlopeF * Dt;
+            U.CZ := U.CZ + TngZ * U.Speed * SlopeF * Dt;
+            U.CX := EnsureRange(U.CX, 1.5, FGridW - 2.5);
+            U.CZ := EnsureRange(U.CZ, 1.5, FGridZ - 2.5);
           end
           else
           begin
@@ -3016,7 +3372,7 @@ begin
     else
       U.Angle := SBXDeltaAngle(U.Angle, U.DesiredAngle, SBX_TURN_RATE * 0.6 * Dt);
     U.Rot := SBXQuantRot(U.Angle);
-    NY := HeightAt(Round(U.CX), Round(U.CZ)) + 1;
+    NY := GroundFrom(Round(U.CX), Round(U.CZ), U.BaseY);
     if NY <> U.BaseY then
     begin
       U.BaseY := NY;
@@ -3040,6 +3396,7 @@ var
   I, J, GY: Integer;
   P: TSbxProjectile;
   U: TSbxUnit;
+  T: TSBXTree;   // tree record of a trunk / crown collision
   Step, Grav: Single;
   Hit: Boolean;
 
@@ -3049,11 +3406,26 @@ var
     VX, VY, VZ: Integer;
   begin
     case P.Kind of
-      pkMortar: begin R := 4; F := 9; end;
-      pkRocket: begin R := 4; F := 8; end;
-      pkShell: begin R := 2; F := 7; end;
+      pkMortar:
+        begin
+          R := 4;
+          F := 9;
+        end;
+      pkRocket:
+        begin
+          R := 4;
+          F := 8;
+        end;
+      pkShell:
+        begin
+          R := 2;
+          F := 7;
+        end;
     else
-      begin R := 3; F := 8; end; // pkEnemyShell
+      begin
+        R := 3;
+        F := 8;
+      end; // pkEnemyShell
     end;
     VX := Trunc(EnsureRange(P.X, 1, FGridW - 2));
     VY := Trunc(EnsureRange(P.Y, 1, FGridH - 2));
@@ -3085,8 +3457,10 @@ begin
       Continue;
     end;
     case P.Kind of
-      pkRocket: Grav := SBX_GRAV_ROCKET;
-      pkShell: Grav := SBX_GRAV_SHELL;
+      pkRocket:
+        Grav := SBX_GRAV_ROCKET;
+      pkShell:
+        Grav := SBX_GRAV_SHELL;
     else
       Grav := SBX_GRAV_MORTAR;
     end;
@@ -3103,8 +3477,7 @@ begin
         detonates only on a solid terrain / unit impact or when it descends
         back below ground level. The side walls and the floor stay hard
         bounds - a shell that leaves them is gone for good. }
-      if (P.X < 1) or (P.X > FGridW - 2) or (P.Z < 1) or (P.Z > FGridZ - 2)
-        or (P.Y < 1) then
+      if (P.X < 1) or (P.X > FGridW - 2) or (P.Z < 1) or (P.Z > FGridZ - 2) or (P.Y < 1) then
       begin
         { During the launch grace the box walls of the launch area do not
           detonate a mortar either - only the hard world bounds (handled
@@ -3144,9 +3517,22 @@ begin
         U := FUnits[J];
         if U.Dying or (U.IsEnemy = P.Enemy) then
           Continue;
-        if (Abs(U.CX - P.X) < 3.5) and (Abs(U.CZ - P.Z) < 3.5)
-          and (P.Y > U.PosY - 2) and (P.Y < U.PosY + U.FH + 2)
-          and (Hypot(U.CX - P.X, U.CZ - P.Z) < 2.4) then
+        if (Abs(U.CX - P.X) < 3.5) and (Abs(U.CZ - P.Z) < 3.5) and (P.Y > U.PosY - 2) and (P.Y < U.PosY + U.FH + 2) and (Hypot(U.CX - P.X, U.CZ - P.Z) < 2.4) then
+        begin
+          Hit := True;
+          Break;
+        end;
+      end;
+    end;
+    if not Hit then
+    begin
+      { tree voxel collision: shots strike trunk and crown cells at any
+        height, so a shell fired into a canopy detonates there instead of
+        flying through the leaves. }
+      for J := 0 to FTrees.Count - 1 do
+      begin
+        T := FTrees[J];
+        if (Abs(T.X - P.X) < 1.8) and (Abs(T.Z - P.Z) < 1.8) and (P.Y > T.Y - 1.0) and (P.Y < T.Y + T.TrunkH + T.CrownR + 1.5) and (Hypot(T.X - P.X, T.Z - P.Z) < 1.6) then
         begin
           Hit := True;
           Break;
@@ -3300,6 +3686,7 @@ begin
     P.VY := Sin(FHeli.Pitch) * 30.0;
     P.Life := 4.0;
     P.Age := 0;   // grace clock of a fresh rocket starts at 0
+    P.Payload := 0;   // rockets keep the warm blast-orange palette
     FProjectiles.Add(P);
     FHeli.FireCd := SBX_HELI_ROCKET_CD;
   end;
@@ -3488,8 +3875,10 @@ begin
           TI := TreeAt(X, Z);
           if TI >= 0 then
             FTrees.Delete(TI);
-          DropDustPuff(X + 0.5, U.BaseY + 1.2, Z + 0.5,
-            1.6 + SBXRnd, 0.9 + SBXRnd * 0.5);
+          DropDustPuff(X + 0.5, U.BaseY + 1.2, Z + 0.5, 1.6 + SBXRnd, 0.9 + SBXRnd * 0.5);
+          if Assigned(FAudio) then
+            FAudio.PlaySoundEffect(FSfxDir + '51 - Crunch 5.wav', 0.65);
+
           Break;
         end;
     end;
@@ -3551,10 +3940,8 @@ begin
     Len := Hypot(PushX, PushZ);
     if Len > 0.001 then
     begin
-      U.CX := EnsureRange(U.CX + (PushX / Len) * SEPARATION_SPEED * 0.04,
-        1.5, FGridW - 2.5);
-      U.CZ := EnsureRange(U.CZ + (PushZ / Len) * SEPARATION_SPEED * 0.04,
-        1.5, FGridZ - 2.5);
+      U.CX := EnsureRange(U.CX + (PushX / Len) * SEPARATION_SPEED * 0.04, 1.5, FGridW - 2.5);
+      U.CZ := EnsureRange(U.CZ + (PushZ / Len) * SEPARATION_SPEED * 0.04, 1.5, FGridZ - 2.5);
       U.StampDirty := True;   // the internal collision footprint follows
     end;
   end;
@@ -3594,6 +3981,7 @@ var
   { Drops the grabbed material 7..12 voxels behind the catling with a wide
     -5..+5 lateral scatter, preferring the lowest column of the drop zone
     so the spoil spreads into a low natural mound instead of a tall wall. }
+
   function DepositSpoil(AMat: Integer): Boolean;
   var
     TryK, BBK, BLat, WX, WZ, WY, BestX, BestZ, BestH: Integer;
@@ -3653,8 +4041,7 @@ begin
   Dec(U.DigTimer);
   if U.DigTimer > 0 then
     Exit;
-  U.DigTimer := SBX_DIG_INTERVAL_MIN + Trunc(SBXRnd *
-    (SBX_DIG_INTERVAL_MAX - SBX_DIG_INTERVAL_MIN + 1));
+  U.DigTimer := SBX_DIG_INTERVAL_MIN + Trunc(SBXRnd * (SBX_DIG_INTERVAL_MAX - SBX_DIG_INTERVAL_MIN + 1));
   FwdX := Cos(U.Angle);
   FwdZ := Sin(U.Angle);
   PerpX := -FwdZ;
@@ -3667,8 +4054,7 @@ begin
   for K := 0 to FUnits.Count - 1 do
   begin
     T := FUnits[K];
-    if (T = U) or T.Dying or T.IsEnemy or (T.Kind <> sukTank)
-      or (not T.Buried) then
+    if (T = U) or T.Dying or T.IsEnemy or (T.Kind <> sukTank) or (not T.Buried) then
       Continue;
     BD := Hypot(T.CX - U.CX, T.CZ - U.CZ);
     if BD < BestD then
@@ -3751,14 +4137,27 @@ begin
   while (Tries < 3) and (DigMat = 0) do
   begin
     case Tries of
-      0: begin LX := Round(U.CX + FwdX * 2.0); LY := U.BaseY - 1; LZ := Round(U.CZ + FwdZ * 2.0); end;
-      1: begin LX := Round(U.CX + FwdX * 2.0); LY := U.BaseY - 2; LZ := Round(U.CZ + FwdZ * 2.0); end;
+      0:
+        begin
+          LX := Round(U.CX + FwdX * 2.0);
+          LY := U.BaseY - 1;
+          LZ := Round(U.CZ + FwdZ * 2.0);
+        end;
+      1:
+        begin
+          LX := Round(U.CX + FwdX * 2.0);
+          LY := U.BaseY - 2;
+          LZ := Round(U.CZ + FwdZ * 2.0);
+        end;
     else
-       begin LX := Round(U.CX + FwdX * 1.0); LY := U.BaseY - 2; LZ := Round(U.CZ + FwdZ * 1.0); end;
+      begin
+        LX := Round(U.CX + FwdX * 1.0);
+        LY := U.BaseY - 2;
+        LZ := Round(U.CZ + FwdZ * 1.0);
+      end;
     end;
     Inc(Tries);
-    if (LX < 1) or (LX > FGridW - 2) or (LY < 0) or (LY >= FGridH - 1)
-      or (LZ < 1) or (LZ > FGridZ - 2) then
+    if (LX < 1) or (LX > FGridW - 2) or (LY < 0) or (LY >= FGridH - 1) or (LZ < 1) or (LZ > FGridZ - 2) then
       Continue;
     if HeightAt(LX, LZ) < LY then
       Continue;   // nothing left to dig at this depth
@@ -3875,8 +4274,7 @@ begin
   Dec(U.DigTimer);
   if U.DigTimer > 0 then
     Exit;
-  U.DigTimer := SBX_DIG_INTERVAL_MIN + Trunc(SBXRnd *
-    (SBX_DIG_INTERVAL_MAX - SBX_DIG_INTERVAL_MIN + 1));
+  U.DigTimer := SBX_DIG_INTERVAL_MIN + Trunc(SBXRnd * (SBX_DIG_INTERVAL_MAX - SBX_DIG_INTERVAL_MIN + 1));
   // advance along the normalized DigStart -> DigEnd line
   DX := U.DigEndX - U.DigStartX;
   DZ := U.DigEndZ - U.DigStartZ;
@@ -3952,8 +4350,7 @@ begin
     begin
       BX := Round(U.CX - FwdX * K);
       BZ := Round(U.CZ - FwdZ * K);
-      if (BX >= 1) and (BX <= FGridW - 2) and (BZ >= 1) and (BZ <= FGridZ - 2)
-        and (HeightAt(BX, BZ) > U.DigTunY) then
+      if (BX >= 1) and (BX <= FGridW - 2) and (BZ >= 1) and (BZ <= FGridZ - 2) and (HeightAt(BX, BZ) > U.DigTunY) then
       begin
         WX := BX;
         WZ := BZ;
@@ -3973,8 +4370,7 @@ begin
         WX := LX - Round(PerpX) * 2;
         WZ := LZ - Round(PerpZ) * 2;
       end;
-      if (WX < 1) or (WX > FGridW - 2) or (WZ < 1) or (WZ > FGridZ - 2)
-        or (HeightAt(WX, WZ) <= U.DigTunY) then
+      if (WX < 1) or (WX > FGridW - 2) or (WZ < 1) or (WZ > FGridZ - 2) or (HeightAt(WX, WZ) <= U.DigTunY) then
       begin
         WX := -1;
         WZ := -1;
@@ -4011,8 +4407,7 @@ begin
         SZ := LZ + Round(PerpZ) * Q;
         for SY := U.DigTunY + 1 to U.DigTunY + 4 do
         begin
-          if (SX < 1) or (SX > FGridW - 2) or (SZ < 1) or (SZ > FGridZ - 2)
-            or (SY < 1) or (SY >= FGridH - 1) then
+          if (SX < 1) or (SX > FGridW - 2) or (SZ < 1) or (SZ > FGridZ - 2) or (SY < 1) or (SY >= FGridH - 1) then
             Continue;
           S.X := SX;
           S.Y := SY;
@@ -4032,8 +4427,7 @@ begin
       SX := LX + Round(PerpX) * Q;
       SZ := LZ + Round(PerpZ) * Q;
       SY := U.DigTunY + 5;
-      if (SX >= 1) and (SX <= FGridW - 2) and (SZ >= 1) and (SZ <= FGridZ - 2)
-        and (SY >= 1) and (SY < FGridH - 1) then
+      if (SX >= 1) and (SX <= FGridW - 2) and (SZ >= 1) and (SZ <= FGridZ - 2) and (SY >= 1) and (SY < FGridH - 1) then
       begin
         S.X := SX;
         S.Y := SY;
@@ -4091,8 +4485,7 @@ end;
       rocket salvo. The nose follows the steering (Pitch lerps with speed).
   The frame Dt is clamped to <= 0.05 s by the caller, so a hitch can never
   teleport the unit across the field. }
-procedure TSandboxGame.UpdateControlledUnit(Dt: Single;
-  const Input: TSbxControlInput);
+procedure TSandboxGame.UpdateControlledUnit(Dt: Single; const Input: TSbxControlInput);
 var
   U: TSbxUnit;
   MVX, MVZ, MVLen, Spd, NewX, NewY, NewZ, GY: Single;
@@ -4200,7 +4593,7 @@ begin
       UpdateUnitSlope(U, SlopeF3, Cliff3);
       if Cliff3 and Input.MoveFwd then
       begin
-        // cliff ahead: refuse the forward drive (reverse stays free)
+        { cliff ahead: refuse the forward drive (reverse stays free) }
         U.Shudder := 0.2;
       end
       else
@@ -4208,8 +4601,16 @@ begin
         Spd := U.Speed * SlopeF3 * Dt;
         if Input.MoveBack then
           Spd := -Spd * 0.5;
-        U.CX := EnsureRange(U.CX + Cos(U.Angle) * Spd, 1.5, FGridW - 2.5);
-        U.CZ := EnsureRange(U.CZ + Sin(U.Angle) * Spd, 1.5, FGridZ - 2.5);
+        if Cliff3 and Input.MoveBack then
+        begin
+          { cliff behind on the reverse line: keep the turn usable }
+          U.Shudder := 0.2;
+        end
+        else
+        begin
+          U.CX := EnsureRange(U.CX + Cos(U.Angle) * Spd, 1.5, FGridW - 2.5);
+          U.CZ := EnsureRange(U.CZ + Sin(U.Angle) * Spd, 1.5, FGridZ - 2.5);
+        end;
       end;
     end;
     // hull turn (slower than a catling's)
@@ -4220,13 +4621,11 @@ begin
 
 
     // mouse turret: absolute yaw, smoothed
-    U.TurretYaw := SBXDeltaAngle(U.TurretYaw, Input.TurretYaw,
-      SBX_TURN_RATE * 0.8 * Dt);
+    U.TurretYaw := SBXDeltaAngle(U.TurretYaw, Input.TurretYaw, SBX_TURN_RATE * 0.8 * Dt);
     // LMB = cannon (blocked while buried - see above)
     if Input.Fire and (U.FireCd <= 0) then
     begin
-      FireShell(U, U.CX + Cos(U.TurretYaw) * 8.0,
-        U.BaseY + U.FH * 0.5, U.CZ + Sin(U.TurretYaw) * 8.0);
+      FireShell(U, U.CX + Cos(U.TurretYaw) * 8.0, U.BaseY + U.FH * 0.5, U.CZ + Sin(U.TurretYaw) * 8.0);
       U.FireCd := SBX_TANK_CD;
     end;
     Exit;
@@ -4316,8 +4715,7 @@ begin
         X := Round(U.CX + FwdX * 2.0) + DX;
         Y := U.BaseY + DY;
         Z := Round(U.CZ + FwdZ * 2.0) + DZ;
-        if (X < 1) or (X > FGridW - 2) or (Y < 1) or (Y > FGridH - 2)
-          or (Z < 1) or (Z > FGridZ - 2) then
+        if (X < 1) or (X > FGridW - 2) or (Y < 1) or (Y > FGridH - 2) or (Z < 1) or (Z > FGridZ - 2) then
           Continue;
         S.X := X;
         S.Y := Y;
@@ -4513,6 +4911,41 @@ begin
   FFlashCount := Live;
 end;
 
+{ Scatters MAT_FIRE cells into the crown area around (CX, CY, CZ): a few
+  open cells near the blast ignite and burn out on their own (the GPU
+  fire rule spreads them onto neighbouring wood / leaf cells). }
+procedure TSandboxGame.SpawnTreeFires(CX, CY, CZ, Radius, Force: Integer);
+var
+  DX, DY, DZ, Cnt, MaxCells: Integer;
+  S: TSBXStamp;
+begin
+  if (FGridW < 8) or (FGridH < 8) or (FGridZ < 8) then
+    Exit;
+  MaxCells := Max(2, Radius div 2);
+  Cnt := 0;
+  for DY := 0 to 1 do
+    for DX := -1 to 1 do
+      for DZ := -1 to 1 do
+      begin
+        if Cnt >= MaxCells then
+          Exit;
+        if (DX = 0) and (DZ = 0) and (DY = 0) then
+          Continue;
+        if SBXRnd > 0.45 then
+          Continue;   // sparse ignition, not a solid fire block
+        S.X := EnsureRange(CX + DX, 1, FGridW - 2);
+        S.Y := EnsureRange(CY + DY, 2, FGridH - 2);
+        S.Z := EnsureRange(CZ + DZ, 1, FGridZ - 2);
+        S.Mat := SBX_MAT_FIRE;
+        S.Vel := 0;
+        S.Payload := False;
+        S.ClusterID := 0;
+        S.DebrisClear := False;
+        FWrites.Add(S);
+        Inc(Cnt);
+      end;
+end;
+
 { =============================================================================
   TERRAIN SLOPE ALIGNMENT (ground units)
 ============================================================================= }
@@ -4521,12 +4954,12 @@ end;
   along its heading (~1.5 voxels out), derives the clamped pitch / roll
   angles and eases the unit toward them. The returned SpeedFactor slows
   uphill drives; Cliff reports a step higher than SBX_MAX_STEP ahead. }
-procedure TSandboxGame.UpdateUnitSlope(U: TSbxUnit; out SpeedFactor: Single;
-  out Cliff: Boolean);
+procedure TSandboxGame.UpdateUnitSlope(U: TSbxUnit; out SpeedFactor: Single; out Cliff: Boolean);
 var
   FwdX, FwdZ, RgtX, RgtZ: Single;
   HA, HB, HL, HR, Climb, DPitch, DRoll, TPitch, TRoll: Single;
   AX, AZ, BX, BZ, LX, LZ, RX, RZ: Integer;
+  HA1: Integer;   // ground height exactly one column ahead
 begin
   SpeedFactor := 1.0;
   Cliff := False;
@@ -4552,6 +4985,9 @@ begin
   RgtZ := -FwdX;
   AX := Round(U.CX + FwdX * SBX_SLOPE_AHEAD);
   AZ := Round(U.CZ + FwdZ * SBX_SLOPE_AHEAD);
+  { cliff probe: the immediate next grid column along the heading, the
+    same cell the A* neighbours evaluate }
+  HA1 := HeightAt(Round(U.CX + FwdX), Round(U.CZ + FwdZ));
   BX := Round(U.CX - FwdX * SBX_SLOPE_AHEAD);
   BZ := Round(U.CZ - FwdZ * SBX_SLOPE_AHEAD);
   LX := Round(U.CX - RgtX * SBX_SLOPE_AHEAD);
@@ -4562,11 +4998,12 @@ begin
   HB := HeightAt(BX, BZ);
   HL := HeightAt(LX, LZ);
   HR := HeightAt(RX, RZ);
-  { Cliff block: the ground ahead jumps more than the unit step height
-    above the current standing level (BaseY - 1 = the terrain top under
-    the feet), regardless of what the A* corner guards allowed further
-    out. }
-  if (HA - (U.BaseY - 1)) > SBX_MAX_STEP then
+  { Cliff block: the ground one grid column ahead jumps more than the
+    unit step height above the current standing level (BaseY - 1 = the
+    terrain top under the feet). The probe distance matches the A*
+    neighbour steps so every ramp the pathfinder accepts also passes
+    here. }
+  if (HA1 - (U.BaseY - 1)) > SBX_MAX_STEP then
     Cliff := True;
   Climb := (HA - HB) / (2.0 * SBX_SLOPE_AHEAD);
   DPitch := -Climb;
@@ -4577,8 +5014,7 @@ begin
   U.Roll2 := U.Roll2 + (TRoll - U.Roll2) * SBX_SLOPE_SMOOTH;
   // uphill speed: climbing angles cost speed down to SBX_SLOPE_SPEED_MIN
   if Climb > 0.05 then
-    SpeedFactor := 1.0 - (EnsureRange(ArcTan(Climb), 0.0, SBX_SLOPE_MAX_ANG) /
-      SBX_SLOPE_MAX_ANG) * (1.0 - SBX_SLOPE_SPEED_MIN);
+    SpeedFactor := 1.0 - (EnsureRange(ArcTan(Climb), 0.0, SBX_SLOPE_MAX_ANG) / SBX_SLOPE_MAX_ANG) * (1.0 - SBX_SLOPE_SPEED_MIN);
 end;
 
 
@@ -4656,11 +5092,9 @@ begin
   // stands, so clearing the air force needs the pad shot down too.
   Helis := 0;
   for I := 0 to FUnits.Count - 1 do
-    if (not FUnits[I].Dying) and FUnits[I].IsEnemy
-      and (FUnits[I].Kind = sukHeli) then
+    if (not FUnits[I].Dying) and FUnits[I].IsEnemy and (FUnits[I].Kind = sukHeli) then
       Inc(Helis);
-  if (Helis < 2) and (CountTeam(True) < SBX_MAX_ENEMY_UNITS)
-    and ModuleIntact(1, smkPad) then
+  if (Helis < 2) and (CountTeam(True) < SBX_MAX_ENEMY_UNITS) and ModuleIntact(1, smkPad) then
     SpawnHeliUnit(True, EnemyBaseX, FGridZ div 2);
 
   // ---- spawn a standard tank or catling at the AI base --------------------
@@ -4712,9 +5146,7 @@ begin
       shell visibly launches fixed at (SiloX, BaseH + 5.0, SiloZ) - the
       same rule as the player mortar in FireMortar. }
     if SiloIntact(1) and SiloPos(1, EX, EY, EZ) then
-      FireArc(EX + 0.5, EY + 5.0, EZ + 0.5,
-        3 + SBXRnd * (FGridW * 0.45), 0, 2 + SBXRnd * (FGridZ - 5),
-        pkEnemyShell, True);
+      FireArc(EX + 0.5, EY + 5.0, EZ + 0.5, 3 + SBXRnd * (FGridW * 0.45), 0, 2 + SBXRnd * (FGridZ - 5), pkEnemyShell, True);
   end;
 end;
 
@@ -4931,9 +5363,7 @@ var
 begin
   Result := False;
   for I := 0 to FUnits.Count - 1 do
-    if (not FUnits[I].Dying) and FUnits[I].Selected
-      and (FUnits[I].Kind = sukSoldier)
-      and (FUnits[I].DigOrder or (FUnits[I].CatState = Ord(csDig))) then
+    if (not FUnits[I].Dying) and FUnits[I].Selected and (FUnits[I].Kind = sukSoldier) and (FUnits[I].DigOrder or (FUnits[I].CatState = Ord(csDig))) then
       Exit(True);
 end;
 
@@ -5069,27 +5499,26 @@ begin
       Continue;
     case U.LastRot and 3 of
       1:
-      begin
-        LX := U.FW - 1 - (Z - U.LastOZ);
-        LZ := X - U.LastOX;
-      end;
+        begin
+          LX := U.FW - 1 - (Z - U.LastOZ);
+          LZ := X - U.LastOX;
+        end;
       2:
-      begin
-        LX := U.FW - 1 - (X - U.LastOX);
-        LZ := U.FD - 1 - (Z - U.LastOZ);
-      end;
+        begin
+          LX := U.FW - 1 - (X - U.LastOX);
+          LZ := U.FD - 1 - (Z - U.LastOZ);
+        end;
       3:
-      begin
-        LX := Z - U.LastOZ;
-        LZ := U.FD - 1 - (X - U.LastOX);
-      end;
+        begin
+          LX := Z - U.LastOZ;
+          LZ := U.FD - 1 - (X - U.LastOX);
+        end;
     else
       LX := X - U.LastOX;
       LZ := Z - U.LastOZ;
     end;
     LY := Y - U.LastOY;
-    if (LX < 0) or (LX >= U.FW) or (LY < 0) or (LY >= U.FH)
-      or (LZ < 0) or (LZ >= U.FD) then
+    if (LX < 0) or (LX >= U.FW) or (LY < 0) or (LY >= U.FH) or (LZ < 0) or (LZ >= U.FD) then
       Continue;
     if U.Mask[U.LocalAt(LX, LY, LZ)] <> 0 then
       Exit(U);
@@ -5156,6 +5585,9 @@ begin
     if (U.Blueprint[I] <> 0) and (U.Mask[I] = 0) then
     begin
       U.Mask[I] := 1;
+      { the healed cell returns with fresh hit points }
+      if I < Length(U.MaskHP) then
+        U.MaskHP[I] := SBX_UNIT_VOXEL_HP;
       Inc(U.Alive);
       Exit(True);
     end;
@@ -5173,6 +5605,8 @@ begin
     if U.Mask[I] <> 0 then
     begin
       U.Mask[I] := 0;
+      if I < Length(U.MaskHP) then
+        U.MaskHP[I] := 0;
       Dec(U.Alive);
       Exit(True);
     end;
@@ -5256,6 +5690,8 @@ begin
       if (U.Blueprint[K] <> 0) and (Cnt < W.DebrisNear) then
       begin
         U.Mask[K] := 1;
+        if K < Length(U.MaskHP) then
+          U.MaskHP[K] := SBX_UNIT_VOXEL_HP;
         Inc(Cnt);
       end
       else
@@ -5296,8 +5732,7 @@ begin
     end;
     Got := 0;
     for K := W.Loose.Count - 1 downto 0 do
-      if Sqr(W.Loose[K].X - U.CX) + Sqr(W.Loose[K].Z - U.CZ)
-        <= Sqr(SBX_PICKUP_RADIUS) then
+      if Sqr(W.Loose[K].X - U.CX) + Sqr(W.Loose[K].Z - U.CZ) <= Sqr(SBX_PICKUP_RADIUS) then
       begin
         // best-effort removal of the resting debris voxel at the tracked
         // position (ID-tagged, so only our own lineage is taken)
@@ -5352,8 +5787,7 @@ begin
         Rcv := B;
         Don := A;
       end;
-      Give := Min(SBX_MERGE_PER_TICK,
-        Min(Rcv.Total - Rcv.Alive, Don.Alive - SBX_TANK_DRIVE_MIN));
+      Give := Min(SBX_MERGE_PER_TICK, Min(Rcv.Total - Rcv.Alive, Don.Alive - SBX_TANK_DRIVE_MIN));
 
       if Give <= 0 then
         Continue;
@@ -5408,8 +5842,7 @@ begin
         X := Round(FX) + DX;
         Y := Round(PY) + 2 + DY;
         Z := Round(FZ) + DZ;
-        if (X < 1) or (X > FGridW - 2) or (Y < 1) or (Y > FGridH - 2)
-          or (Z < 1) or (Z > FGridZ - 2) then
+        if (X < 1) or (X > FGridW - 2) or (Y < 1) or (Y > FGridH - 2) or (Z < 1) or (Z > FGridZ - 2) then
           Continue;
         S.X := X;
         S.Y := Y;
@@ -5427,8 +5860,7 @@ end;
   MAIN TICK
 ============================================================================= }
 
-procedure TSandboxGame.Update(Dt: Single; const HeliInput: TSbxHeliInput;
-  const ControlInput: TSbxControlInput);
+procedure TSandboxGame.Update(Dt: Single; const HeliInput: TSbxHeliInput; const ControlInput: TSbxControlInput);
 var
   I: Integer;
   U: TSbxUnit;
@@ -5489,12 +5921,13 @@ begin
     UpdateHeliUnits(Dt);     // sukHeli RTS flight (straight, no A*)
     UpdateUnits(Dt);
     UpdateFlashes;          // decay the radial point flash pool
+    SeedPrecipitation;      // sparse rain / snow drips from the open sky
     { Tree anchor upkeep: a crown renders only while its trunk anchor
-      column still reaches the recorded base height (blasts, fire and
-      shovel work collapse it, tanks clear their own crush above). }
+      column still reaches the recorded base height AND its topmost solid
+      cell is still trunk wood or crown foliage (blasts, fire and shovel
+      work collapse it from any height, tanks clear their own crush). }
     for I := FTrees.Count - 1 downto 0 do
-      if HeightAt(Round(FTrees[I].X), Round(FTrees[I].Z)) <
-        Round(FTrees[I].Y) - 1 then
+      if (HeightAt(Round(FTrees[I].X), Round(FTrees[I].Z)) < Round(FTrees[I].Y) - 1) or (FSurfaceValid and (FSurface[Round(FTrees[I].X) + FGridW * Round(FTrees[I].Z)] <> SBX_MAT_PLANT) and (FSurface[Round(FTrees[I].X) + FGridW * Round(FTrees[I].Z)] <> SBX_MAT_WOOD)) then
         FTrees.Delete(I);
     UpdateSteamPuffs(Dt);   // age out the catling-breath puff markers
     UpdatePickup;            // T-1000 loose-part collection
@@ -5530,8 +5963,7 @@ begin
         DropTrackMark(U.CX - FZ * 1.1, U.CZ + FX * 1.1, FX, FZ, 1.05);
         DropTrackMark(U.CX + FZ * 1.1, U.CZ - FX * 1.1, FX, FZ, 1.05);
         if SBXRnd < 0.35 then
-          DropDustPuff(U.CX - FX * 1.8, Max(1, HeightAt(Round(U.CX), Round(U.CZ))) + 0.6,
-            U.CZ - FZ * 1.8, 1.6 + SBXRnd, 0.9 + SBXRnd * 0.6);
+          DropDustPuff(U.CX - FX * 1.8, Max(1, HeightAt(Round(U.CX), Round(U.CZ))) + 0.6, U.CZ - FZ * 1.8, 1.6 + SBXRnd, 0.9 + SBXRnd * 0.6);
       end
       else
         DropTrackMark(U.CX, U.CZ, FX, FZ, 0.55);   // catling: narrow paws
@@ -5553,5 +5985,4 @@ begin
 end;
 
 end.
-
 

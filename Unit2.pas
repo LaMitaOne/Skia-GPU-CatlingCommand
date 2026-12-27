@@ -18,7 +18,7 @@ implementation
 {$R *.fmx}
 procedure TForm2.FormCreate(Sender: TObject);
 begin
-  Caption := 'Skia GPU Catling Commando';
+  Caption := 'Skia GPU Catling Command';
   Width := 1280;
   Height := 760;
   FPowder3D := TSkiaCatlingCommando3D.Create(Self);

@@ -123,10 +123,11 @@ const
 
   { Command buffer (8 uints per command, see SRC_COMMANDS). Sized for the
     seeded arena: the topography command, both base castles with their
-    module cores and up to 36 trees next to them (the pass evaluates
-    every command for every voxel once per rebuild, so the budget stays
-    deliberately tight for fast 1024+ map builds). }
-  MAX_COMMANDS = 224;
+    module cores and up to 36 trees with voxelized leaf crowns next to
+    them (the pass evaluates every command for every voxel once per
+    rebuild, so the budget stays deliberately tight for fast 1024+ map
+    builds). }
+  MAX_COMMANDS = 512;
   CMD_FIELD_COUNT = 8;
   CMD_SPHERE = 1;
   CMD_CLEAR = 2;
@@ -230,6 +231,9 @@ const
   BTN_WORLD_FIRST = 116;   // 116..131 -> the sixteen world size presets
   BTN_WORLD_LAST = 131;
   BTN_WORLD_COMBO = 130;  // closed combo row INSIDE the preset id range
+  { "Unit Control" group header above the spawn row - switches to the
+    selection tool in Build mode so the next click selects units. }
+  BTN_UNIT_CONTROL = 136;
   BTN_CHARGE_FIRST = 140;   // 140..145 -> mortar charges (Blast..Nitro)
   BTN_CHARGE_COUNT = 6;
   { Settings tab controls (page 2 of the right-hand PageControl) - the ids
@@ -257,6 +261,17 @@ const
   BTN_SET_WEATHER_CLEAR = 169;    // weather clear
   BTN_SET_WEATHER_RAIN = 170;     // weather rain
   BTN_SET_WEATHER_SNOW = 171;     // weather snow
+  { FPS selector cells of the Settings tab: 30 / 45 / 60 / 90 / 120 / 240.
+    FpsCap 0 would mean unlimited, but the UI always pins one of the six. }
+  BTN_SET_FPS_30 = 172;          // render rate cap 30 fps
+  BTN_SET_FPS_45 = 173;          // render rate cap 45 fps
+  BTN_SET_FPS_60 = 174;          // render rate cap 60 fps
+  BTN_SET_FPS_90 = 175;          // render rate cap 90 fps
+  BTN_SET_FPS_120 = 176;         // render rate cap 120 fps
+  BTN_SET_FPS_240 = 177;         // render rate cap 240 fps
+  BTN_SET_FPS_FIRST = 172;       // id span of the six fps cells
+  BTN_SET_FPS_LAST = 177;
+  FPS_CAP_VALUES: array[0..5] of Integer = (30, 45, 60, 90, 120, 240);
 
   { BUTTON ID UNIQUENESS TABLE (verified - no duplicate ids anywhere):
       0..16        17 material buttons (ID = index into MATERIAL_BUTTONS)
@@ -304,7 +319,9 @@ type
     { sandbox battle: unit armor clusters (player cyan / enemy red) }
     mtArmorP, mtArmorE,
     { cohesive subsoil of the generated terrain }
-    mtSoil
+    mtSoil,
+    { slow-settling physical snow that melts into water on heat }
+    mtSnow
   );
   {$SCOPEDENUMS OFF}
 
@@ -314,7 +331,7 @@ type
     tab header; bkSetting = a Settings page row / toggle / preset. }
     TPowderButtonKind = (bkMaterial, bkDock, bkBrushMinus, bkBrushPlus, bkReset,
     bkWorld, bkMode, bkSpawn, bkSelect, bkDig, bkCharge, bkMortarGroup, bkControl,
-    bkPage, bkSetting);
+    bkUnitControl, bkPage, bkSetting);
 
   TPowderButton = record
     Kind: TPowderButtonKind;
@@ -324,9 +341,10 @@ type
 
   TPowderToolbar = record
     { 1 dock + 17 materials + 2 brush + 1 reset + 1 select + 1 dig + 1 world
-      combo + 4 modes + 1 mortar group + 6 charges + 3 spawns + 1 control
-      = 40 buttons of the Play page (the Settings page adds 22 more: 2 tab
-      headers + 20 setting rows). The array keeps generous slack so future
+      combo + 4 modes + 1 mortar group + 6 charges + 1 unit control
+      + 3 spawns + 1 control
+      = 41 buttons of the Play page (the Settings page adds 28 more: 2 tab
+      headers + 26 setting rows). The array keeps generous slack so future
       rows never overflow. }
     Buttons: array[0..71] of TPowderButton;
     Count: Integer;
@@ -398,6 +416,11 @@ type
     FLocPlan_Water: Integer;
     FLocPhys_Frame: Integer;
     FLocPhys_Water: Integer;
+    { Time of day / weather / flash uniforms of the PHYSICS snow melt }
+    FLocPhys_TimeOfDay: Integer;
+    FLocPhys_Weather: Integer;
+    FLocPhys_FlashCount: Integer;
+    FLocPhys_FlashPosRad: Integer;
     FLocR_Res: Integer;
     FLocR_CamPos: Integer;
     FLocR_CamFwd: Integer;
@@ -482,6 +505,8 @@ type
     { Fixed-tick accumulator (25 Hz simulation, free render rate) }
     FLastFrameTime: Double;
     FTickAccum: Double;
+    { Timestamp of the last rendered frame (FPS cap of the Settings tab) }
+    FRenderLastTime: Double;
 
     { Game layer (state owned by the worker thread) }
     FGame: TSandboxGame;
@@ -535,16 +560,21 @@ type
     { Heightmap / occupancy readback }
     FHeightTex: Cardinal;                 // R8UI W x Z topmost solid voxel
     FSurfaceTex: Cardinal;                // R8UI W x Z surface material id
+    FBedTex: Cardinal;                    // R8UI W x Z water bed Y
     FOccTex: Cardinal;                    // R8UI 3D occupancy (W/8 x H/8 x Z/8)
     FHeightPBOs: array[0..1] of Cardinal; // ping-pong GL_PIXEL_PACK_BUFFERs
     FSurfPBOs: array[0..1] of Cardinal;   // surface material readback PBOs
+    FBedPBOs: array[0..1] of Cardinal;    // water bed readback PBOs
     FHeightPBOIndex: Integer;
     FSurfPBOIndex: Integer;
+    FBedPBOIndex: Integer;
     FHeightHasData: Boolean;
     FSurfHasData: Boolean;
+    FBedHasData: Boolean;
     FHeightValid: Boolean;
     FHeightMap: TBytes;                   // W*Z bytes, topmost solid voxel
     FSurfaceMap: TBytes;                  // W*Z bytes, surface material ids
+    FBedMap: TBytes;                      // W*Z bytes, water bed Y per column
     FMinimapImage: ISkImage;              // cached heightmap image
     FMinimapBits: TBytes;                 // backing raster of FMinimapImage
     FMinimapDirty: Boolean;
@@ -687,6 +717,12 @@ type
     { Uploads the active point flashes of the game layer pool into the
       uFlashPosRad / uFlashColInt uniforms of SRC_RENDER. }
     procedure UploadFlashes;
+    { Copies the live flash pool into the CPU staging arrays and returns the
+      slot count - shared by the RENDER upload and the PHYSICS snow melt. }
+    function FillFlashStaging: Integer;
+    { Resolves the Settings weather mode to the shader value (0 clear, 1 rain,
+      2 snow): Auto derives rain for grassland and snow for the snow biome. }
+    function ResolveWeather: Integer;
     { Uploads the hybrid SDF tree anchors into the tree SSBO (binding 13). }
     procedure UploadTrees;
     { Clears the brick occupancy mask (binding 14) on the GPU - the next
@@ -1199,6 +1235,7 @@ begin
   FGPUFrameCount := 0;
   FOverUI := True;
   FGPULastTime := 0;
+  FRenderLastTime := 0;
   FGPURealFPS := 0;
 
   // ---- Sandbox battle extension ------------------------------------------
@@ -1255,7 +1292,7 @@ begin
   FillChar(FKeys, SizeOf(FKeys), 0);
   FSelectDrag := False;
   FSelectMoved := 0;
-  FSelectTool := False;
+  FSelectTool := True;   // the selection tool starts active
   FMortarCharge := 0;      // Blast is the default mortar charge
   FSelectX0 := 0;
   FSelectY0 := 0;
@@ -1288,20 +1325,26 @@ begin
   FSettings.TimeOfDay := 13.0;
   FSettings.RenderStyle := 0;
   FSettings.WeatherMode := 0;
+  FSettings.FpsCap := 60;   // default render rate limit (Settings tab)
   FSettingsDirty := False;
   FCameraMoving := False;
   FCameraLastMove := 0;
   FHeightTex := 0;
   FSurfaceTex := 0;
+  FBedTex := 0;
   FOccTex := 0;
   FHeightPBOs[0] := 0;
   FHeightPBOs[1] := 0;
   FSurfPBOs[0] := 0;
   FSurfPBOs[1] := 0;
+  FBedPBOs[0] := 0;
+  FBedPBOs[1] := 0;
   FHeightPBOIndex := 0;
   FSurfPBOIndex := 0;
+  FBedPBOIndex := 0;
   FHeightHasData := False;
   FSurfHasData := False;
+  FBedHasData := False;
   FHeightValid := False;
   FMinimapImage := nil;
   FMinimapDirty := True;
@@ -1462,6 +1505,8 @@ begin
       Result := 'Enemy Armor';
     TMaterialType.mtSoil:
       Result := 'Soil';
+    TMaterialType.mtSnow:
+      Result := 'Snow';
   else
     Result := 'Unknown';
   end;
@@ -1586,6 +1631,10 @@ begin
     FLocPhys_Frame := glGetUniformLocation(FPhysProgram, 'uFrame');
     FLocPhys_Grid := glGetUniformLocation(FPhysProgram, 'uGridDim');
     FLocPhys_Water := glGetUniformLocation(FPhysProgram, 'uWaterLevel');
+    FLocPhys_TimeOfDay := glGetUniformLocation(FPhysProgram, 'uTimeOfDay');
+    FLocPhys_Weather := glGetUniformLocation(FPhysProgram, 'uWeather');
+    FLocPhys_FlashCount := glGetUniformLocation(FPhysProgram, 'uFlashCount');
+    FLocPhys_FlashPosRad := glGetUniformLocation(FPhysProgram, 'uFlashPosRad[0]');
     FLocR_Res := glGetUniformLocation(FRenderProgram, 'uRes');
     FLocR_CamPos := glGetUniformLocation(FRenderProgram, 'uCamPos');
     FLocR_CamFwd := glGetUniformLocation(FRenderProgram, 'uCamFwd');
@@ -1800,12 +1849,16 @@ begin
           glDeleteTextures(1, @FHeightTex);
         if FSurfaceTex <> 0 then
           glDeleteTextures(1, @FSurfaceTex);
+        if FBedTex <> 0 then
+          glDeleteTextures(1, @FBedTex);
         if FOccTex <> 0 then
           glDeleteTextures(1, @FOccTex);
         if (FHeightPBOs[0] <> 0) or (FHeightPBOs[1] <> 0) then
           glDeleteBuffers(2, @FHeightPBOs[0]);
         if (FSurfPBOs[0] <> 0) or (FSurfPBOs[1] <> 0) then
           glDeleteBuffers(2, @FSurfPBOs[0]);
+        if (FBedPBOs[0] <> 0) or (FBedPBOs[1] <> 0) then
+          glDeleteBuffers(2, @FBedPBOs[0]);
         if (FPBOs[0] <> 0) or (FPBOs[1] <> 0) then
           glDeleteBuffers(2, @FPBOs[0]);
         if FOutputTex <> 0 then
@@ -1960,6 +2013,7 @@ var
   { Exclusion zones of the tree placement search (bases, modules, roads). }
   Areas: array of TSbxArea;
   TreeTarget, TreesDone, TreeN, TrunkH, Half, CrownX, CrownZ, OffX, OffZ: Integer;
+  CrownY, CrownDX, CrownDZ: Integer;
   TX, TZ, SurY, Attempt: Integer;
   FailTries: Integer;
   Found: Boolean;
@@ -2004,21 +2058,193 @@ var
         Exit(True);
   end;
 
-  { Rolling terrain height around the baseH-anchored baseline - the CPU
-    mirror of topoHeight in SRC_COMMANDS (the shader builds the very same
-    columns). Valleys dip to about baseH - gridY/12, hill peaks rise to
-    about baseH + gridY/3, both measured from the bottom floor at Y = 0. }
+  { Height field around the baseH-anchored baseline - the CPU mirror of
+    topoHeight in SRC_COMMANDS (the shader builds the very same columns):
+    a broad gently undulating plain plus seeded single hills on a coarse
+    cell lattice. PCGHash / PCGRnd01 replicate the GPU pcgHash / rnd01
+    bit for bit (uint math through UInt64 so no overflow check fires). }
+  function PCGHash(V: Cardinal): Cardinal;
+  var
+    S, Wd: Cardinal;
+  begin
+    S := Cardinal((UInt64(V) * 747796405 + 2891336453) and $FFFFFFFF);
+    Wd := Cardinal((UInt64((S shr ((S shr 28) + 4)) xor S) * 277803737)
+      and $FFFFFFFF);
+    Result := (Wd shr 22) xor Wd;
+  end;
+
+  function PCGRnd01(S: Cardinal): Single;
+  begin
+    Result := PCGHash(S) / 4294967295.0;
+  end;
+
+  function TopoVNoise(X, Z: Single; SD: Cardinal): Single;
+  var
+    IX, IZ: Integer;
+    FX, FZ, UX, UZ: Single;
+    A, B, C, D: Single;
+  begin
+    IX := Floor(X);
+    IZ := Floor(Z);
+    if IX < 0 then
+      IX := 0;
+    if IZ < 0 then
+      IZ := 0;
+    FX := X - Floor(X);
+    FZ := Z - Floor(Z);
+    UX := FX * FX * (3.0 - 2.0 * FX);
+    UZ := FZ * FZ * (3.0 - 2.0 * FZ);
+    A := PCGRnd01(SD + Cardinal(IX) * 7919 + Cardinal(IZ) * 104729);
+    B := PCGRnd01(SD + 101 + Cardinal(IX + 1) * 7919 + Cardinal(IZ) * 104729);
+    C := PCGRnd01(SD + 202 + Cardinal(IX) * 7919 + Cardinal(IZ + 1) * 104729);
+    D := PCGRnd01(SD + 303 + Cardinal(IX + 1) * 7919 + Cardinal(IZ + 1) * 104729);
+    Result := (A + (B - A) * UX) * (1.0 - UZ) + (C + (D - C) * UX) * UZ;
+  end;
+
+  { GLSL smoothstep curve (edge0..edge1), identical on both terrain mirrors. }
+  function TopoSmoothStep(E0, E1, V: Single): Single;
+  var
+    T: Single;
+  begin
+    T := EnsureRange((V - E0) / (E1 - E0), 0.0, 1.0);
+    Result := T * T * (3.0 - 2.0 * T);
+  end;
+
+  { Seeded single hills on a coarse 16-voxel cell lattice: every cell whose
+    hash opens 1-of-5 grows one broad smoothstep cone. Corner and edge
+    cells grow taller so ridges read along the map border; bases and
+    roads flatten the height afterwards. }
+  function TopoMountains(X, Z: Single): Single;
+  const
+    CELL = 16.0;
+  var
+    GX, GZ: Integer;
+    CX, CZ, Rad, Hgt, CtrX, CtrZ, EdgeX, EdgeZ: Single;
+    DX, DZ, BorderK, Dist, M, K, Cone: Single;
+    MH: Cardinal;
+  begin
+    M := 0.0;
+    for GZ := -1 to 1 do
+      for GX := -1 to 1 do
+      begin
+        CX := Floor(X / CELL) + GX;
+        CZ := Floor(Z / CELL) + GZ;
+        if (CX < 0.0) or (CZ < 0.0) then
+          Continue;
+        MH := PCGHash(Cardinal(Seed) + 5003 + Cardinal(Trunc(CX)) * 2749
+          + Cardinal(Trunc(CZ)) * 8191);
+        if (MH mod 5) <> 1 then
+          Continue;
+        Rad := 9.0 + 7.0 * PCGRnd01(PCGHash(MH + 71));
+        Hgt := 5.0 + 5.0 * PCGRnd01(PCGHash(MH + 113));
+        CtrX := (CX + 0.5) * CELL + (PCGRnd01(PCGHash(MH + 29)) - 0.5) * 8.0;
+        CtrZ := (CZ + 0.5) * CELL + (PCGRnd01(PCGHash(MH + 43)) - 0.5) * 8.0;
+        EdgeX := EnsureRange(CtrX, 2.0, FGridX - 3.0);
+        EdgeZ := EnsureRange(CtrZ, 2.0, FGridZ - 3.0);
+        DX := CtrX - EdgeX;
+        DZ := CtrZ - EdgeZ;
+        BorderK := 1.0 + 0.6 * TopoSmoothStep(2.0, 10.0, Sqrt(DX * DX + DZ * DZ));
+        Dist := Sqrt(Sqr(X - CtrX) + Sqr(Z - CtrZ));
+        Cone := Hgt * BorderK * (1.0 - TopoSmoothStep(Rad * 0.45, Rad, Dist));
+        if Cone > M then
+          M := Cone;
+      end;
+    Result := M;
+  end;
+
+  { Lake bowls on a coarse cell lattice: sparse seeded depressions whose
+    smoothstep rim blends into the surrounding plain. Mirrors topoLakes
+    of SRC_COMMANDS. }
+  function TopoLakes(X, Z: Single): Single;
+  const
+    CELL = 24.0;
+  var
+    GX, GZ: Integer;
+    CX, CZ, Rad, CtrX, CtrZ, Dist, F, Bowl: Single;
+    LH: Cardinal;
+  begin
+    F := 0.0;
+    for GZ := -1 to 1 do
+      for GX := -1 to 1 do
+      begin
+        CX := Floor(X / CELL) + GX;
+        CZ := Floor(Z / CELL) + GZ;
+        if (CX < 0.0) or (CZ < 0.0) then
+          Continue;
+        LH := PCGHash(Cardinal(Seed) + 9001 + Cardinal(Trunc(CX)) * 3313
+          + Cardinal(Trunc(CZ)) * 6427);
+        if (LH mod 6) <> 2 then
+          Continue;
+        Rad := 8.0 + 6.0 * PCGRnd01(PCGHash(LH + 37));
+        CtrX := (CX + 0.5) * CELL + (PCGRnd01(PCGHash(LH + 41)) - 0.5) * 12.0;
+        CtrZ := (CZ + 0.5) * CELL + (PCGRnd01(PCGHash(LH + 47)) - 0.5) * 12.0;
+        Dist := Sqrt(Sqr(X - CtrX) + Sqr(Z - CtrZ));
+        Bowl := 1.0 - TopoSmoothStep(Rad * 0.5, Rad, Dist);
+        if Bowl > F then
+          F := Bowl;
+      end;
+    Result := F;
+  end;
+
+  { Gentle meandering river: the centre line drifts on two value-noise
+    waves, the bed smoothsteps out into the banks. Mirrors topoRiver of
+    SRC_COMMANDS. }
+  function TopoRiver(X, Z: Single): Single;
+  var
+    RH: Cardinal;
+    ZC, A1, A2, ZR, HW, D: Single;
+  begin
+    RH := PCGHash(Cardinal(Seed) + 77003);
+    ZC := 10.0 + (FGridZ - 20.0) * PCGRnd01(PCGHash(RH + 7));
+    if FGridZ < 26.0 then
+      ZC := FGridZ * 0.5;
+    A1 := 8.0 + 8.0 * PCGRnd01(PCGHash(RH + 13));
+    A2 := 3.0 + 4.0 * PCGRnd01(PCGHash(RH + 19));
+    ZR := ZC
+      + (TopoVNoise(X * 0.043 + 17.0, 5.0, Cardinal(Seed) + 8801) - 0.5) * A1
+      + (TopoVNoise(X * 0.091 + 53.0, 23.0, Cardinal(Seed) + 8801) - 0.5) * A2;
+    HW := 2.2 + 1.6 * PCGRnd01(PCGHash(RH + 25));
+    D := Abs(Z - ZR);
+    if D > HW + 5.0 then
+      Exit(0.0);
+    Result := 1.0 - TopoSmoothStep(HW, HW + 5.0, D);
+  end;
+
   function TopoWave(X, Z: Integer): Single;
   var
-    Amp: Single;
+    Amp, N0, Roll, M, H, LF, RF, F, VF, Bed, WL: Single;
   begin
     Amp := FGridY / 48.0;
-    Result := BaseH + 1
-      + 6.0 * Amp * Sin(X * 0.093 + Z * 0.061 + (Seed and 15) * 1.7)
-      + 4.5 * Amp * Sin(X * -0.047 + Z * 0.128 + ((Seed shr 4) and 15) * 2.3)
-      + 2.5 * Amp * Sin(X * 0.211 - Z * 0.173 + ((Seed shr 8) and 15) * 0.9);
-    Result := Result + 3.5 * Amp * (1.0 - Abs(Sin(X * 0.071 + Z * 0.052
-      + ((Seed shr 12) and 15) * 1.3)));
+    { gentle broad undulation of the plain (1..2 voxels, very low
+      frequency) - neighbouring columns never saw-tooth }
+    N0 := TopoVNoise(X * 0.031 + 211.0, Z * 0.031 + 43.0, Seed + 977);
+    Roll := (N0 - 0.5) * 2.0;
+    { seeded single hills on the coarse cell lattice }
+    M := TopoMountains(X, Z);
+    H := BaseH + 1 + (Roll + M) * Amp;
+    { lakes and the meandering river carve smooth bowls below the
+      waterline; the bed sinks 3..5 voxels under the waterline at the
+      centre and blends back into the plain at the bank }
+    if WaterLevel > 0 then
+      WL := WaterLevel
+    else
+      WL := 1e9;
+    LF := TopoLakes(X, Z);
+    RF := TopoRiver(X, Z);
+    if LF > RF then
+      F := LF
+    else
+      F := RF;
+    if F > 0.0001 then
+    begin
+      VF := Max(3, BaseH - (FGridY div 12)) + 1.0;
+      Bed := H + (WL - (3.0 + 2.0 * F) - H) * F;
+      if Bed < VF then
+        Bed := VF;
+      if Bed < H then
+        H := Bed;
+    end;
+    Result := H;
   end;
 
   { Topmost solid cell of the generated column (the crust voxel), with the
@@ -2040,34 +2266,23 @@ var
     Result := H - 1;
   end;
 
-  { CPU mirror of pcgHash / rnd01 of the shaders (uint math through
-    UInt64 so no overflow check fires). }
-  function PCGHash(V: Cardinal): Cardinal;
-  var
-    S, Wd: Cardinal;
-  begin
-    S := Cardinal((UInt64(V) * 747796405 + 2891336453) and $FFFFFFFF);
-    Wd := Cardinal((UInt64((S shr ((S shr 28) + 4)) xor S) * 277803737)
-      and $FFFFFFFF);
-    Result := (Wd shr 22) xor Wd;
-  end;
-
   function Rnd01Of(V: Cardinal): Single;
   begin
     Result := V / 4294967295.0;
   end;
 
   { Road segment control values - the CPU mirror of roadSeg in
-    SRC_COMMANDS (seeded per segment: x start / end, centre line, and the
-    lane shape as a sine curve or a straight angled lane). }
+    SRC_COMMANDS (seeded per segment: the x band spans the whole map so
+    every segment forms one continuous lane that links both base pads,
+    the centre line wanders as a sine curve or a straight angled lane). }
   procedure RoadSeg(RI: Integer; out X0, X1, ZC, Curve, Slope: Single);
   var
     RH: Cardinal;
     RK: Single;
   begin
     RH := PCGHash(Cardinal(Seed) + 1009 * Cardinal(RI + 1));
-    X0 := 1.0 + Rnd01Of(PCGHash(RH + 31)) * (FGridX * 0.45);
-    X1 := Min(FGridX - 2.0, X0 + 10.0 + Rnd01Of(PCGHash(RH + 23)) * (FGridX * 0.55));
+    X0 := 1.0;
+    X1 := FGridX - 2.0;
     ZC := 6.0 + ((FGridZ - 12) * Rnd01Of(PCGHash(RH + 51)));
     RK := Rnd01Of(PCGHash(RH + 97));
     if RK < 0.5 then
@@ -2078,7 +2293,7 @@ var
     else
     begin
       Curve := 0.0;
-      Slope := (RK - 0.75) * 0.5;
+      Slope := (RK - 0.75) * 0.22;
     end;
   end;
 
@@ -2102,7 +2317,8 @@ var
 
   { True when (X, Z) lies on or near any seeded road segment (inside the
     graded band plus its shoulder blend) - trees only stand on natural
-    ground. Mirrors roadDist of SRC_COMMANDS. }
+    ground. Mirrors roadDist of SRC_COMMANDS (wide core lane + 11-voxel
+    shoulder grading). }
   function OnRoad(X, Z: Integer): Boolean;
   var
     RI: Integer;
@@ -2122,7 +2338,7 @@ var
       else
         DX := 0.0;
       DZ := Z - RoadCenterZ(XQ, RI);
-      if Hypot(DX, DZ) <= 10.0 then
+      if Hypot(DX, DZ) <= 11.0 then
         Exit(True);
     end;
   end;
@@ -2202,15 +2418,20 @@ begin
         the crest at DamWaterY + 2 never rises past FGridY - 6, so the
         upper sky above the dam stays open on every world size. }
       DamWaterY := EnsureRange(BaseH + DAM_WATER_DY, 8, FGridY - 8);
-      { the wall runs along Z across the middle of the map; which half is
-        the reservoir follows the seed (side 0 = left) }
-      if (Seed shr 3) and 1 = 0 then
-        DamCX := FGridX div 3
+      { the wall runs along Z across the middle of the map; a dedicated
+        seed bit spreads the player start fairly 50/50 between the dry
+        shoreline terrace on the reservoir side (top) and the valley
+        (bottom), independent of the dam bow }
+      if ((Seed shr 9) and 1) = 0 then
+      begin
+        ResSide := 0;   // player top: reservoir on the player half
+        DamCX := FGridX div 3;
+      end
       else
+      begin
+        ResSide := 1;   // player bottom: reservoir on the AI half
         DamCX := (2 * FGridX) div 3;
-      ResSide := 0;
-      if DamCX > FGridX div 2 then
-        ResSide := 1;
+      end;
       { carve the LOWER VALLEY half down to about BaseH - 3 (a hard carve
         command - the generated topography is solid soil) }
       if ResSide = 0 then
@@ -2232,6 +2453,39 @@ begin
       else
         AddBoxCmd(DamCX + 4, FGridX - 2, BaseH + 2, DamWaterY, 1, FGridZ - 2,
           TMaterialType.mtWater);
+      { straight soil abutment on the reservoir side of the curved wall:
+        it spans every bow position, rises one above the waterline and so
+        seals the gap between the basin edge and the wall footprint -
+        without it the reservoir drains sideways over the natural
+        terrain whenever the bow bends away from the basin }
+      if ResSide = 0 then
+        AddBoxCmd(DamCX - 3, DamCX + 1, Max(3, BaseH - (FGridY div 12)),
+          DamWaterY + 1, 1, FGridZ - 2, TMaterialType.mtSoil)
+      else
+        AddBoxCmd(DamCX + 1, DamCX + 3, Max(3, BaseH - (FGridY div 12)),
+          DamWaterY + 1, 1, FGridZ - 2, TMaterialType.mtSoil);
+      { basin rim along the outer map edges of the reservoir half: the
+        natural border columns stay far below the waterline, so solid
+        soil strips one above DamWaterY keep the water inside until the
+        dam itself breaks }
+      if ResSide = 0 then
+      begin
+        AddBoxCmd(0, DamCX + 1, Max(3, BaseH - (FGridY div 12)),
+          DamWaterY + 1, 0, 0, TMaterialType.mtSoil);
+        AddBoxCmd(0, DamCX + 1, Max(3, BaseH - (FGridY div 12)),
+          DamWaterY + 1, FGridZ - 1, FGridZ - 1, TMaterialType.mtSoil);
+        AddBoxCmd(0, 0, Max(3, BaseH - (FGridY div 12)), DamWaterY + 1,
+          0, FGridZ - 1, TMaterialType.mtSoil);
+      end
+      else
+      begin
+        AddBoxCmd(DamCX + 1, FGridX - 1, Max(3, BaseH - (FGridY div 12)),
+          DamWaterY + 1, 0, 0, TMaterialType.mtSoil);
+        AddBoxCmd(DamCX + 1, FGridX - 1, Max(3, BaseH - (FGridY div 12)),
+          DamWaterY + 1, FGridZ - 1, FGridZ - 1, TMaterialType.mtSoil);
+        AddBoxCmd(FGridX - 1, FGridX - 1, Max(3, BaseH - (FGridY div 12)),
+          DamWaterY + 1, 0, FGridZ - 1, TMaterialType.mtSoil);
+      end;
       { the CURVED RETAINING WALL: 3..4 voxels thick along Z with a gentle
         sine curve in X, crest at DamWaterY + 2 - destructible mtWall core
         over mtSoil shoulders so a breach at the base drains the reservoir.
@@ -2442,6 +2696,11 @@ begin
           and (not OnRoad(TX, TZ)) and (SurY >= WaterLevel + 2)
           and (Floor(TopoWave(TX, TZ) + 0.5) - 1 = SurY) then
         begin
+          { The tallest crown (CrownR up to 3.5 + trunk 5) must stay inside
+            the SDF crown headroom below the grid ceiling, so ridge trees
+            never clip flat at the top of the box. }
+          if SurY + 10 > FGridY - 9 then
+            Continue;   // too high: try the next candidate column
           Found := True;
           Break;
         end;
@@ -2488,19 +2747,24 @@ begin
         // straight trunk: one 1x1 column of mtWood
         AddBoxCmd(TX, TX, SurY + 1, SurY + TrunkH, TZ, TZ,
           TMaterialType.mtWood);
-      // crown on the trunk top: a soft rounded SDF cluster (hybrid
-      // canopies) - only a small 1-voxel mtPlant anchor cell keeps the
-      // crown fire-prone, blastable and crushable in the voxel grid while
-      // the visible foliage renders from the tree record with wind sway
+      // crown on the trunk top: a voxelized leaf cluster (3x2x3 sphere
+      // shape of mtPlant) so every leaf cell collides, burns and shatters
+      // on its own; the soft SDF canopy renders from the tree record on
+      // top with wind sway
       MY := SurY + 1 + TrunkH;
-      if ArenaRandom(5) = 0 then
-        // big crown (~20 %): a 3x1x3 anchor plate of mtPlant
-        AddBoxCmd(CrownX - 1, CrownX + 1, MY, MY, CrownZ - 1, CrownZ + 1,
-          TMaterialType.mtPlant)
-      else
-        // compact crown: a single mtPlant anchor cell on the trunk top
-        AddBoxCmd(CrownX, CrownX, MY, MY, CrownZ, CrownZ,
-          TMaterialType.mtPlant);
+      for CrownY := 0 to 1 do
+        for CrownDX := -1 to 1 do
+          for CrownDZ := -1 to 1 do
+          begin
+            { sphere mask: corners drop out, the centre column always stays }
+            if (Abs(CrownDX) = 1) and (Abs(CrownDZ) = 1) and (CrownY = 1) then
+              Continue;
+            if FCmdCount >= MAX_COMMANDS - 2 then
+              Break;
+            AddBoxCmd(CrownX + CrownDX, CrownX + CrownDX, MY + CrownY,
+              MY + CrownY, CrownZ + CrownDZ, CrownZ + CrownDZ,
+              TMaterialType.mtPlant);
+          end;
       { hybrid SDF canopy mirror: the soft crown renders above the intact
         trunk anchor (CrownR / TrunkH / sway phase / palm lean flag). The
         anchor rides flush with the top of the crust voxel at SurY, so the
@@ -2562,7 +2826,7 @@ begin
       TMaterialType.mtSand, TMaterialType.mtSalt, TMaterialType.mtPowder,
       TMaterialType.mtWater, TMaterialType.mtOil, TMaterialType.mtLava,
       TMaterialType.mtAcid, TMaterialType.mtNitro, TMaterialType.mtFire,
-      TMaterialType.mtSteam:
+      TMaterialType.mtSteam, TMaterialType.mtSnow:
         Scatter := True;
     else
       Scatter := False;
@@ -2691,7 +2955,7 @@ var
   ZeroVal, ClaimNoneVal: Cardinal;
   HI: TSbxHeliInput;
   CI: TSbxControlInput;
-  ClearCnt, WriteCnt: Integer;
+  ClearCnt, WriteCnt, FlashCnt: Integer;
   ArenaReset: Boolean;
 begin
   wglMakeCurrent(FDummyDC, FGLContext);
@@ -2724,6 +2988,20 @@ begin
     end;
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
   end;
+  { Water bed Y rides the same one-tick delay as the heightmap: it completes
+    the per-column triple (surface Y, material, bed Y) the A* water rules
+    read. }
+  if FBedHasData and (Length(FBedMap) >= FGridX * FGridZ) then
+  begin
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, FBedPBOs[FBedPBOIndex xor 1]);
+    Mapped := glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, NativeInt(Int64(FGridX) * FGridZ), GL_MAP_READ_BIT);
+    if Mapped <> nil then
+    begin
+      System.Move(Mapped^, FBedMap[0], FGridX * FGridZ);
+      glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    end;
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+  end;
 
   // ---- 2. UI intents + game logic step (25 Hz) -----------------------------
   ApplyPendingGameActions;
@@ -2738,6 +3016,12 @@ begin
     FGame.SetSurfaceMap(FSurfaceMap, True)
   else
     FGame.SetSurfaceMap(FSurfaceMap, False);
+  { Water bed Y of each column - feeds the A* water-depth rules of the
+    ground units (tanks / catlings). Same validity flag as the heightmap. }
+  if FHeightValid then
+    FGame.SetBedMap(FBedMap, True)
+  else
+    FGame.SetBedMap(FBedMap, False);
   { Unified direct control - the pending F/Control toggle is applied INSIDE
     the worker before the game step, then the held keys feed the
     TSbxControlInput of the taken-over unit (any kind). }
@@ -2754,6 +3038,9 @@ begin
   end;
   HI := HeliInputFromKeys;
   CI := ControlInputFromKeys;
+  { Resolved weather drives both the shader overlays and the sparse physical
+    precipitation seeding of the game layer. }
+  FGame.SetWeather(ResolveWeather);
   FGame.Update(TICK_INTERVAL, HI, CI);
   FParamLock.Acquire;
   try
@@ -2885,6 +3172,19 @@ begin
   glUniform1ui(FLocPhys_Frame, FFrame);
   glUniform3i(FLocPhys_Grid, FGridX, FGridY, FGridZ);
   glUniform1i(FLocPhys_Water, FWaterLevel);
+  { Snow melt inputs: warm midday hours melt exposed snow, active blast
+    flashes vaporize it on contact. }
+  FParamLock.Acquire;
+  try
+    glUniform1f(FLocPhys_TimeOfDay, FSettings.TimeOfDay);
+  finally
+    FParamLock.Release;
+  end;
+  glUniform1i(FLocPhys_Weather, ResolveWeather);
+  FlashCnt := FillFlashStaging;
+  glUniform1i(FLocPhys_FlashCount, FlashCnt);
+  if FlashCnt > 0 then
+    glUniform4fv(FLocPhys_FlashPosRad, FlashCnt, @FFlashPosRad[0]);
   glDispatchCompute(FWorkX, FWorkY, FWorkZ);
   glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
@@ -2897,11 +3197,13 @@ begin
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, FBlastQueue[FBlastIndex]);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, FBlastQueue[FBlastIndex xor 1]);
 
-  // ---- 12. HEIGHTMAP pass (R8UI topmost solid voxel + surface material) ----
+  // ---- 12. HEIGHTMAP pass (R8UI topmost solid voxel + surface material
+  //      + water bed Y) -----------------------------------------------------
   glUseProgram(FHeightProgram);
   glUniform3i(FLocHeight_Grid, FGridX, FGridY, FGridZ);
   glBindImageTexture(2, FHeightTex, 0, 0, 0, GL_WRITE_ONLY, GL_R8UI);
   glBindImageTexture(3, FSurfaceTex, 0, 0, 0, GL_WRITE_ONLY, GL_R8UI);
+  glBindImageTexture(4, FBedTex, 0, 0, 0, GL_WRITE_ONLY, GL_R8UI);
   glDispatchCompute(FGridX div 8, FGridZ div 8, 1);
   glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
 
@@ -2928,6 +3230,14 @@ begin
   glBindTexture(GL_TEXTURE_2D, 0);
   FSurfPBOIndex := FSurfPBOIndex xor 1;
   FSurfHasData := True;
+  // water bed Y of the column (A* water-depth rules)
+  glBindTexture(GL_TEXTURE_2D, FBedTex);
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, FBedPBOs[FBedPBOIndex]);
+  glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nil);
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  FBedPBOIndex := FBedPBOIndex xor 1;
+  FBedHasData := True;
 
   // ---- 15. Fog of war grid (coarse visibility from the friendly units) ----
   UpdateFogGrid;
@@ -3164,18 +3474,7 @@ begin
   { Weather mode resolves to the shader value (0 clear / 1 rain / 2 snow):
     Auto derives rain for grassland and snow for the snow biome, and the
     other three modes pin one fixed overlay. }
-  WeatherV := 0;
-  if SettingsLocal.WeatherMode = 2 then
-    WeatherV := 1
-  else if SettingsLocal.WeatherMode = 3 then
-    WeatherV := 2
-  else if SettingsLocal.WeatherMode = 0 then
-  begin
-    if FMapBiome = 1 then
-      WeatherV := 1
-    else if FMapBiome = 3 then
-      WeatherV := 2;
-  end;
+  WeatherV := ResolveWeather;
   glUniform1i(FLocR_Weather, WeatherV);
   glDispatchCompute((SimW + 15) div 16, (SimH + 15) div 16, 1);
   glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT or GL_SHADER_STORAGE_BARRIER_BIT or GL_TEXTURE_FETCH_BARRIER_BIT);
@@ -3377,18 +3676,34 @@ begin
       RectF(ContentX + 2 * Half + 4, Y, ContentX + 3 * Half + 4, Y + RowH));
     AddButton(TPowderButtonKind.bkSetting, BTN_SET_WEATHER_SNOW,
       RectF(ContentX + 3 * Half + 6, Y, ContentX + ContentW, Y + RowH));
+    // the FPS label row needs clear air above the selector band
+    Y := Y + RowH + GAP + 16.0;
+    // FPS row: 30 | 45 | 60 | 90 | 120 | 240 (six selector buttons)
+    Half := (ContentW - 10) / 6;
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_30,
+      RectF(ContentX, Y, ContentX + Half, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_45,
+      RectF(ContentX + Half + 2, Y, ContentX + 2 * Half + 2, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_60,
+      RectF(ContentX + 2 * Half + 4, Y, ContentX + 3 * Half + 4, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_90,
+      RectF(ContentX + 3 * Half + 6, Y, ContentX + 4 * Half + 6, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_120,
+      RectF(ContentX + 4 * Half + 8, Y, ContentX + 5 * Half + 8, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_240,
+      RectF(ContentX + 5 * Half + 10, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP;
     Exit;
   end;
 
   { ---- PLAY page: the existing right-hand controls ----------------------- }
 
-  // Adaptive row height: 34 rows (1 dock + 17 materials + 1 brush row +
+  // Adaptive row height: 35 rows (1 dock + 17 materials + 1 brush row +
   // 1 reset + 1 select tool + 1 world combo row + 2 mode rows (2x2)
-  // + 1 mortar button + 2 charge rows (3 columns) + 2 spawn rows
-  // + 1 control row).
+  // + 1 mortar button + 2 charge rows (3 columns) + 1 unit control row
+  // + 2 spawn rows + 1 control row).
   AvailH := Result.BarRect.Height - 2 * INNER_PAD - TAB_H - 4;
-  RowH := (AvailH - 33 * GAP) / 34.0;
+  RowH := (AvailH - 34 * GAP) / 35.0;
   if RowH > 26 then
     RowH := 26;
   if RowH < 14 then
@@ -3488,6 +3803,12 @@ begin
   GroupBottom := Y - 2;
   Result.GroupRect := RectF(ContentX - 2, GroupTop, ContentX + ContentW + 2,
     GroupBottom);
+
+  // Unit Control group header: coloured full-width button above the spawn
+  // row (one click switches to the selection tool in Build mode)
+  AddButton(TPowderButtonKind.bkUnitControl, BTN_UNIT_CONTROL,
+    RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+  Y := Y + RowH + 2;
 
   // Spawn row: Tank + | Catling + | Heli +  (three spawns)
   AddButton(TPowderButtonKind.bkSpawn, BTN_SPAWN_TANK,
@@ -3671,6 +3992,14 @@ begin
   else if ID = BTN_SPAWN_HELI then
     // "Heli +" - a fresh player heli over the base
     FPendingSpawnUnit := 3
+  else if ID = BTN_UNIT_CONTROL then
+  begin
+    // "Unit Control" group header: switch to the selection tool in
+    // Build mode so the next field click selects units
+    FSelectTool := True;
+    FPendingGameMode := 0;
+    FPainting := False;
+  end
   else if ID = BTN_CONTROL_UNIT then
   begin
     // take over the selected unit / release it (hotkey F)
@@ -3745,7 +4074,10 @@ begin
   else if ID = BTN_SET_WEATHER_RAIN then
     FSettings.WeatherMode := 2
   else if ID = BTN_SET_WEATHER_SNOW then
-    FSettings.WeatherMode := 3;
+    FSettings.WeatherMode := 3
+  else if (ID >= BTN_SET_FPS_FIRST) and (ID <= BTN_SET_FPS_LAST) then
+    // FPS selector row: pin the render rate to the clicked cell
+    FSettings.FpsCap := FPS_CAP_VALUES[ID - BTN_SET_FPS_FIRST];
 end;
 
 { =============================================================================
@@ -3936,6 +4268,12 @@ begin
       BTN_SET_WEATHER_CLEAR: Txt := 'Clear';
       BTN_SET_WEATHER_RAIN: Txt := 'Rain';
       BTN_SET_WEATHER_SNOW: Txt := 'Snow';
+      BTN_SET_FPS_30: Txt := '30';
+      BTN_SET_FPS_45: Txt := '45';
+      BTN_SET_FPS_60: Txt := '60';
+      BTN_SET_FPS_90: Txt := '90';
+      BTN_SET_FPS_120: Txt := '120';
+      BTN_SET_FPS_240: Txt := '240';
     else
       Txt := '';
     end;
@@ -3959,7 +4297,8 @@ begin
         Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
         Btn.Rect.Top + (Btn.Rect.Height + 10) * 0.5, Font, Paint);
     end
-    else if (Btn.ID >= BTN_SET_STYLE_VOXEL) and (Btn.ID <= BTN_SET_WEATHER_SNOW)
+    else if (((Btn.ID >= BTN_SET_STYLE_VOXEL) and (Btn.ID <= BTN_SET_WEATHER_SNOW))
+        or ((Btn.ID >= BTN_SET_FPS_FIRST) and (Btn.ID <= BTN_SET_FPS_LAST)))
       and (Txt <> '') then
     begin
       { compact selector cell: the label sits centred with no side state
@@ -3971,7 +4310,9 @@ begin
         or ((Btn.ID = BTN_SET_WEATHER_AUTO) and (S.WeatherMode = 0))
         or ((Btn.ID = BTN_SET_WEATHER_CLEAR) and (S.WeatherMode = 1))
         or ((Btn.ID = BTN_SET_WEATHER_RAIN) and (S.WeatherMode = 2))
-        or ((Btn.ID = BTN_SET_WEATHER_SNOW) and (S.WeatherMode = 3)) then
+        or ((Btn.ID = BTN_SET_WEATHER_SNOW) and (S.WeatherMode = 3))
+        or ((Btn.ID >= BTN_SET_FPS_FIRST) and (Btn.ID <= BTN_SET_FPS_LAST)
+          and (S.FpsCap = FPS_CAP_VALUES[Btn.ID - BTN_SET_FPS_FIRST])) then
       begin
         Paint.Style := TSkPaintStyle.Stroke;
         Paint.StrokeWidth := 1.4;
@@ -4022,6 +4363,15 @@ begin
       Paint.Color := $FFE6ECF5;
       ACanvas.DrawSimpleText(Txt, Btn.Rect.Right + 4,
         Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
+    end
+    else if Btn.ID = BTN_SET_FPS_30 then
+    begin
+      { row caption above the FPS cells, centred over the whole row }
+      Txt := Format('FPS (%d)', [S.FpsCap]);
+      TW := SmallFont.MeasureText(Txt);
+      Paint.Color := $FFE6ECF5;
+      ACanvas.DrawSimpleText(Txt, Btn.Rect.Left,
+        Btn.Rect.Top - 2, SmallFont, Paint);
     end;
   end;
 end;
@@ -4360,8 +4710,8 @@ begin
         end;
         Paint.Style := TSkPaintStyle.Fill;
         Paint.Color := $FFE6ECF5;
-        TW := MatFont.MeasureText('Reset');
-        ACanvas.DrawSimpleText('Reset',
+        TW := MatFont.MeasureText('Reset Level');
+        ACanvas.DrawSimpleText('Reset Level',
           Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
           Btn.Rect.Top + (Btn.Rect.Height + 11) * 0.5,
           MatFont, Paint);
@@ -4653,6 +5003,34 @@ begin
           SmallFont, Paint);
       end;
 
+      TPowderButtonKind.bkUnitControl:
+      begin
+        { "Unit Control" - the group header above the spawn row. The warm
+          cyan fill marks the unit cluster; a bright frame shows while the
+          selection tool is active. }
+        Paint.Style := TSkPaintStyle.Fill;
+        Paint.Color := $FF2A6B7A;
+        ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+        if FSelectTool or (Btn.ID = HoverID) then
+        begin
+          Paint.Style := TSkPaintStyle.Stroke;
+          Paint.StrokeWidth := 1.6;
+          if FSelectTool then
+            Paint.Color := $FFE0F0FF   // selection tool active: bright frame
+          else
+            Paint.Color := $A0FFFFFF;  // hover: soft white
+          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+        end;
+        Paint.Style := TSkPaintStyle.Fill;
+        Paint.Color := $FFF2F6FC;      // light text reads on the dark cyan fill
+        Txt := 'Unit Control';
+        TW := SmallFont.MeasureText(Txt);
+        ACanvas.DrawSimpleText(Txt,
+          Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
+          Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5,
+          SmallFont, Paint);
+      end;
+
       TPowderButtonKind.bkMortarGroup:
       begin
         { The mortar cap of the charge group - it carries the warm, ~18%
@@ -4768,6 +5146,7 @@ var
   Paint: ISkPaint;
   Delta: Double;
   Ticks: Integer;
+  CapLocal: Integer;
 begin
   ViewW := Round(ADest.Width);
   ViewH := Round(ADest.Height);
@@ -4778,6 +5157,21 @@ begin
     inherited RenderEffect(ACanvas, ADest, ATime);
     Exit;
   end;
+  { FPS cap of the Settings tab: renders early-out while the next slot of
+    the selected rate (30/45/60/90/120/240) has not opened yet. }
+  FParamLock.Acquire;
+  CapLocal := FSettings.FpsCap;
+  FParamLock.Release;
+  if CapLocal > 0 then
+  begin
+    if FRenderLastTime <= 0 then
+      FRenderLastTime := ATime;
+    if (ATime - FRenderLastTime) < (1.0 / CapLocal) - 0.0005 then
+      Exit;
+    FRenderLastTime := ATime;
+  end
+  else
+    FRenderLastTime := ATime;
   if not InitOffscreenGL then
   begin
     // GL 4.3 not available: draw the error instead of a black box
@@ -5759,10 +6153,13 @@ begin
     glDeleteTextures(1, @FHeightTex);
   if FSurfaceTex <> 0 then
     glDeleteTextures(1, @FSurfaceTex);
+  if FBedTex <> 0 then
+    glDeleteTextures(1, @FBedTex);
   if FOccTex <> 0 then
     glDeleteTextures(1, @FOccTex);
   FHeightTex := 0;
   FSurfaceTex := 0;
+  FBedTex := 0;
   FOccTex := 0;
   glGenTextures(1, @FHeightTex);
   glBindTexture(GL_TEXTURE_2D, FHeightTex);
@@ -5772,6 +6169,12 @@ begin
   glBindTexture(GL_TEXTURE_2D, 0);
   glGenTextures(1, @FSurfaceTex);
   glBindTexture(GL_TEXTURE_2D, FSurfaceTex);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexStorage2D(GL_TEXTURE_2D, 1, GL_R8UI, FGridX, FGridZ);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  glGenTextures(1, @FBedTex);
+  glBindTexture(GL_TEXTURE_2D, FBedTex);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
   glTexStorage2D(GL_TEXTURE_2D, 1, GL_R8UI, FGridX, FGridZ);
@@ -5789,6 +6192,9 @@ begin
   for I := 0 to 1 do
     if FSurfPBOs[I] <> 0 then
       glDeleteBuffers(1, @FSurfPBOs[I]);
+  for I := 0 to 1 do
+    if FBedPBOs[I] <> 0 then
+      glDeleteBuffers(1, @FBedPBOs[I]);
   glGenBuffers(2, @FHeightPBOs[0]);
   for I := 0 to 1 do
   begin
@@ -5801,11 +6207,19 @@ begin
     glBindBuffer(GL_PIXEL_PACK_BUFFER, FSurfPBOs[I]);
     glBufferData(GL_PIXEL_PACK_BUFFER, NativeInt(Int64(FGridX) * FGridZ), nil, GL_STREAM_READ);
   end;
+  glGenBuffers(2, @FBedPBOs[0]);
+  for I := 0 to 1 do
+  begin
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, FBedPBOs[I]);
+    glBufferData(GL_PIXEL_PACK_BUFFER, NativeInt(Int64(FGridX) * FGridZ), nil, GL_STREAM_READ);
+  end;
   glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
   FHeightPBOIndex := 0;
   FSurfPBOIndex := 0;
+  FBedPBOIndex := 0;
   FHeightHasData := False;
   FSurfHasData := False;
+  FBedHasData := False;
   FHeightValid := False;
   SetLength(FHeightMap, FGridX * FGridZ);
   if Length(FHeightMap) > 0 then
@@ -5813,6 +6227,9 @@ begin
   SetLength(FSurfaceMap, FGridX * FGridZ);
   if Length(FSurfaceMap) > 0 then
     FillChar(FSurfaceMap[0], Length(FSurfaceMap), 0);
+  SetLength(FBedMap, FGridX * FGridZ);
+  if Length(FBedMap) > 0 then
+    FillChar(FBedMap[0], Length(FBedMap), 0);
   FMinimapImage := nil;
   FMinimapDirty := True;
 
@@ -6272,6 +6689,22 @@ end;
   uniforms (vec4 arrays posAndRadius / colorAndIntensity, up to 8 slots). }
 procedure TSkiaCatlingCommando3D.UploadFlashes;
 var
+  Cnt: Integer;
+begin
+  Cnt := FillFlashStaging;
+  glUniform1i(FLocR_FlashCount, Cnt);
+  if Cnt > 0 then
+  begin
+    glUniform4fv(FLocR_FlashPosRad, Cnt, @FFlashPosRad[0]);
+    glUniform4fv(FLocR_FlashColInt, Cnt, @FFlashColInt[0]);
+  end;
+end;
+
+{ Copies the live flash slots into the shared staging arrays; returns the
+  number of active slots (both the render upload and the physics snow melt
+  read the same values). }
+function TSkiaCatlingCommando3D.FillFlashStaging: Integer;
+var
   I, Cnt: Integer;
   F: TSBXFlash;
 begin
@@ -6290,11 +6723,32 @@ begin
     FFlashColInt[I * 4 + 2] := F.B;
     FFlashColInt[I * 4 + 3] := F.Intensity;
   end;
-  glUniform1i(FLocR_FlashCount, Cnt);
-  if Cnt > 0 then
+  Result := Cnt;
+end;
+
+{ Resolves the Settings weather mode to the shader value (0 clear, 1 rain,
+  2 snow) - Auto derives the value from the active biome. }
+function TSkiaCatlingCommando3D.ResolveWeather: Integer;
+var
+  SettingsLocal: TCommandSettings;
+begin
+  Result := 0;
+  FParamLock.Acquire;
+  try
+    SettingsLocal := FSettings;
+  finally
+    FParamLock.Release;
+  end;
+  if SettingsLocal.WeatherMode = 2 then
+    Result := 1
+  else if SettingsLocal.WeatherMode = 3 then
+    Result := 2
+  else if SettingsLocal.WeatherMode = 0 then
   begin
-    glUniform4fv(FLocR_FlashPosRad, Cnt, @FFlashPosRad[0]);
-    glUniform4fv(FLocR_FlashColInt, Cnt, @FFlashColInt[0]);
+    if FMapBiome = 1 then
+      Result := 1
+    else if FMapBiome = 3 then
+      Result := 2;
   end;
 end;
 
@@ -6738,6 +7192,10 @@ begin
         begin
           BB := 45; BG := 78; BR_ := 122;   // brown subsoil
         end;
+        Ord(TMaterialType.mtSnow):
+        begin
+          BB := 240; BG := 242; BR_ := 250;  // bright snow field
+        end;
       else
         begin
           // default: sand ochre, brighter towards ridges
@@ -7166,6 +7624,11 @@ var
   I, SelCount: Integer;
   U, T: TSbxUnit;
   P: TSbxProjectile;
+  { projectile tracer trail }
+  K, SegN, Alpha: Integer;
+  CoreCol: TAlphaColor;
+  SegL, VL, Grav, SX, SY, SZ: Single;
+  PrevPt: TPointF;
   W3, W3E: TVec3;
   Pt, Pt2, SelStart, SelEnd: TPointF;
   SelRect: TRectF;
@@ -7233,17 +7696,64 @@ begin
     Pt := WorldToView(VoxelToWorld(Trunc(P.X), Trunc(P.Y), Trunc(P.Z)));
     if (Pt.X < 0) or (Pt.Y < 0) then
       Continue;
-    case P.Kind of
-      pkRocket:
-        Paint.Color := $FFFF6A30;
-      pkShell:
-        if P.Enemy then
-          Paint.Color := $FFFF5040
-        else
-          Paint.Color := $FF50FFE0;
+    { core + trail colour follow the payload of the shot: warm orange for
+      blast, sand for sand charges, blue for water, dark amber for oil,
+      ember for lava, toxic green for nitro }
+    case P.Payload of
+      Ord(TMaterialType.mtSand):  CoreCol := $FFE8D44E;
+      Ord(TMaterialType.mtWater): CoreCol := $FF50B0FF;
+      Ord(TMaterialType.mtOil):   CoreCol := $FFB07828;
+      Ord(TMaterialType.mtLava):  CoreCol := $FFFF6020;
+      Ord(TMaterialType.mtNitro): CoreCol := $FF40E858;
     else
-      Paint.Color := $FFFFE060;
+      CoreCol := $FFFFE060;
     end;
+    if P.Kind = pkRocket then
+      CoreCol := $FFFF6A30
+    else if (P.Kind = pkShell) and P.Enemy then
+      CoreCol := $FFFF5040
+    else if (P.Kind = pkShell) and (not P.Enemy) then
+      CoreCol := $FF50FFE0;
+    { trail: a short strip of segments along the flight path; mortar arcs
+      carry the long readable ribbon, tank shells the compact fading streak }
+    if P.Kind = pkMortar then
+      SegN := 7
+    else if P.Kind = pkShell then
+      SegN := 4
+    else
+      SegN := 5;
+    case P.Kind of
+      pkRocket: Grav := 18.0;
+      pkShell: Grav := 6.0;
+    else
+      Grav := 30.0;
+    end;
+    VL := Sqrt(Sqr(P.VX) + Sqr(P.VY) + Sqr(P.VZ));
+    if VL > 0.01 then
+    begin
+      SegL := 0.06;   // seconds of flight per trail segment
+      Paint.Style := TSkPaintStyle.Stroke;
+      { chain the segments: every piece connects its own back-projected
+        flight point with the next newer one, fading and thinning outwards }
+      PrevPt := Pt;
+      for K := 1 to SegN - 1 do
+      begin
+        SX := P.X - P.VX * SegL * K;
+        SY := P.Y - P.VY * SegL * K + 0.5 * Grav * Sqr(SegL * K);
+        SZ := P.Z - P.VZ * SegL * K;
+        Pt2 := WorldToView(VoxelToWorld(Trunc(SX), Trunc(SY), Trunc(SZ)));
+        if (Pt2.X >= 0) and (Pt2.Y >= 0) then
+        begin
+          Alpha := 255 - K * (220 div Max(1, SegN));
+          Paint.StrokeWidth := 3.4 - 2.6 * K / Max(1, SegN);
+          Paint.Color := TAlphaColor((Alpha shl 24) or (CoreCol and $FFFFFF));
+          ACanvas.DrawLine(Pt2, PrevPt, Paint);
+          PrevPt := Pt2;
+        end;
+      end;
+      Paint.Style := TSkPaintStyle.Fill;
+    end;
+    Paint.Color := CoreCol;
     ACanvas.DrawCircle(Pt, 2.2, Paint);
   end;
 
