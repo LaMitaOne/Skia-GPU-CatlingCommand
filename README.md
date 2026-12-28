@@ -38,7 +38,7 @@ v0.4: https://youtu.be/YC0kA5TJYKI
 * **Dig tool**: Short-click or dig close to a buried tank to send Catlings to excavate a rounded bowl pit and free trapped vehicles without piling spoil mounds behind them; click and drag to carve a tunnel lined with destructible `mtWall` ceiling and side shoring so passages hold under hills until blasted open.
 * **Destructible rocket silos**: Each base has a rocket silo anchor on the ground. While your silo stands, **Mortar** launches sky-clamped parabolic arcs of **Blast**, **Sand**, **Water**, **Oil**, **Lava**, or **Nitro** with volumetric fire-and-smoke trails across the map at your crosshair; lose the silo and mortar fire locks (`SILO LOST`) until reset.
 
-<img height="300" alt="2" src="https://github.com/user-attachments/assets/8283ed16-29cf-4d33-9263-8b4775773f0b" />
+<img height="300" alt="Unbenannt" src="https://github.com/user-attachments/assets/2ac5bad0-303e-4be8-ba61-64262c5c1515" />
 
 ### Lighting, Weather, Audio & Visual Styles
 * **Dynamic time of day**: Adjustable `TimeOfDay` (`Morning`, `Day`, `Evening`, `Night`) drives world-anchored sun angle, sky gradient, horizon tint, directional vehicle headlights, angled helicopter searchlights, and balanced radial blast and muzzle flashes on voxels and units.
@@ -98,6 +98,7 @@ latest Updates:
 - **Movement loops with immediate stop:** Added `SetLoopSound` / `FreeLoopSound` in `Yutani.Audio` and wired `tank.wav`, `heli.wav`, and randomized `cat 1.wav` / `cat 2.wav` under `sfx\move\` in `TSandboxGame` (stopping immediately on waypoint arrival or destruction).
 - **Ambience & match outcome:** Added optional `FileExists`-guarded `rain.wav` and `farm.wav` under `sfx\ambience\` (kept out of the repository) plus one-shot `won.wav` / `lost.wav` under `sfx\menu\`, alongside per-sound cooldowns to prevent overlapping spam.
 
+<img height="300" alt="2" src="https://github.com/user-attachments/assets/8283ed16-29cf-4d33-9263-8b4775773f0b" />
 
 
 ## v0.6
