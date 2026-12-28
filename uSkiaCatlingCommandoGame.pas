@@ -6308,8 +6308,8 @@ begin
     end;
   end;
 
-  FAudio.SetLoopSound(FTankMoveSnd, TankMoving,
-    ResolveSfxPath('move', 'tank.wav'), 0.35);
+  //FAudio.SetLoopSound(FTankMoveSnd, TankMoving,
+  //  ResolveSfxPath('move', 'tank.wav'), 0.35);
   FAudio.SetLoopSound(FHeliMoveSnd, HeliActive,
     ResolveSfxPath('move', 'heli.wav'), 0.30);
 
