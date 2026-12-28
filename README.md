@@ -1,4 +1,4 @@
-# Skia GPU Catling Command v0.6
+# Skia GPU Catling Command v0.65
 
 <img height="250" alt="CatlingCommand_Icon" src="https://github.com/user-attachments/assets/a1ac82a8-1318-4f69-b340-e91df3c2b3e8" />
 
@@ -6,8 +6,9 @@
 A 3D falling-sand sandbox and real-time strategy game built with Delphi (FMX), Skia4Delphi, and OpenGL 4.3 compute shaders. Command **Catlings**, **Tanks**, and **Helicopters** across a destructible desert voxel battlefield, jump straight into any unit with direct control, or just mess around with sand, water, lava, acid, oil, wood, and explosives.
             
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LaMitaOne/Skia-GPU-CatlingCommando)    
-      
-<img height="500" alt="Unbenannt" src="https://github.com/user-attachments/assets/1c745e46-eeed-4611-8dba-b7f71110c4c4" />
+
+<img height="500" alt="Unbenannt" src="https://github.com/user-attachments/assets/b2661cc3-d98c-438b-a290-50afa3124a8d" />
+     
 
 Sample Videos:  
 v0.6: https://youtu.be/9XfNDzpTM_0  
@@ -17,44 +18,46 @@ v0.4: https://youtu.be/YC0kA5TJYKI
 
 ### Destructible 3D Falling-Sand Battlefield
 * **Live GPU voxel physics**: Sand, salt, gunpowder, and collapsed rubble slide into natural 3D piles; liquids flow and displace each other; fire, lava, and acid react with wood, plants, and oil; explosions carve real craters into the terrain.
-* **Seeded arenas, biomes & dam breach**: Random terrain layouts with flat bases, sand-castle walls, dunes, hills, sealed lake basins, river trenches, sand fords, oasis trees, a **Snow** biome (bright surface crust over dark subsoil), and an optional curved destructible retaining dam holding back an elevated reservoir with a dry upper-bank terrace.
+* **Seeded arenas, biomes & dam breach**: Random terrain layouts with flat bases, sand-castle walls, dunes, hills, sealed lake basins, river trenches, sand fords, oasis trees seated on locally flat ground, a **Snow** biome (bright compacted surface crust over dark subsoil), and an optional curved destructible retaining dam holding back an elevated reservoir with a dry upper-bank terrace and connecting ramp.
 * **Scalable world sizes**: 16 presets from `96x48x96` up to `2048x48x2048`—including tall cubic compact worlds (`96x96x96` and `128x128x128`)—with bottom-up `FGridY`-anchored terrain heights and a transparent, material-colored minimap.
 * **Level progression & sandbox mode**: Clearing all enemy ground units, helicopters, and structures triggers a `VICTORY` banner and advances to a fresh seeded arena; **Only Build** turns off enemy AI, spawns, and incoming fire so you can experiment freely.
 
 <img height="300" alt="1" src="https://github.com/user-attachments/assets/31119409-ef60-4ee8-b413-42f2464ad4bf" />
 
 ### Units & Direct Control
-* **Shared RTS roster**: Select, box-select, move, and attack with **Catlings**, **Tanks**, and **Helicopters** from one list, spawn more anytime with **Catling +**, **Tank +**, and **Heli +**, and fight enemy forces that include patrolling and reinforcing helicopters.
-* **Catlings**: Compact units with animated legs, wagging tails, and backpack laser emitters (two-stage beam glow and short afterglow).
-* **Tanks**: Chamfered side skirts, rear engine louvers, team-colored side shield plates, rotating turrets, terrain slope alignment (`pitch` and `roll`), dual track marks on sand, and a buried state—pile enough bulk material over a tank and it gets stuck until Catlings dig it free.
-* **Helicopters**: Fly straight over trenches, water, and sand piles without pathfinding detours, tilting forward in flight and casting angled searchlights at dusk and night.
-* **Direct unit takeover**: Press **F** (or click **Control**) to steer the selected Catling, Tank, or Helicopter directly with `WASD` and mouse actions; press **F** or **Esc** to hand it right back to RTS command.
+* **Shared RTS roster**: Select, box-select, move, and attack with **Catlings**, **Tanks**, and **Helicopters** from one list, spawn more anytime with **Catling +**, **Tank +**, and **Heli +**, and fight enemy forces that include patrolling and reinforcing helicopters with 3D separation.
+* **Catlings**: Compact units with muted dark camo, animated legs, wagging tails, backpack laser emitters (two-stage beam glow and short afterglow), and health-dimmed eyes.
+* **Tanks**: Muted dark camo, chamfered side skirts, rear engine louvers, team-colored side shield plates, rotating turrets, rear spine health bars, terrain slope alignment (`pitch` and `roll`), dual track marks on sand, and a buried state—pile enough bulk material over a tank and it gets stuck until Catlings dig it free.
+* **Helicopters**: Fly straight over trenches, water, and sand piles without pathfinding detours, tilting forward in flight, casting angled searchlights at dusk and night, and showing damage on their rotor tint.
+* **Direct unit takeover**: Press **F** (or click **Control**) to steer the selected Catling, Tank, or Helicopter directly with `WASD` and 3D mouse aiming (tracked by unit serial so losing a unit never hands control to an enemy); press **F** or **Esc** to hand it right back to RTS command.
 * **Team debris**: Destroyed units scatter loose team-colored armor cubes that fall and settle on the sand.
 
 ### Digging, Rocket Silos & Mortars
-* **Dig tool**: Short-click to send Catlings to dig a rounded bowl pit (scattering excavated spoil into low mounds further behind them); click and drag to carve a tunnel lined with destructible `mtWall` ceiling and side shoring so passages hold under hills until blasted open.
-* **Destructible rocket silos**: Each base has a rocket silo anchor on the ground. While your silo stands, **Mortar** launches sky-clamped parabolic arcs of **Blast**, **Sand**, **Water**, **Oil**, **Lava**, or **Nitro** across the map at your crosshair; lose the silo and mortar fire locks (`SILO LOST`) until reset.
+* **Dig tool**: Short-click or dig close to a buried tank to send Catlings to excavate a rounded bowl pit and free trapped vehicles without piling spoil mounds behind them; click and drag to carve a tunnel lined with destructible `mtWall` ceiling and side shoring so passages hold under hills until blasted open.
+* **Destructible rocket silos**: Each base has a rocket silo anchor on the ground. While your silo stands, **Mortar** launches sky-clamped parabolic arcs of **Blast**, **Sand**, **Water**, **Oil**, **Lava**, or **Nitro** with volumetric fire-and-smoke trails across the map at your crosshair; lose the silo and mortar fire locks (`SILO LOST`) until reset.
 
 <img height="300" alt="2" src="https://github.com/user-attachments/assets/8283ed16-29cf-4d33-9263-8b4775773f0b" />
 
-
-### Lighting, Weather & Visual Styles
-* **Dynamic time of day**: Adjustable `TimeOfDay` (`Morning`, `Day`, `Evening`, `Night`) drives sun angle, sky gradient, horizon tint, directional vehicle headlights, angled helicopter searchlights, and short-lived radial blast and muzzle flashes on voxels and units.
-* **Clouds, weather & Fog of War**: Two-sided, multi-altitude drifting cloud clusters visible from both top-down and upward views, `WeatherMode` (`Auto`, `Clear`, `Rain`, `Snow`), and Fog of War with dark mist banks that hide enemy overlays and minimap dots outside active sight.
+### Lighting, Weather, Audio & Visual Styles
+* **Dynamic time of day**: Adjustable `TimeOfDay` (`Morning`, `Day`, `Evening`, `Night`) drives world-anchored sun angle, sky gradient, horizon tint, directional vehicle headlights, angled helicopter searchlights, and balanced radial blast and muzzle flashes on voxels and units.
+* **Clouds, weather & Fog of War**: Multi-altitude drifting cloud decks visible from both top-down and upward views, `WeatherMode` (`Auto`, `Clear`, `Rain`, `Snow`), and Fog of War with dark mist banks that hide enemy overlays and minimap dots outside active sight.
+* **Sound effects & ambience**: Randomized explosion and payload-specific mortar impact sounds (`sfx\impact\`), looping unit movement sounds (`sfx\move\`) that stop on arrival or destruction, optional `rain.wav` and `farm.wav` ambience loops (`sfx\ambience\`), and match outcome cues (`sfx\menu\`).
 * **Selectable render styles**: Switch live between **Voxel** (crisp edges with rock strata on steep cliffs and softer neighborhood normals on natural ground), **Brick** (top-face studs and subtle plastic specular), and **Toon** (three-band cel shading with ink outlines).
-* **Ground feedback & tabbed sidebar**: Fading track marks and dust puffs behind moving vehicles, digging Catlings, and mortar impacts, paired with a dockable left/right sidebar split into **Play** and **Settings** tabs whose options persist across resets and new seeds.
+* **Ground feedback & tabbed sidebar**: Flat ground selection rings tinted by unit health (green to amber to red), hull wear and cracks, fading track marks and dust puffs, a compact semi-transparent HP stack for selected player units opposite the dockable sidebar, and **Play** / **Settings** tabs whose options persist across resets and new seeds (with the info/FPS overlay toggleable in **Settings**).
 
 ## Controls
 
-* **Left click / drag**: Paint the active material, fire the mortar in **Mortar** mode, box- or click-select in **Select** mode, or click (hole) / drag (tunnel) in **Dig** mode.
+* **Left click / drag**: Paint the active material, fire the mortar in **Mortar** mode, box- or click-select in **Select** mode, or click near a spot or buried tank (hole / rescue dig) or drag (tunnel) in **Dig** mode.
 * **Right click**: Quick move or attack order in RTS mode; cancels **Dig** mode.
 * **Right / middle mouse drag**: Orbit camera.
-* **Mouse wheel**: Zoom in and out (or scroll the world-size list).
+* **Mouse wheel**: Cursor-anchored zoom toward the point under the pointer (or scroll the world-size list).
 * **WASD / Arrow keys**: Pan camera, or steer the controlled unit.
+* **G**: Dig ahead while in direct control.
 * **Q / E**: Adjust camera height, helicopter altitude, or catling actions in direct control.
 * **F / Esc**: Enter or exit direct control on the selected unit.
 * **F1 – F4**: Build/RTS, Mortar, Heli, and Only Build modes.
 * **Home**: Reset camera view.
+
 
 ## Running
 
@@ -66,6 +69,31 @@ MIT
 
 
 latest Updates:  
+
+## v0.65
+
+## Graphics, Shaders & Camera
+- **Volumetric mortar fire trail:** Replaced jagged Skia polylines with soft GPU glow trails (`projTrailGlow` in `SRC_RENDER`) using forward ray projection, proper backward ballistic arc (`- 0.5 * g * t^2`), hot white-yellow core, orange-to-ember fade, warm smoke, and smooth turbulence.
+- **Tamed laser and impact brightness:** Lowered laser core, halo, spark, and `flashLightAt` intensities without altering daytime lighting or overall scene contrast.
+- **Slope-safe tree placement:** Tree placement checks neighboring column flatness (`<= 1` voxel) and seats trunks cleanly above the highest neighbor column so trees never spawn inside mountain slopes.
+- **Ground selection rings & diegetic HP/wear:** Removed floating 2D rings and bars above units; added flat ground rings tinted by health (green -> amber -> red), extended `SDF_UNIT_FLOATS` to `15`, added hull grime/cracks, health-dimmed catling eyes (`SM_EYE`), rear tank spine bars (`evalTankSDFPR`), damage-tinted heli rotors (`SM_ROTOR`), and muted dark camo.
+- **Semi-transparent HP stack:** Placed compact HP bars strictly for selected player units (`U.Selected and not U.IsEnemy`) along the bottom corner opposite the docked sidebar.
+- **Heli SDF & world visibility:** Fixed heli sphere-trace coverage and axial normal offsets, guarded `skyBlend` against overwriting hit SDF units, and improved close-up silo visibility plus the dam plateau and connecting ramp.
+- **Clouds, lighting & edge smoothing:** Blended multi-layer cloud decks smoothly, anchored time-of-day sun lighting and cloud shadows to world space instead of camera angle, fixed far-distance and 30/45 FPS white-screen flicker, and smoothed oblique voxel edges via higher idle resolution plus 4-tap edge-aware AA.
+- **Cursor-anchored zoom (Supreme Commander style):** Zoom-in glides smoothly toward a stable horizontal plane beneath the cursor without snapback; initial, reset, and resize camera views frame the friendly base at ground height.
+
+## Gameplay & Controls
+- **Unit balance & responsiveness:** Quadrupled unit durability again (`SBX_UNIT_VOXEL_HP = 16`), raised catling speed (`SBX_SOLDIER_SPEED = 8.0`), added sub-tick transform interpolation (`PrevCX`/`PrevPosY`/`PrevCZ`), and enabled 3D mouse aiming in direct control for catlings and helicopters.
+- **Heli behavior & direct-control safety:** Added 3D separation between helicopters, stabilized altitude under direct control, and tracked controlled units by `FControlledSerial` so losing a unit never transfers control to an enemy.
+- **Projectile & mortar physics:** `Detonate` reads the payload stored at launch (`P.Payload`), and projectiles plus line-of-sight checks test more finely against ridges and slopes.
+- **Digging & UI:** Removed spoil piles behind digging catlings, bound `G` to dig in direct control, and hid the info/FPS overlay by default (toggleable in Settings).
+
+## Audio (Soniss WAVs)
+- **Impacts & mortars:** Wired randomized `explode 1.wav` through `explode 4.wav` (avoiding back-to-back repeats) plus payload-specific `mortar nitro.wav`, `mortar water.wav`, and `mortar others.wav` under `sfx\impact\`.
+- **Movement loops with immediate stop:** Added `SetLoopSound` / `FreeLoopSound` in `Yutani.Audio` and wired `tank.wav`, `heli.wav`, and randomized `cat 1.wav` / `cat 2.wav` under `sfx\move\` in `TSandboxGame` (stopping immediately on waypoint arrival or destruction).
+- **Ambience & match outcome:** Added optional `FileExists`-guarded `rain.wav` and `farm.wav` under `sfx\ambience\` (kept out of the repository) plus one-shot `won.wav` / `lost.wav` under `sfx\menu\`, alongside per-sound cooldowns to prevent overlapping spam.
+
+
 
 ## v0.6
 
@@ -131,11 +159,14 @@ latest Updates:
 - Lowered minimap opacity so terrain reads clearly underneath
 - Added `4x4x4` brick occupancy skipping, dirty-brick wake tracking, compact local AO taps, and `0.75x` dynamic render scaling strictly during active camera movement
 
+<img height="500" alt="Unbenannt" src="https://github.com/user-attachments/assets/1c745e46-eeed-4611-8dba-b7f71110c4c4" />
+
 
 ----
 
 Includes:
-- **Royalty free audios from** (https://www.pavsmusic.com/free-sound-pack-kits/      
+- **Royalty free audios from** ( https://pavsmusic.com )
+- **Some Audios from Sonniss #GameAudioGDC Bundle (2026)** ( https://sonniss.com ) — royalty-free game audio ([license](https://sonniss.com)) 
 - **[Skia CustomThreadedBase](https://github.com/LaMitaOne/SkiaCustomThreadedBase)**  
 - **[MiniAudio for Delphi (3D Spatial Audio, MP3/WAV/FLAC & DSP)](https://github.com/LaMitaOne/MiniAudio4Delphi)**       
 - **[TinySoundFont for Delphi](https://github.com/LaMitaOne/TinySoundFont4Delphi)**     
