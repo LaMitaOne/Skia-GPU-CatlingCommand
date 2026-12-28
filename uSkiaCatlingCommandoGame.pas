@@ -608,6 +608,7 @@ type
     //Sound
     FAudio: TYutaniAudioEngine;
     FSfxDir: string;
+    FTankMoveHold: Single;
 
     FUnits: TObjectList<TSbxUnit>;
     FProjectiles: TList<TSBXProjectile>;
@@ -707,7 +708,7 @@ type
     FAITankNext: Boolean;
 
     //audio
-    procedure UpdateMovementSfx;
+    procedure UpdateMovementSfx(Dt: Single);
     function ResolveSfxPath(const SubDir, FileName: string): string;
     procedure PlayImpactSfx(IsMortar: Boolean; Payload: Integer; Vol: Single = 1.0);
     procedure PlayMenuOutcomeSfx(Won: Boolean; Vol: Single = 1.0);
@@ -6143,7 +6144,7 @@ begin
     end;
     UpdateFx(Dt);   // age out the tracks + dust puffs
     // trigger rate-limited movement pulses while PrevCX/PrevCZ still hold tick-start positions
-    UpdateMovementSfx;
+    UpdateMovementSfx(Dt);
     // "Only Build": no AI timers, no enemy spawns, no enemy shelling
     if (not FOnlyBuild) and (FVictoryTimer <= 0) and (not FNextLevelPending) then
       UpdateAI(Dt);
@@ -6274,7 +6275,7 @@ begin
   end;
 end;
 
-procedure TSandboxGame.UpdateMovementSfx;
+procedure TSandboxGame.UpdateMovementSfx(Dt: Single);
 var
   I: Integer;
   U: TSbxUnit;
@@ -6308,8 +6309,13 @@ begin
     end;
   end;
 
-  //FAudio.SetLoopSound(FTankMoveSnd, TankMoving,
-  //  ResolveSfxPath('move', 'tank.wav'), 0.35);
+if TankMoving then
+  FTankMoveHold := 0.30
+else if FTankMoveHold > 0 then
+  FTankMoveHold := FTankMoveHold - Dt;
+
+FAudio.SetLoopSound(FTankMoveSnd, FTankMoveHold > 0,
+  ResolveSfxPath('move', 'tank.wav'), 0.35);
   FAudio.SetLoopSound(FHeliMoveSnd, HeliActive,
     ResolveSfxPath('move', 'heli.wav'), 0.30);
 

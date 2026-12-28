@@ -1,5 +1,29 @@
 unit uOpenRAMapLoader;
 
+{==============================================================================*
+ *  OpenRA Map Loader v1.0 - Standalone .oramap & Folder Parser
+ *------------------------------------------------------------------------------
+ *  Module : uOpenRAMapLoader
+ *  Type   : OpenRA Map Archive & Binary Tile Layer Loader
+ *  Author : Lara Miriam Tamy Reschke / LamitaOne
+ *------------------------------------------------------------------------------
+ *  Description:
+ *  This unit discovers and loads OpenRA maps from both packed .oramap ZIP
+ *  archives and unpacked map directories containing map.yaml and map.bin.
+ *  ListOpenRAMaps enumerates top-level archives and valid map folders sorted
+ *  case-insensitively by entry name, while LoadOpenRAMap reads both files
+ *  into a self-contained TOpenRAMapData record with explicit error reporting.
+ *
+ *  UTF-8 map.yaml metadata is parsed for Title, Tileset (uppercased),
+ *  MapSize, playable Bounds, and Actors (lowercased actor Type and cell
+ *  Location coordinates). Binary map.bin files (format 0x02, 21-byte header)
+ *  are validated against truncated headers and tile payloads before decoding
+ *  little-endian dimensions, the tile layer offset, and 3-byte tile entries
+ *  (UInt16 TileID and Byte TileIndex). Falls back to full map dimensions for
+ *  Bounds whenever no positive bounds rectangle is specified in map.yaml.
+ *==============================================================================}
+
+
 interface
 
 uses
@@ -57,7 +81,7 @@ end;
 function CountLeadingSpaces(const S: string): Integer;
 begin
   Result := 0;
-  while (Result < Length(S)) and (S[Result + 1] = ' ') do
+  while (Result < Length(S)) and ((S[Result + 1] = ' ') or (S[Result + 1] = #9)) do
     Inc(Result);
 end;
 
