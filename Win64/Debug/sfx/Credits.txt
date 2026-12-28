@@ -1,22 +1,17 @@
 Third-Party Audio Assets
 ========================
 
-Kenney (Impact Sounds / Sci-Fi Sounds)
-- Source: https://kenney.nl/assets
-- License: CC0 1.0 Universal (Public Domain)
-- See also: kenney.nl License.txt
-
-OpenGameArt - Chunky Explosion
-- Source: https://opengameart.org/content/chunky-explosion
-- License: CC0 1.0 Universal (Public Domain)
-
-OpenGameArt - 50 CC0 Sci-Fi SFX (rubberduck)
-- Source: https://opengameart.org/content/50-cc0-sci-fi-sfx
-- License: CC0 1.0 Universal (Public Domain)
-
 Sonniss #GameAudioGDC Bundle (2026)
 - Source: https://gdc.sonniss.com/
 - License: Sonniss #GameAudioGDC Royalty-Free License
   https://sonniss.com/gdc-bundle-license
 - Note: Licensed for use within this game only; do not extract or
   redistribute the audio files standalone or use them for AI/ML training.
+
+
+Engine-loop heavy vehicle/tank (engine-loop-heavy-pack.7z)
+• Authors: Nayckron (collaborator: qubodup)
+• Source: https://opengameart.org/content/engine-loop-heavy-vehicletank
+• License: CC-BY 3.0 (dual-licensed with GPL 3.0; used under CC-BY 3.0)
+https://creativecommons.org/licenses/by/3.0/
+• Note: Credit required when redistributing; indicate if modified.
