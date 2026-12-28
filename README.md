@@ -3,7 +3,7 @@
 <img height="250" alt="CatlingCommand_Icon" src="https://github.com/user-attachments/assets/a1ac82a8-1318-4f69-b340-e91df3c2b3e8" />
 
 
-A 3D falling-sand sandbox and real-time strategy game built with Delphi (FMX), Skia4Delphi, and OpenGL 4.3 compute shaders. Command **Catlings**, **Tanks**, and **Helicopters** across a destructible desert voxel battlefield, jump straight into any unit with direct control, or just mess around with sand, water, lava, acid, oil, wood, and explosives.
+A 3D falling-sand sandbox and real-time strategy game built with Delphi (FMX), Skia4Delphi, and OpenGL 4.3 compute shaders. Command **Catlings**, **Tanks**, and **Helicopters** across a destructible voxel battlefield, jump straight into any unit with direct control, or just mess around with sand, water, lava, acid, oil, wood, and explosives.
             
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LaMitaOne/Skia-GPU-CatlingCommando)    
 
@@ -93,7 +93,7 @@ latest Updates:
 - **Projectile & mortar physics:** `Detonate` reads the payload stored at launch (`P.Payload`), and projectiles plus line-of-sight checks test more finely against ridges and slopes.
 - **Digging & UI:** Removed spoil piles behind digging catlings, bound `G` to dig in direct control, and hid the info/FPS overlay by default (toggleable in Settings).
 
-## Audio (Soniss WAVs)
+## Audio (Sonniss WAVs)
 - **Impacts & mortars:** Wired randomized `explode 1.wav` through `explode 4.wav` (avoiding back-to-back repeats) plus payload-specific `mortar nitro.wav`, `mortar water.wav`, and `mortar others.wav` under `sfx\impact\`.
 - **Movement loops with immediate stop:** Added `SetLoopSound` / `FreeLoopSound` in `Yutani.Audio` and wired `tank.wav`, `heli.wav`, and randomized `cat 1.wav` / `cat 2.wav` under `sfx\move\` in `TSandboxGame` (stopping immediately on waypoint arrival or destruction).
 - **Ambience & match outcome:** Added optional `FileExists`-guarded `rain.wav` and `farm.wav` under `sfx\ambience\` (kept out of the repository) plus one-shot `won.wav` / `lost.wav` under `sfx\menu\`, alongside per-sound cooldowns to prevent overlapping spam.
