@@ -1,5 +1,5 @@
 {*******************************************************************************
-  uSkiaCatlingCommandoGame v0.6 (Sandbox Battle Logic - pure simulation, no GL / Skia)
+  uSkiaCatlingCommandoGame v0.65 (Sandbox Battle Logic - pure simulation, no GL / Skia)
 ********************************************************************************
   Gameplay layer for the uSkiaCatlingCommando3D voxel sandbox
   ("Catling Command"):
@@ -34,11 +34,11 @@
     - Unified direct control: FControlledUnitIdx (-1 = RTS camera, >= 0 =
       direct control of that unit index) with per-kind WASD controls (see
       TSbxControlInput).
-    - Mass-conserving 1:1 digging: OrderSelectedDigHole (click) digs a hide
-    hollow and rests in cover; OrderSelectedDigTunnel (drag) carves a
-    3-wide standing lane along the drag line (the spoil lands 4..6 voxels
-    behind the digger). Tanks buried under loose bulk matter freeze
-    (Buried) until catlings dig them free.
+    - Digging: OrderSelectedDigHole (click) digs a hide hollow and rests
+      in cover; OrderSelectedDigTunnel (drag) carves a 3-wide standing
+      lane along the drag line. Dug voxels are simply removed (no spoil
+      heap lands behind the digger). Tanks buried under loose bulk matter
+      freeze (Buried) until catlings dig them free.
     - Battlefield visuals (pure render markers): a 0.18 s LaserVisTimer
       after firing (two-stage beam glow in SRC_RENDER), measured CurSpeed,
       bounded ring buffers for tracks (96 entries) and flat dust puffs
@@ -95,15 +95,15 @@ const
   { Combat tuning }
   SBX_MAX_STEP = 3;        // max walkable height difference between columns
   { Hit points per unit mask voxel: a blast first drains the cell HP and
-    only clears the mask bit at zero (4 = every unit takes four times the
-    damage). }
-  SBX_UNIT_VOXEL_HP = 4;
+    only clears the mask bit at zero (16 = a unit soaks four times the
+    damage of the 4-HP baseline before a cell dies). }
+  SBX_UNIT_VOXEL_HP = 16;
   SBX_TANK_RANGE = 26.0;
   SBX_SOLDIER_RANGE = 15.0;
   SBX_TANK_CD = 3.2;
   SBX_SOLDIER_CD = 2.0;
   SBX_TANK_SPEED = 6.0;
-  SBX_SOLDIER_SPEED = 4.5;
+  SBX_SOLDIER_SPEED = 8.0;
   { Player army limit - catlings, tanks and helis can be spawned freely at
     any time; the SDF render buffer of the host (MAX_SDF_UNITS = 96) covers
     the maximum of 48 player + 8 enemy units. }
@@ -132,7 +132,8 @@ const
   SBX_HELI_ROCKET_CD = 0.45;
   SBX_HELI_MAXHP = 100;
   SBX_HELI_HOVER = 10.0;      // hover height above terrain / base line
-  SBX_HELI_MIN_TERRAIN = 2.0; // never closer than 2 voxels to the ground
+  SBX_HELI_MIN_TERRAIN = 2.0; // crash floor clearance of the legacy mirror
+  SBX_HELI_ALT_SLEW = 3.0;    // max RTS vertical slew (voxels/s)
   SBX_HELI_LASER_CD = 0.28;   // board laser / rocket salvo cooldown (s)
   SBX_HELI_VOXELS = 6;        // armor voxel count of the heli cluster
   { Sub-voxel movement: soft angle interpolation limit per tick }
@@ -168,6 +169,22 @@ const
   { Unit separation: soft avoidance radius of the path-follow steering
     below; the per-kind lateral minimum distances live underneath. }
   SBX_UNIT_SEP = 1.7;
+  { 3D line-of-sight sampling stride of the heightmap ray test (voxels):
+    small enough that a thin ridge between two samples cannot hide a
+    blocked shot. }
+  SBX_LOS_STEP = 1.0;
+  { Direct-fire projectile sweep: the integration of a shell steps at most
+    this many voxels per substep sample, so a fast shell always impacts a
+    mountain ridge crest instead of tunnelling through it (the per-tick
+    substep count derives from the actual velocity, capped hard). }
+  SBX_PROJ_MAX_SUBSTEPS = 16;
+  SBX_PROJ_SAMPLE_DIST = 0.5;
+  { 3D separation of flying helis: the lateral XZ distance every RTS heli
+    keeps from every other heli (soft push, applied inside
+    UpdateHeliUnits), plus the gentle vertical offset that staggers two
+    helis sharing one order target into different altitude bands. The
+    directly controlled heli is exempt - manual flight is never fought. }
+  SBX_SEP_HELI = 5.5;
   { Lateral minimum distance in XZ a ground unit keeps from every other
     unit - a catling holds ~2.2 voxels, a tank ~3.8 voxels (the larger
     distance of a pair wins). Enforced by a soft push both while driving
@@ -195,6 +212,11 @@ const
     visible for this long (seconds, counted down with the frame Dt by the
     game layer and uploaded to the render pass). }
   SBX_LASER_TIME = 0.18;
+  { Minimum gap between two plays of the IDENTICAL sound effect: the game
+    layer calls FAudio.PlaySoundEffect from nested per-cell loops (tree
+    crunch, unit spawn), so without this cooldown dozens of overlapping
+    voices would start within a single second. }
+  SBX_SFX_MIN_GAP = 0.18;
   { TRACK MARKS. Ground units moving faster than SBX_TRACK_MIN_SPEED drop
     an oriented streak every ~SBX_TRACK_DROP_DIST voxels; the records live
     in a ring buffer of SBX_TRACK_MAX entries and age out after
@@ -419,14 +441,21 @@ type
                TurretYaw = absolute turret angle, Fire = cannon (blocked
                while Buried - the tank only shudders shortly).
       Heli:    MoveFwd/Back/Left/Right = WASD fly, Up/Down = Q/E climb /
-               descend (min SBX_HELI_MIN_TERRAIN over the terrain),
-               Fire = board laser / rocket salve. }
+               descend (the altitude stays exactly as set - no terrain
+               follow), Fire = board laser / rocket salvo. }
 
   TSbxControlInput = record
     MoveFwd, MoveBack, MoveLeft, MoveRight: Boolean;
     Up, Down: Boolean;          // heli climb / descend, catling nudge
     TurretYaw: Single;          // tank: absolute turret angle (radians)
     Fire, Dig, Special: Boolean; // LMB / RMB-or-E / Q of the direct mode
+    { 3D mouse aim point of the direct mode: AimValid + the absolute voxel
+      coordinates the host resolved from its current pick. Catlings and
+      helis aim their laser / shells there (the tank also keeps its
+      TurretYaw from the same point); without a valid pick the shooter
+      falls back to firing straight ahead. }
+    AimValid: Boolean;
+    AimX, AimY, AimZ: Single;
   end;
   { A Tank, Catling or Heli as a destructible voxel cluster (the heli is a
     regular member of this class - kind sukHeli - and flies instead of
@@ -523,9 +552,17 @@ type
     LaserTX, LaserTY, LaserTZ: Single;
     LaserVisTimer: Single;
     { Measured CURRENT speed (voxels/s, updated every tick from the position
-    delta) - gates the walk animation and the track drops. }
+      delta) - gates the walk animation and the track drops. }
     CurSpeed: Single;
     LastCX, LastCZ: Single;
+    { Previous-tick transform snapshot, taken at the start of every
+      simulation tick. The renderer blends PrevCX/PrevPosY/PrevCZ/Angle/
+      TurretYaw towards the current values with the tick interpolation
+      factor, so SDF units, headlight cones and laser origins move smoothly
+      between the fixed 25 Hz states at the free render frame rate. }
+    PrevCX, PrevPosY, PrevCZ: Single;
+    PrevAngle: Single;
+    PrevTurretYaw: Single;
     { Terrain slope alignment: clamped pitch / roll angles (radians) of the
     ground under the hull, eased toward the sampled target every tick and
     uploaded to the SDF unit buffer (flying helis keep them at 0). }
@@ -610,8 +647,33 @@ type
     { ---- unified direct control ------------------------------------------ }
     { -1 = normal RTS camera; >= 0 = index into FUnits of the directly
       controlled unit (catling, tank or heli alike). Set via ControlUnit /
-      ReleaseControl; the host reads ControlledUnit for the chase camera. }
+      ReleaseControl; the host reads ControlledUnit for the chase camera.
+      The authoritative identity is FControlledSerial (FControlledUnitIdx
+      only mirrors the current list slot and is recomputed from the serial
+      every tick, so list deletions can never silently hand control to a
+      different or enemy unit). }
     FControlledUnitIdx: Integer;
+    { Serial of the directly controlled unit (0 = nobody).
+      ControlledUnitBySerial resolves it to the live entry and also
+      enforces not IsEnemy, so a stale index or serial can never transfer
+      control to another unit or an enemy. }
+    FControlledSerial: Integer;
+
+    { ---- per-sound effect rate limiting ----------------------------------- }
+    { Last FGameTime stamps of the frequently repeated effects; a replay of
+      the identical sound waits at least SBX_SFX_MIN_GAP seconds so nested
+      loops (crushed cells, mass spawns) cannot stack dozens of overlapping
+      voices in a single second. }
+    FLastCrunchTime: Single;
+    FLastSpawnSfxTime: Single;
+    FLastExplodeIdx: Integer;
+    FLastImpactSfxTime: Double;
+    FAmbiencePath: string;
+    FOutcomeSfxPlayed: Boolean;
+    FTankMoveSnd: Pointer;
+    FHeliMoveSnd: Pointer;
+    FCatMoveSnd: Pointer;
+
 
     { sandbox flow }
     FOnlyBuild: Boolean;      // AI / enemy spawns / enemy fire disabled
@@ -643,6 +705,14 @@ type
     { enemy AI - spawn / attack / fire timers (no wall building) }
     FAISpawnT, FAIAttackT, FAIFireT: Single;
     FAITankNext: Boolean;
+
+    //audio
+    procedure UpdateMovementSfx;
+    function ResolveSfxPath(const SubDir, FileName: string): string;
+    procedure PlayImpactSfx(IsMortar: Boolean; Payload: Integer; Vol: Single = 1.0);
+    procedure PlayMenuOutcomeSfx(Won: Boolean; Vol: Single = 1.0);
+    procedure StopAllMovementSfx;
+
 
     function HeightAt(X, Z: Integer): Integer;
     { Depth of the water standing on a column: the distance between the
@@ -689,6 +759,12 @@ type
     ~2.2, tank ~3.8 voxels (the larger distance of a pair wins; helis are
     skipped, they fly above the battlefield). }
     function SeparationOf(U: TSbxUnit): Single;
+    { 3D heightmap line-of-sight between a shooter muzzle and a target
+    point: samples the terrain height along the straight ray (at most
+    SBX_LOS_STEP voxels per sample) and reports False when a mountain /
+    ridge column stands higher than the ray at its position - direct-fire
+    weapons then never acquire or shoot targets hidden behind terrain. }
+    function LineOfSightClear(SX, SY, SZ, TX, TY, TZ: Single): Boolean;
     { Mass-conserving dig step of a catling: carves a rounded bowl-shaped
     pit (circular radial footprint with a gently sloped stepped rim) in
     front, or frees a covering cell over a nearby friendly buried tank.
@@ -836,7 +912,7 @@ type
     dug relative to the catling's own standing level).
     OrderSelectedDigTunnel (drag): walk to DigStart first, then carve the
     3-wide standing lane along the line to DigEnd at the fixed tunnel
-    height DigStartY - 4 (1:1 spoil deposition behind / on the rims); the
+    height DigStartY - 4 (the dug voxels are simply removed); the
     order ends ON ITS OWN at DigEnd (DigOrder := False, csIdle). EY is the
     picked end surface height (informational - the stop is XZ based).
     AnySelectedCatlingDigging reports the state for the HUD highlight. }
@@ -867,6 +943,9 @@ type
     { Picking / queries for the Select-Shoot tool }
     function UnitAt(X, Y, Z: Integer): TSbxUnit;
     function UnitBySerial(ID: Integer): TSbxUnit;
+    { Direct-control variant of UnitBySerial: an enemy unit never
+      qualifies, so control can never pass to the enemy side. }
+    function ControlledUnitBySerial(ID: Integer): TSbxUnit;
     function InEnemyBase(X, Z: Integer): Boolean;
     function ModuleIntact(Side: Integer; Kind: TSbxModuleKind): Boolean;
     function ModuleCore(Side: Integer; Kind: TSbxModuleKind; out CX, CY, CZ: Integer): Boolean;
@@ -881,6 +960,9 @@ type
     is blasted / shovelled away the mortar of that side is locked ("SILO
     LOST") until a Reset / new arena rebuilds the anchor. }
     function SiloIntact(Side: Integer): Boolean;
+
+    //audio
+    procedure UpdateAmbienceSfx(Biome: Integer; Muted: Boolean; Vol: Single = 0.30);
 
     { Read by the host after Update to feed the GPU }
     property Units[Index: Integer]: TSbxUnit read GetUnit;
@@ -1008,6 +1090,11 @@ begin
   CurSpeed := 0;            // measured speed starts at rest
   LastCX := 0;
   LastCZ := 0;
+  PrevCX := 0;              // prev-tick snapshot starts at the spawn spot
+  PrevPosY := PosY;
+  PrevCZ := 0;
+  PrevAngle := 0;
+  PrevTurretYaw := 0;
   Pitch2 := 0;              // slope alignment starts level
   Roll2 := 0;
   LastTrackX := -1000;      // no track mark dropped yet
@@ -1179,7 +1266,16 @@ begin
   { hybrid SDF tree anchors of the current arena }
   FTrees := TList<TSBXTree>.Create;
   FFlashCount := 0;
+  FTankMoveSnd := nil;
+  FHeliMoveSnd := nil;
+  FCatMoveSnd := nil;
+  StopAllMovementSfx;
 
+
+  FLastExplodeIdx := -1;
+  FLastImpactSfxTime := -10.0;
+  FAmbiencePath := '';
+  FOutcomeSfxPlayed := False;
   FSfxDir := ExtractFilePath(ParamStr(0)) + 'Game Design Sound Effects - Pavs Music\';
   FAudio := TYutaniAudioEngine.Create;
   FAudio.InitAudio;
@@ -1190,6 +1286,9 @@ begin
   FMortarPayload := 0;      // Blast is the default mortar charge
   FNextSerial := 1;
   FControlledUnitIdx := -1; // start in the normal RTS camera mode
+  FControlledSerial := 0;  // no unit is taken over (serial identity)
+  FLastCrunchTime := -1.0;  // no effect played yet
+  FLastSpawnSfxTime := -1.0;
   FLevel := 1;              // level counter starts at the first arena
   FVictoryTimer := 0;
   FNextLevelPending := False;
@@ -1198,7 +1297,8 @@ end;
 
 destructor TSandboxGame.Destroy;
 begin
-  FTrees.Free;
+    StopAllMovementSfx;
+ FTrees.Free;
   FDust.Free;
   FTracks.Free;
   FDugCells.Free;
@@ -1232,8 +1332,11 @@ begin
   SetLength(FBed, 0);
   FAwaitingTerrain := True;
   FGameStarted := False;
+  FOutcomeSfxPlayed := False;
   FGameTime := 0;
   FTick := 0;
+  StopAllMovementSfx;
+
   FOnlyBuildCleanup := False;
   FSelectedCount := 0;
   FLastPathFound := False;
@@ -1254,6 +1357,7 @@ begin
   FTrees.Clear;        // the tree anchors of the old arena are void
   FFlashCount := 0;    // no flash survives a world reset
   FControlledUnitIdx := -1; // the reset removed the controlled unit too
+  FControlledSerial := 0;  // ... and the serial identity follows suit
   // Ground line of the arena until the host reports the real value
   // (SetArenaGround); tall worlds keep room for trenches and tunnels below.
   if FGridH >= 96 then
@@ -1574,8 +1678,9 @@ begin
   // direct control always targets an OWN unit, but removing the
   // enemy entries shifts the list indices - release to the RTS camera so
   // the index can never dangle (the own unit stays selected, take over
-  // again with F at any time).
+  // again with F at any time). The serial identity goes with it.
   FControlledUnitIdx := -1;
+  FControlledSerial := 0;
   for I := 0 to FUnits.Count - 1 do
   begin
     U := FUnits[I];
@@ -2622,9 +2727,12 @@ begin
   { Burning wreck glow: a longer warm fire flash over the wreck site. }
   SpawnFlash(U.CX, U.BaseY + 1.0, U.CZ, 4.0, 1.0, 0.45, 0.12, 1.4);
   { The directly controlled unit died - hand control back to the RTS camera
-    at once (FControlledUnitIdx would point at a dying list entry). }
-  if (FControlledUnitIdx >= 0) and (FControlledUnitIdx < FUnits.Count) and (FUnits[FControlledUnitIdx] = U) then
+    at once (the serial identity would never resolve again). }
+  if (FControlledSerial <> 0) and (U.Serial = FControlledSerial) then
+  begin
     FControlledUnitIdx := -1;
+    FControlledSerial := 0;
+  end;
 end;
 
 procedure TSandboxGame.SpawnUnit(AKind: TSbxUnitKind; AIsEnemy: Boolean; AX, AZ: Integer);
@@ -2666,8 +2774,14 @@ begin
   U.FireCd := 1.0 + SBXRnd * 2.0;
   FUnits.Add(U);
   StampUnit(U);
-  if FGameStarted and Assigned(FAudio) then
+  { Rate limit: BeginBattle and reinforcement waves spawn several units in
+    a burst, so the spawn effect replays at most once per SBX_SFX_MIN_GAP
+    seconds. }
+  if FGameStarted and Assigned(FAudio) and (FGameTime - FLastSpawnSfxTime >= SBX_SFX_MIN_GAP) then
+  begin
+    FLastSpawnSfxTime := FGameTime;
     FAudio.PlaySoundEffect(FSfxDir + '43 - Useful Sound 23.wav', 0.75);
+  end;
 
 end;
 { Spawn button path for ground units. A small SPIRAL SEARCH around the
@@ -2831,6 +2945,52 @@ begin
     Result := 0.0   // no lateral box for flyers
   else
     Result := SBX_SEP_CATLING;
+end;
+{ 3D heightmap line-of-sight: walk the straight ray from the shooter muzzle
+  to the target centre in SBX_LOS_STEP-voxel samples; any column whose
+  terrain top reaches above the ray's interpolated height there blocks the
+  shot. The start and end points themselves are sampled too (the shooter
+  standing in a trench or the target behind a crest lip both count as
+  blocked terrain). Trees / walls ride the heightmap, so shots into a
+  forest edge hold as well. }
+function TSandboxGame.LineOfSightClear(SX, SY, SZ, TX, TY, TZ: Single): Boolean;
+var
+  DX, DY, DZ: Single;
+  Len, T, Step: Single;
+  RX, RY, RZ: Single;
+  CX, CZ: Integer;
+begin
+  Result := False;
+  if not FHeightValid then
+    Exit(True);   // no terrain data yet - do not block on unknown ground
+  DX := TX - SX;
+  DY := TY - SY;
+  DZ := TZ - SZ;
+  Len := Sqrt(DX * DX + DY * DY + DZ * DZ);
+  if Len < 0.001 then
+    Exit(True);
+  { Sample the ray on the horizontal XZ plane (vertical shots cannot hide
+    behind terrain anyway): walk in steps of at most SBX_LOS_STEP voxels of
+    the XZ length so a thin crest between two samples cannot be skipped. }
+  Step := SBX_LOS_STEP;
+  T := 0;
+  while T <= Len do
+  begin
+    RX := SX + DX * (T / Len);
+    RY := SY + DY * (T / Len);
+    RZ := SZ + DZ * (T / Len);
+    CX := Round(RX);
+    CZ := Round(RZ);
+    if (CX >= 0) and (CX < FGridW) and (CZ >= 0) and (CZ < FGridZ) then
+    begin
+      if HeightAt(CX, CZ) + 0.5 > RY then
+        Exit(False);   // terrain stands higher than the ray here
+    end
+    else if (RX < 0) or (RX > FGridW) or (RZ < 0) or (RZ > FGridZ) then
+      Exit(False);     // ray leaves the field - treat as blocked
+    T := T + Step;
+  end;
+  Result := True;
 end;
 { Quietly retires a unit of the enemy army (Only Build switch). Living
   units stamp NO armor voxels into the grid, so there is no footprint left
@@ -3005,7 +3165,12 @@ begin
         D := Hypot(T.CX - U.CX, T.CZ - U.CZ);
         if D <= Rng then
         begin
-          Best := T;
+          { Same 3D LOS gate for the explicit attack target: a hunted unit
+            behind a ridge is chased (the order stands) but not fired at
+            until the terrain clears the ray. }
+          if (U.Kind = sukHeli) or LineOfSightClear(U.CX, U.BaseY + U.FH, U.CZ,
+            T.CX, T.BaseY + T.FH * 0.5, T.CZ) then
+            Best := T;
           BestD := D;
         end
         else if U.ChaseT <= 0 then
@@ -3026,8 +3191,22 @@ begin
         D := Hypot(E.CX - U.CX, E.CZ - U.CZ);
         if (D < BestD) and (D <= Rng) then
         begin
-          Best := E;
-          BestD := D;
+          { 3D line-of-sight gate: terrain higher than the muzzle-to-target
+            ray (ridges, hills, tall walls) rejects the acquisition, so a
+            direct-fire unit only ever shoots at targets it can actually
+            see. Helis fly above the battlefield and keep the plain XZ
+            check. }
+          if U.Kind = sukHeli then
+          begin
+            Best := E;
+            BestD := D;
+          end
+          else if LineOfSightClear(U.CX, U.BaseY + U.FH, U.CZ,
+            E.CX, E.BaseY + E.FH * 0.5, E.CZ) then
+          begin
+            Best := E;
+            BestD := D;
+          end;
         end;
       end;
     { Enemy rocket silo: an intact enemy silo inside weapon range draws
@@ -3370,6 +3549,8 @@ var
   T: TSBXTree;   // tree record of a trunk / crown collision
   Step, Grav: Single;
   Hit: Boolean;
+  VLen: Single;    // absolute velocity of this shell this tick
+  SubN: Integer;   // substep sample count of the sweep
 
   procedure Detonate;
   var
@@ -3401,16 +3582,19 @@ var
     VX := Trunc(EnsureRange(P.X, 1, FGridW - 2));
     VY := Trunc(EnsureRange(P.Y, 1, FGridH - 2));
     VZ := Trunc(EnsureRange(P.Z, 1, FGridZ - 2));
-    // Mortar charge selection: Blast keeps the real powder explosion, any
-    // material payload lands as a ball of that material instead (with a
-    // small forward impulse along the flight direction).
-    if (P.Kind = pkMortar) and (FMortarPayload <> 0) then
-      SpawnMaterialBall(P.X, P.Y, P.Z, P.VX, P.VZ, FMortarPayload)
+    { Mortar charge selection reads the Payload CAPTURED AT LAUNCH: Blast
+      keeps the real powder explosion, any material payload lands as a ball
+      of that material instead (with a small forward impulse along the
+      flight direction). Switching the charge never mutates shells that are
+      already in the air. }
+    if (P.Kind = pkMortar) and (P.Payload <> 0) then
+      SpawnMaterialBall(P.X, P.Y, P.Z, P.VX, P.VZ, P.Payload)
     else
     begin
       EmitBlast(VX, VY, VZ, R, F);
       DamageAt(VX, VY, VZ, R, F);
     end;
+ PlayImpactSfx(P.Kind = pkMortar, P.Payload, 1.0);
     { A flat dust veil at every projectile impact point (visual only - never
       touches the heightmap or any unit weight). }
     DropDustPuff(P.X, VY + 0.5, P.Z, 2.0 + SBXRnd * 0.8, 1.0 + SBXRnd * 0.5);
@@ -3436,8 +3620,17 @@ begin
       Grav := SBX_GRAV_MORTAR;
     end;
     Hit := False;
-    Step := Dt * 0.5;
-    for J := 0 to 1 do
+    { SUBSTEP SAMPLING: the fast shells integrate at most
+      SBX_PROJ_SAMPLE_DIST voxels per sample (the substep count derives
+      from the real velocity, hard-capped at SBX_PROJ_MAX_SUBSTEPS), so a
+      52..58 voxels/s shell always impacts a thin mountain ridge crest
+      instead of tunnelling through it between two coarse samples. }
+    VLen := Sqrt(Sqr(P.VX) + Sqr(P.VY) + Sqr(P.VZ));
+    SubN := Trunc(VLen * Dt / SBX_PROJ_SAMPLE_DIST) + 1;
+    if SubN > SBX_PROJ_MAX_SUBSTEPS then
+      SubN := SBX_PROJ_MAX_SUBSTEPS;
+    Step := Dt / SubN;
+    for J := 1 to SubN do
     begin
       P.X := P.X + P.VX * Step;
       P.Y := P.Y + P.VY * Step;
@@ -3667,15 +3860,24 @@ end;
 
 { Flies every live heli unit towards its current order target (HTX/HTZ,
   set by OrderUnit - helis deliberately receive no A* path). The heli
-  flies STRAIGHT over trenches, water and sand piles and eases its
-  altitude towards HeightAt(x, z) + SBX_HELI_HOVER every tick; it can
-  therefore never be buried and never needs a walkable column. }
+  flies STRAIGHT over trenches, water and sand piles; its altitude eases
+  towards a WIDE NEIGHBOURHOOD AVERAGE of HeightAt + SBX_HELI_HOVER (the
+  5x5 columns around the flight spot, plus the current altitude) with a
+  slow vertical slew, so single-column spikes (trees, thin crests) never
+  snap the flight level and no hard terrain clamp ever jumps. A soft 3D
+  separation (SBX_SEP_HELI in XZ + a gentle altitude band offset when two
+  helis share their order target) keeps the machines away from each other;
+  it can therefore never be buried and never needs a walkable column. }
 
 procedure TSandboxGame.UpdateHeliUnits(Dt: Single);
 var
-  I: Integer;
-  U: TSbxUnit;
+  I, J: Integer;
+  U, E: TSbxUnit;
   DX, DZ, Len, Spd, TgtY, NewX, NewZ, NewY: Single;
+  SepX, SepZ, SepY: Single;   // accumulated separation push of this heli
+  SepD: Single;               // pairwise XZ distance
+  SepSameTarget: Boolean;     // pair shares the order target
+  K, NX, NZ, AvgN: Integer;   // wide neighbourhood average sampling
 begin
   for I := 0 to FUnits.Count - 1 do
   begin
@@ -3683,7 +3885,8 @@ begin
     if U.Dying or (U.Kind <> sukHeli) then
       Continue;
     // a DIRECTLY controlled heli flies with WASD only - the RTS
-    // flight (target steering, hover ease) must not fight the manual input
+    // flight (target steering, hover ease, separation) must not fight the
+    // manual input
     if I = FControlledUnitIdx then
       Continue;
     if (U.HTX >= 0) or (U.HTZ >= 0) then
@@ -3718,13 +3921,72 @@ begin
       U.VelZ := U.VelZ + (0 - U.VelZ) * 1.5 * Dt;
       U.Pitch := U.Pitch + (0 - U.Pitch) * 3.0 * Dt;
     end;
-    NewX := EnsureRange(U.CX + U.VelX * Dt, 2.0, FGridW - 3.0);
-    NewZ := EnsureRange(U.CZ + U.VelZ * Dt, 2.0, FGridZ - 3.0);
-    // target altitude: terrain + hover offset, clamped to the box
-    TgtY := HeightAt(Round(NewX), Round(NewZ)) + SBX_HELI_HOVER;
-    TgtY := EnsureRange(TgtY, 4, FGridH - 6);
-    U.PosY := U.PosY + (TgtY - U.PosY) * 2.5 * Dt;
-    NewY := EnsureRange(U.PosY, 4, FGridH - 6);
+    { ---- soft 3D separation against every other living heli ----------------
+      XZ: a gentle push away from any neighbour closer than SBX_SEP_HELI
+      (the push fades linearly with the distance, like the ground units).
+      Y: two helis sharing the same order target stagger vertically - the
+      lower one descends a little, the upper one climbs a little - so a
+      stacked formation slowly fans out into distinct altitude bands
+      instead of fighting for one spot. }
+    SepX := 0;
+    SepZ := 0;
+    SepY := 0;
+    for J := 0 to FUnits.Count - 1 do
+    begin
+      if J = I then
+        Continue;
+      E := FUnits[J];
+      if E.Dying or (E.Kind <> sukHeli) then
+        Continue;
+      SepD := Hypot(E.CX - U.CX, E.CZ - U.CZ);
+      if SepD >= SBX_SEP_HELI then
+        Continue;
+      if SepD < 0.001 then
+      begin
+        // exactly on top of each other: deterministic split direction
+        SepX := SepX + 0.7;
+        SepZ := SepZ + 0.5;
+      end
+      else
+      begin
+        // push away from the neighbour, weaker the further apart
+        SepX := SepX + (U.CX - E.CX) / SepD * (1.0 - SepD / SBX_SEP_HELI);
+        SepZ := SepZ + (U.CZ - E.CZ) / SepD * (1.0 - SepD / SBX_SEP_HELI);
+      end;
+      // shared order target (or both hovering over the same column):
+      // split the altitude band, strongest while directly stacked
+      SepSameTarget := (Abs(E.CX - U.CX) < 2.0) and (Abs(E.CZ - U.CZ) < 2.0);
+      if SepSameTarget and (U.PosY <= E.PosY) then
+        SepY := SepY - 1.2
+      else if SepSameTarget then
+        SepY := SepY + 1.2;
+    end;
+    NewX := EnsureRange(U.CX + (U.VelX + SepX * 1.5) * Dt, 2.0, FGridW - 3.0);
+    NewZ := EnsureRange(U.CZ + (U.VelZ + SepZ * 1.5) * Dt, 2.0, FGridZ - 3.0);
+    { target altitude: a WIDE NEIGHBOURHOOD AVERAGE of the terrain + hover
+      offset over the 5x5 columns around the flight spot, blended with the
+      current altitude so single-column spikes (trees, walls, thin crests)
+      wash out. The vertical slew rate is deliberately slow (3 voxels/s
+      max), so the flight level changes smoothly instead of snapping to a
+      terrain spike. }
+    AvgN := 0;
+    TgtY := 0;
+    for K := -2 to 2 do
+      for NX := -2 to 2 do
+      begin
+        TgtY := TgtY + HeightAt(Round(NewX) + NX, Round(NewZ) + K);
+        Inc(AvgN);
+      end;
+    if AvgN > 0 then
+      TgtY := TgtY / AvgN + SBX_HELI_HOVER
+    else
+      TgtY := U.PosY;
+    { include the current altitude in the average: the ease moves at most
+      SBX_HELI_ALT_SLEW voxels/s towards the blended target }
+    TgtY := (TgtY + U.PosY) * 0.5;
+    TgtY := EnsureRange(TgtY + SepY * 0.5, 4, FGridH - 6);
+    NewY := U.PosY + EnsureRange(TgtY - U.PosY, -SBX_HELI_ALT_SLEW * Dt, SBX_HELI_ALT_SLEW * Dt);
+    NewY := EnsureRange(NewY, 4, FGridH - 6);
     U.PosY := NewY;
     U.CX := NewX;
     U.CZ := NewZ;
@@ -3846,8 +4108,14 @@ begin
           if TI >= 0 then
             FTrees.Delete(TI);
           DropDustPuff(X + 0.5, U.BaseY + 1.2, Z + 0.5, 1.6 + SBXRnd, 0.9 + SBXRnd * 0.5);
-          if Assigned(FAudio) then
+          { Rate limit: the crush loop runs over every crushed cell of every
+            tank every tick, so the crunch effect replays at most once per
+            SBX_SFX_MIN_GAP seconds instead of stacking overlapping voices. }
+          if Assigned(FAudio) and (FGameTime - FLastCrunchTime >= SBX_SFX_MIN_GAP) then
+          begin
+            FLastCrunchTime := FGameTime;
             FAudio.PlaySoundEffect(FSfxDir + '51 - Crunch 5.wav', 0.65);
+          end;
 
           Break;
         end;
@@ -3920,26 +4188,21 @@ end;
   CATLING 1:1 DIG
 ============================================================================= }
 
-{ One mass-conserving dig step of a catling: a rounded bowl-shaped pit
-  (circular radial footprint with a gently sloped stepped rim) is carved
-  in front, or a covering cell over a nearby friendly buried tank is
-  freed. Every freed cell deposits the EXACT same material id 7..12
-  voxels behind the catling with a wide -5..+5 lateral scatter onto the
-  lowest column of the drop zone, so real spoil mounds spread flat and
-  well clear of the hole - no voxel is ever created or destroyed. Wood
-  digs slower (every 2nd step fails). The dug cells are freed with eraser
-  commands (AddDigEmptyCmd travels to the host through the Walls command
-  channel as a 1x1x1 box), the heap behind is written as a payload stamp
-  so it lands even in water. Returns True when a voxel was actually
+{ One dig step of a catling: a rounded bowl-shaped pit (circular radial
+  footprint with a gently sloped stepped rim) is carved in front, or a
+  covering cell over a nearby friendly buried tank is freed. The dug
+  cells are simply REMOVED through FDugCells (the host frees them with
+  air paint commands) - nothing is deposited behind the digger, so
+  digging carves clean holes without piling spoil heaps. Wood digs
+  slower (every 2nd step fails). Returns True when a voxel was actually
   grabbed and increments U.DigStepsDone - the dig callers end the order
   on their own once the counter reaches SBX_DIG_MAX_STEPS (small hollow,
   then rest). }
 
 function TSandboxGame.TryCatlingDigStep(U: TSbxUnit): Boolean;
 var
-  FwdX, FwdZ, PerpX, PerpZ: Single;
+  FwdX, FwdZ: Single;
   FX, FY, FZ, LX, LY, LZ, K, Tries: Integer;
-  S: TSBXStamp;
   Dug: TSBXDugCell;
   DigMat: Integer;
   BT, T: TSbxUnit;
@@ -3947,60 +4210,6 @@ var
   BX, BZ, BestY, BestMat: Integer;
   { Bowl carve state: freed cell count, ring cell coordinates, rim level. }
   BowlN, RX, RY, RZ, RimY: Integer;
-  { Drops the grabbed material 7..12 voxels behind the catling with a wide
-    -5..+5 lateral scatter, preferring the lowest column of the drop zone
-    so the spoil spreads into a low natural mound instead of a tall wall. }
-
-  function DepositSpoil(AMat: Integer): Boolean;
-  var
-    TryK, BBK, BLat, WX, WZ, WY, BestX, BestZ, BestH: Integer;
-  begin
-    Result := False;
-    for TryK := 0 to 5 do
-    begin
-      BBK := 7 + Trunc(SBXRnd * 6);        // 7..12 voxels behind
-      BLat := Trunc(SBXRnd * 11) - 5;      // -5..+5 lateral scatter
-      WX := Round(U.CX - FwdX * BBK + PerpX * BLat);
-      WZ := Round(U.CZ - FwdZ * BBK + PerpZ * BLat);
-      if (WX < 1) or (WX > FGridW - 2) or (WZ < 1) or (WZ > FGridZ - 2) then
-        Continue;
-      { Pick the lowest neighbouring column inside the drop zone so the
-        voxel lands on the floor of the local dip and the heap grows
-        sideways into a low mound. }
-      BestX := WX;
-      BestZ := WZ;
-      BestH := HeightAt(WX, WZ);
-      for BLat := -1 to 1 do
-      begin
-        WX := BestX + Trunc(PerpX * BLat);
-        WZ := BestZ + Trunc(PerpZ * BLat);
-        if (WX < 1) or (WX > FGridW - 2) or (WZ < 1) or (WZ > FGridZ - 2) then
-          Continue;
-        if HeightAt(WX, WZ) < BestH then
-        begin
-          BestH := HeightAt(WX, WZ);
-          BestX := WX;
-          BestZ := WZ;
-        end;
-      end;
-      // deposit on top of the lowest heap column of the drop zone
-      WY := Max(1, BestH + 1);
-      if WY > FGridH - 3 then
-        Continue;
-      S.X := BestX;
-      S.Y := WY;
-      S.Z := BestZ;
-      S.Mat := AMat;
-      S.Vel := 0;
-      S.Payload := True;     // lands in empty cells, displaces liquids/gases
-      S.ClusterID := 0;
-      S.DebrisClear := False;
-      FWrites.Add(S);
-      Result := True;
-      Exit;
-    end;
-  end;
-
 begin
   Result := False;   // nothing grabbed until the very last deposit succeeds
   if (U = nil) or (U.Dying) or (U.Kind <> sukSoldier) then
@@ -4013,8 +4222,6 @@ begin
   U.DigTimer := SBX_DIG_INTERVAL_MIN + Trunc(SBXRnd * (SBX_DIG_INTERVAL_MAX - SBX_DIG_INTERVAL_MIN + 1));
   FwdX := Cos(U.Angle);
   FwdZ := Sin(U.Angle);
-  PerpX := -FwdZ;
-  PerpZ := FwdX;
   { A friendly buried tank within 5 voxels owns the shovel: the catling
     faces the tank and clears the covering cells of its footprint one per
     step until the tank drives again. }
@@ -4075,21 +4282,18 @@ begin
     end;
     if BestMat <> 0 then
     begin
-      if DepositSpoil(BestMat) then
-      begin
-        // free the dug cover cell (host eraser command - 1:1 mass stays
-        // conserved)
-        Dug.X := LX;
-        Dug.Y := BestY;
-        Dug.Z := LZ;
-        FDugCells.Add(Dug);
-        { One SUCCESSFUL grab step done - the caller ends the dig order on
-          its own once DigStepsDone reaches SBX_DIG_MAX_STEPS. }
-        Inc(U.DigStepsDone);
-        { A small flat dust veil at the dig face (visual only). }
-        DropDustPuff(LX + 0.5, BestY + 0.8, LZ + 0.5, 1.2, 0.9 + SBXRnd * 0.5);
-        Result := True;
-      end;
+      // free the dug cover cell: the host erases the voxel outright, no
+      // spoil is deposited anywhere
+      Dug.X := LX;
+      Dug.Y := BestY;
+      Dug.Z := LZ;
+      FDugCells.Add(Dug);
+      { One SUCCESSFUL grab step done - the caller ends the dig order on
+        its own once DigStepsDone reaches SBX_DIG_MAX_STEPS. }
+      Inc(U.DigStepsDone);
+      { A small flat dust veil at the dig face (visual only). }
+      DropDustPuff(LX + 0.5, BestY + 0.8, LZ + 0.5, 1.2, 0.9 + SBXRnd * 0.5);
+      Result := True;
       Exit;
     end;
     // cover undiggable or already gone: the regular front dig continues
@@ -4157,8 +4361,8 @@ begin
     radial footprint where every column whose surface still stands above
     the gently stepped rim (rim level = pick depth + one step per ring
     radius) loses its top cell, so the hole widens into a sloped basin
-    instead of a narrow vertical trench. Each freed cell deposits exactly
-    one spoil voxel (1:1 mass conservation). }
+    instead of a narrow vertical trench. The freed cells are simply
+    deleted - no spoil is piled anywhere. }
   BowlN := 0;
   for BX := -2 to 2 do
     for BZ := -2 to 2 do
@@ -4173,10 +4377,6 @@ begin
       RY := HeightAt(RX, RZ);
       if (RY > RimY) and (RY < FGridH - 1) then
       begin
-        { One spoil voxel per freed cell; the deposit zone lies far behind
-          the catling so the pit never refills itself. }
-        if not DepositSpoil(DigMat) then
-          Break;   // no room for the spoil - stop the bowl at this ring
         Dug.X := RX;
         Dug.Y := RY;
         Dug.Z := RZ;
@@ -4193,21 +4393,19 @@ begin
   DropDustPuff(FX + 0.5, FY + 0.8, FZ + 0.5, 1.6, 0.9 + SBXRnd * 0.5);
   Result := True;
 end;
-{ One mass-conserving TUNNEL dig step of a catling. The catling carves the
-  3-wide standing lane (the three perpendicular columns ahead, dug
-  top-down to the tunnel floor DigTunY, four cells of clearance above the
-  floor) ONE voxel per step towards DigEnd; every grabbed voxel is
-  deposited 1:1 BEHIND the digger - on the first surface-open column
-  behind, so the heap grows along the rims / the entrance and the dug
-  lane never refills itself. The immediate bore ceiling (1 voxel above
-  the cleared lane) and the side walls (1 voxel outside the 3-wide bore)
-  are shored with destructible wall wherever solid soil / sand stands,
-  so the roof holds under hills while blasts and heavy shells still
-  collapse it. Once the front slice reaches the floor the
-  catling advances one voxel along the normalized DigStart -> DigEnd
-  vector, also through already empty front cells, and the order ends ON
-  ITS OWN at DigEnd (DigOrder := False, CatState = csIdle) or when an
-  undiggable wall blocks the way.
+{ One TUNNEL dig step of a catling. The catling carves the 3-wide
+  standing lane (the three perpendicular columns ahead, dug top-down to
+  the tunnel floor DigTunY, four cells of clearance above the floor) ONE
+  voxel per step towards DigEnd; the grabbed voxel is simply DELETED
+  through FDugCells - no spoil is piled behind the digger or on the rims.
+  The immediate bore ceiling (1 voxel above the cleared lane) and the
+  side walls (1 voxel outside the 3-wide bore) are shored with
+  destructible wall wherever solid soil / sand stands, so the roof holds
+  under hills while blasts and heavy shells still collapse it. Once the
+  front slice reaches the floor the catling advances one voxel along the
+  normalized DigStart -> DigEnd vector, also through already empty front
+  cells, and the order ends ON ITS OWN at DigEnd (DigOrder := False,
+  CatState = csIdle) or when an undiggable wall blocks the way.
   ENGINE NOTE: the heightmap only reports the TOPMOST solid voxel per
   column - a covered tunnel would be invisible to the game layer. The
   lane is therefore dug as an open cut at the fixed tunnel height, wide
@@ -4218,7 +4416,7 @@ end;
 function TSandboxGame.TryCatlingTunnelStep(U: TSbxUnit): Boolean;
 var
   DX, DZ, Len, FwdX, FwdZ, PerpX, PerpZ: Single;
-  BX, BZ, LX, LY, LZ, WX, WZ, Q, K, PX, PZ, DigQ: Integer;
+  BX, BZ, LX, LY, LZ, Q, PX, PZ: Integer;
   { Shoring stamp cells of the current bore slice. }
   SX, SY, SZ: Integer;
   DigMat: Integer;
@@ -4258,7 +4456,6 @@ begin
   LX := 0;
   LY := 0;
   LZ := 0;
-  DigQ := 0;
   Clear := True;
   Blocked := False;
   for Q := -1 to 1 do
@@ -4297,7 +4494,6 @@ begin
     begin
       LX := BX;
       LZ := BZ;
-      DigQ := Q;   // which perpendicular column is being dug
       Break;   // dig this top cell next
     end;
     Blocked := True;   // matter ahead, but not diggable (wall / rock)
@@ -4306,57 +4502,8 @@ begin
   begin
     if (DigMat = SBX_MAT_WOOD) and ((FTick and 1) = 0) then
       Exit;   // wood resists every second attempt (same rule as the hole)
-    { ---- 1:1 deposition BEHIND the digger (bounded search): the first
-      column behind on the lane that still reaches ABOVE the tunnel
-      floor - the heap grows along the rims / at the entrance and the
-      dug lane itself stays clear. Fallback: the outer rim column beside
-      the dug cell (perp -1 -> rim at +perp, perp +1 -> rim at -2*perp -
-      those columns are never part of the 3-wide cut). }
-    WX := -1;
-    WZ := -1;
-    for K := 2 to 7 do
-    begin
-      BX := Round(U.CX - FwdX * K);
-      BZ := Round(U.CZ - FwdZ * K);
-      if (BX >= 1) and (BX <= FGridW - 2) and (BZ >= 1) and (BZ <= FGridZ - 2) and (HeightAt(BX, BZ) > U.DigTunY) then
-      begin
-        WX := BX;
-        WZ := BZ;
-        Break;
-      end;
-    end;
-    if WX < 0 then
-    begin
-      // everything behind is already dug lane - use the rim beside
-      if DigQ = -1 then
-      begin
-        WX := LX + Round(PerpX);
-        WZ := LZ + Round(PerpZ);
-      end
-      else
-      begin
-        WX := LX - Round(PerpX) * 2;
-        WZ := LZ - Round(PerpZ) * 2;
-      end;
-      if (WX < 1) or (WX > FGridW - 2) or (WZ < 1) or (WZ > FGridZ - 2) or (HeightAt(WX, WZ) <= U.DigTunY) then
-      begin
-        WX := -1;
-        WZ := -1;
-      end;
-    end;
-    if WX >= 1 then
-    begin
-      S.X := WX;
-      S.Y := Max(1, HeightAt(WX, WZ) + 1);
-      S.Z := WZ;
-      S.Mat := DigMat;
-      S.Vel := 0;
-      S.Payload := True;     // lands in empty cells, displaces liquids/gases
-      S.ClusterID := 0;
-      S.DebrisClear := False;
-      FWrites.Add(S);
-    end;
-    // free the dug cell (host eraser command - 1:1 mass stays conserved)
+    // free the dug cell: the host erases the voxel outright, no spoil is
+    // deposited behind the digger or on the rims
     Dug.X := LX;
     Dug.Y := LY;
     Dug.Z := LZ;
@@ -4365,7 +4512,7 @@ begin
       bore) and the side walls (1 voxel outside the 3-wide bore) turn into
       destructible wall wherever solid soil / sand stands, so the roof holds
       under hills while blasts and heavy shells still collapse it. The
-      shoring rides the same stamp list as the spoil (payload writes). }
+      shoring rides the FWrites stamp list (payload writes). }
     for Q := -2 to 2 do
     begin
       if Abs(Q) = 2 then
@@ -4447,35 +4594,40 @@ end;
     - Tank: W/S drive the hull, A/D turn it (slower than a catling), the
       mouse feeds TurretYaw directly; LMB fires the cannon UNLESS the tank
       is Buried - then it only shudders shortly.
-    - Heli: WASD fly, Q/E descend / climb with a minimum clearance of
-      SBX_HELI_MIN_TERRAIN voxels over the terrain, LMB = board laser /
-      rocket salvo. The nose follows the steering (Pitch lerps with speed).
+    - Heli: WASD fly, Q/E descend / climb - the altitude stays exactly at
+      the level the player sets (no terrain-follow lift), LMB = board
+      laser / rocket salvo at the 3D mouse target. The nose follows the
+      steering (Pitch lerps with speed).
   The frame Dt is clamped to <= 0.05 s by the caller, so a hitch can never
   teleport the unit across the field. }
 
 procedure TSandboxGame.UpdateControlledUnit(Dt: Single; const Input: TSbxControlInput);
 var
   U: TSbxUnit;
-  MVX, MVZ, MVLen, Spd, NewX, NewY, NewZ, GY: Single;
+  MVX, MVZ, MVLen, Spd, NewX, NewY, NewZ: Single;
   SlopeF3: Single;   // uphill speed factor of the controlled tank
   Cliff3: Boolean;   // cliff flag of the controlled tank
 begin
-  if (FControlledUnitIdx < 0) or (FControlledUnitIdx >= FUnits.Count) then
+  if (FControlledSerial = 0) then
     Exit;
-  U := FUnits[FControlledUnitIdx];
-  if U.Dying then
+  // resolve the unit from its serial every tick (dying or enemy resolves
+  // to nil - Update repairs the stale state at the end of the tick)
+  U := ControlledUnitBySerial(FControlledSerial);
+  if U = nil then
   begin
-    FControlledUnitIdx := -1;   // died between ticks - back to the RTS camera
+    FControlledUnitIdx := -1;
+    FControlledSerial := 0;    // identity gone - back to the RTS camera
     Exit;
   end;
+  FControlledUnitIdx := FUnits.IndexOf(U);
   if U.FireCd > 0 then
     U.FireCd := U.FireCd - Dt;
 
   { ---- CATLING ---------------------------------------------------------- }
   if U.Kind = sukSoldier then
   begin
-    { Fine steering: the turn rate and the walk speed stay gentle for
-      precise positioning along (Cos(U.Angle), Sin(U.Angle)). }
+    { Fine steering: the turn rate follows the key input while the walk
+      speed stays brisk along (Cos(U.Angle), Sin(U.Angle)). }
     if Input.MoveLeft then
       U.Angle := SBXDeltaAngle(U.Angle, U.Angle - SBX_HELI_ROT * 1.1 * Dt, 10.0);
     if Input.MoveRight then
@@ -4483,7 +4635,7 @@ begin
 
     if Input.MoveFwd or Input.MoveBack then
     begin
-      Spd := U.Speed * 0.7 * Dt;
+      Spd := U.Speed * Dt;
       if Input.MoveBack then
         Spd := -Spd * 0.6;
       U.CX := EnsureRange(U.CX + Cos(U.Angle) * Spd, 1.5, FGridW - 2.5);
@@ -4531,12 +4683,23 @@ begin
         VomitAcidAt(U);
       end;
     end;
-    // LMB = back laser (straight beam, no projectile physics)
+    // LMB = back laser at the 3D mouse target (a straight beam + the shell
+    // flies at the picked point); the body turns smoothly towards the
+    // cursor aim while firing instead of shooting straight ahead
     if Input.Fire and (U.FireCd <= 0) then
     begin
-      U.LaserTX := U.CX + Cos(U.Angle) * SBX_SOLDIER_RANGE;
-      U.LaserTY := U.BaseY + 0.5;
-      U.LaserTZ := U.CZ + Sin(U.Angle) * SBX_SOLDIER_RANGE;
+      if (Input.TurretYaw <> 0) or Input.AimValid then
+        U.Angle := SBXDeltaAngle(U.Angle, Input.TurretYaw, SBX_TURN_RATE * Dt);
+      U.LaserTX := Input.AimX;
+      U.LaserTY := Input.AimY;
+      U.LaserTZ := Input.AimZ;
+      if not Input.AimValid then
+      begin
+        // no pick this tick: fall back to the fixed forward beam
+        U.LaserTX := U.CX + Cos(U.Angle) * SBX_SOLDIER_RANGE;
+        U.LaserTY := U.BaseY + 0.5;
+        U.LaserTZ := U.CZ + Sin(U.Angle) * SBX_SOLDIER_RANGE;
+      end;
       U.LaserVisTimer := SBX_LASER_TIME;   // beam afterglow
       FireShell(U, U.LaserTX, U.LaserTY, U.LaserTZ);
       U.CatState := Ord(csShoot);
@@ -4634,26 +4797,39 @@ begin
     end;
     NewX := EnsureRange(U.CX + U.VelX * Dt, 2.0, FGridW - 3.0);
     NewZ := EnsureRange(U.CZ + U.VelZ * Dt, 2.0, FGridZ - 3.0);
-    // Q / E descend / climb with the terrain clearance rule (>= 2 voxels)
+    { Q / E descend / climb: the altitude stays EXACTLY at the level the
+      player sets - no terrain-follow lift over bumps, trees or hill spikes
+      (the RTS hover ease and the soft separation live in UpdateHeliUnits
+      and never touch the controlled heli). Only the world bounds clamp. }
     NewY := U.PosY;
     if Input.Up then
       NewY := NewY + SBX_HELI_VERT * Dt;
     if Input.Down then
       NewY := NewY - SBX_HELI_VERT * Dt;
-    GY := HeightAt(Round(NewX), Round(NewZ)) + SBX_HELI_MIN_TERRAIN;
-    if NewY < GY then
-      NewY := GY;                 // never closer than 2 voxels to the ground
-    NewY := EnsureRange(NewY, 4, FGridH - 6);
+    NewY := EnsureRange(NewY, 2.0, FGridH - 3.0);
     U.PosY := NewY;
     U.CX := NewX;
     U.CZ := NewZ;
     U.BaseY := Max(1, Round(NewY) - 1);
-    // LMB = board laser / rocket salvo along the nose
+    // LMB = board laser / rocket salvo at the 3D mouse target; the nose
+    // turns smoothly towards the cursor aim while firing
     if Input.Fire and (U.FireCd <= 0) then
     begin
-      U.LaserTX := U.CX + Cos(U.Angle) * 10.0;
-      U.LaserTY := U.PosY - 0.5;
-      U.LaserTZ := U.CZ + Sin(U.Angle) * 10.0;
+      if (Input.TurretYaw <> 0) or Input.AimValid then
+        U.Angle := SBXDeltaAngle(U.Angle, Input.TurretYaw, SBX_HELI_ROT * Dt);
+      if Input.AimValid then
+      begin
+        U.LaserTX := Input.AimX;
+        U.LaserTY := Input.AimY;
+        U.LaserTZ := Input.AimZ;
+      end
+      else
+      begin
+        // no pick this tick: fire straight along the nose
+        U.LaserTX := U.CX + Cos(U.Angle) * 10.0;
+        U.LaserTY := U.PosY - 0.5;
+        U.LaserTZ := U.CZ + Sin(U.Angle) * 10.0;
+      end;
       U.LaserVisTimer := SBX_LASER_TIME;   // beam afterglow
       FireShell(U, U.LaserTX, U.LaserTY, U.LaserTZ);
       U.FireCd := SBX_HELI_LASER_CD;
@@ -5221,7 +5397,12 @@ begin
   // BeginBattle fields an enemy army, so a started match always had at
   // least one enemy unit on the field.
   if (not EnemyLeft) and (not StructuresLeft) and FGameStarted then
+  begin
     FVictoryTimer := 3.0;
+    PlayMenuOutcomeSfx(True, 1.0);
+  end  else if (CountTeam(False) = 0) and (not SiloIntact(0)) and FGameStarted then
+    PlayMenuOutcomeSfx(False, 1.0);
+
 end;
 { Plain A* move order: clears any attack target first, and also a
   standing DIG ORDER - a unit sent somewhere stops digging. }
@@ -5278,8 +5459,8 @@ begin
 end;
 { TUNNEL order (drag of the dig tool) - every selected catling walks to
   DigStart first and then carves the 3-wide standing lane along the line
-  to DigEnd at the fixed tunnel height (TryCatlingTunnelStep: 1:1 spoil
-  deposition behind / on the rims, advance along the normalized
+  to DigEnd at the fixed tunnel height (TryCatlingTunnelStep: the dug
+  voxels are simply removed, advance along the normalized
   DigStart -> DigEnd vector). The order ends ON ITS OWN at DigEnd
   (DigOrder := False, CatState = csIdle). EY is the picked end surface
   height - informational, the stop check is XZ based. }
@@ -5392,7 +5573,11 @@ begin
   for I := 0 to FUnits.Count - 1 do
     if (not FUnits[I].Dying) and FUnits[I].Selected and (not FUnits[I].IsEnemy) then
     begin
+      { Control identity rides on the SERIAL (stable across list removals
+        and index shifts); the index only mirrors the current slot and is
+        recomputed from the serial after every tick's deletion pass. }
       FControlledUnitIdx := I;
+      FControlledSerial := FUnits[I].Serial;
       // direct control overrides every RTS order - clear the pending
       // move / attack intents so neither the A* path nor the heli target
       // drags the unit while WASD steers it.
@@ -5411,17 +5596,16 @@ end;
 procedure TSandboxGame.ReleaseControl;
 begin
   FControlledUnitIdx := -1;
+  FControlledSerial := 0;
 end;
 { The currently controlled unit (nil when the RTS camera is active or the
-  index went stale, e.g. because the unit died - Update repairs that). }
+  identity no longer resolves to a live own unit - Update repairs that). }
 
 function TSandboxGame.ControlledUnit: TSbxUnit;
 begin
-  if (FControlledUnitIdx < 0) or (FControlledUnitIdx >= FUnits.Count) then
-    Exit(nil);
-  Result := FUnits[FControlledUnitIdx];
-  if Result.Dying then
-    Result := nil;
+  if (FControlledSerial <> 0) then
+    Exit(ControlledUnitBySerial(FControlledSerial));
+  Result := nil;
 end;
 
 procedure TSandboxGame.ClearSelection;
@@ -5494,8 +5678,26 @@ begin
   Result := nil;
   if ID <= 0 then
     Exit;
+  { Attack-target lookup (TargetID) resolves any team's unit; the
+    direct-control resolution must never land on an enemy, so it goes
+    through ControlledUnitBySerial below. }
   for I := 0 to FUnits.Count - 1 do
     if (not FUnits[I].Dying) and (FUnits[I].Serial = ID) then
+      Exit(FUnits[I]);
+end;
+{ Direct-control resolution of the controlled serial: like UnitBySerial,
+  but an ENEMY unit can never qualify - deleting or reordering entries of
+  FUnits can therefore never transfer control to the enemy side. }
+
+function TSandboxGame.ControlledUnitBySerial(ID: Integer): TSbxUnit;
+var
+  I: Integer;
+begin
+  Result := nil;
+  if ID <= 0 then
+    Exit;
+  for I := 0 to FUnits.Count - 1 do
+    if (not FUnits[I].Dying) and (not FUnits[I].IsEnemy) and (FUnits[I].Serial = ID) then
       Exit(FUnits[I]);
 end;
 { =============================================================================
@@ -5847,6 +6049,16 @@ begin
       U := FUnits[I];
       if U.Dying then
         Continue;
+      { Previous-tick transform snapshot (start of the tick, before any
+        integration): the renderer blends from these values towards the
+        states the tick produces with the tick interpolation factor, so
+        SDF units, headlight cones and laser origins interpolate smoothly
+        at the free render rate between the fixed 25 Hz states. }
+      U.PrevCX := U.CX;
+      U.PrevPosY := U.PosY;
+      U.PrevCZ := U.CZ;
+      U.PrevAngle := U.Angle;
+      U.PrevTurretYaw := U.TurretYaw;
       U.CurSpeed := Hypot(U.CX - U.LastCX, U.CZ - U.LastCZ) / Dt;
       U.LastCX := U.CX;
       U.LastCZ := U.CZ;
@@ -5930,6 +6142,8 @@ begin
         DropTrackMark(U.CX, U.CZ, FX, FZ, 0.55);   // catling: narrow paws
     end;
     UpdateFx(Dt);   // age out the tracks + dust puffs
+    // trigger rate-limited movement pulses while PrevCX/PrevCZ still hold tick-start positions
+    UpdateMovementSfx;
     // "Only Build": no AI timers, no enemy spawns, no enemy shelling
     if (not FOnlyBuild) and (FVictoryTimer <= 0) and (not FNextLevelPending) then
       UpdateAI(Dt);
@@ -5939,11 +6153,194 @@ begin
   for I := FUnits.Count - 1 downto 0 do
     if FUnits[I].Dying then
       FUnits.Delete(I);
-  // the controlled unit may have been removed just now - clamp the
-  // direct-control index back to the RTS camera when the slot is gone.
-  if (FControlledUnitIdx >= FUnits.Count) then
-    FControlledUnitIdx := -1;
+  { Re-resolve the controlled unit from its SERIAL after any deletion (the
+    FUnits indices shifted): ControlledUnitBySerial enforces not Dying and
+    not IsEnemy, so removing or reordering entries can never hand control
+    to another unit or to the enemy. A missing serial releases to the RTS
+    camera. }
+  if FControlledSerial <> 0 then
+  begin
+    U := ControlledUnitBySerial(FControlledSerial);
+    if U <> nil then
+    begin
+      FControlledUnitIdx := FUnits.IndexOf(U);
+      if FControlledUnitIdx < 0 then
+      begin
+        FControlledUnitIdx := -1;
+        FControlledSerial := 0;
+      end;
+    end
+    else
+    begin
+      FControlledUnitIdx := -1;
+      FControlledSerial := 0;
+    end;
+  end
+  else
+  begin
+    // nobody controlled: the index mirror must not dangle either
+    if (FControlledUnitIdx >= FUnits.Count) then
+      FControlledUnitIdx := -1;
+  end;
 end;
+
+//----------------------------------------AUDIO
+
+
+function TSandboxGame.ResolveSfxPath(const SubDir, FileName: string): string;
+begin
+  Result := ExtractFilePath(ParamStr(0)) + 'sfx\' + SubDir + '\' + FileName;
+  if not FileExists(Result) then
+    Result := '';
+end;
+
+procedure TSandboxGame.PlayImpactSfx(IsMortar: Boolean; Payload: Integer; Vol: Single);
+var
+  Path: string;
+  Idx, TryN: Integer;
+begin
+  if FAudio = nil then
+    Exit;
+  if (not IsMortar) and ((FGameTime - FLastImpactSfxTime) < 0.09) then
+    Exit;
+
+  Path := '';
+  if IsMortar then
+  begin
+    if Payload = SBX_MAT_NITRO then
+      Path := ResolveSfxPath('impact', 'mortar nitro.wav')
+    else if Payload = SBX_MAT_WATER then
+      Path := ResolveSfxPath('impact', 'mortar water.wav');
+    if Path = '' then
+      Path := ResolveSfxPath('impact', 'mortar others.wav');
+  end;
+
+  if Path = '' then
+    for TryN := 0 to 7 do
+    begin
+      Idx := 1 + Random(4);
+      if (Idx = FLastExplodeIdx) and (TryN < 5) then
+        Continue;
+      Path := ResolveSfxPath('impact', Format('explode %d.wav', [Idx]));
+      if Path <> '' then
+      begin
+        FLastExplodeIdx := Idx;
+        Break;
+      end;
+    end;
+
+  if Path <> '' then
+  begin
+    FLastImpactSfxTime := FGameTime;
+    FAudio.PlaySoundEffect(Path, Vol);
+  end;
+end;
+
+
+procedure TSandboxGame.PlayMenuOutcomeSfx(Won: Boolean; Vol: Single);
+var
+  Path: string;
+begin
+  if (FAudio = nil) or FOutcomeSfxPlayed then
+    Exit;
+  FOutcomeSfxPlayed := True;
+  if Won then
+    Path := ResolveSfxPath('menu', 'won.wav')
+  else
+    Path := ResolveSfxPath('menu', 'lost.wav');
+  if Path <> '' then
+    FAudio.PlaySoundEffect(Path, Vol);
+end;
+
+procedure TSandboxGame.UpdateAmbienceSfx(Biome: Integer; Muted: Boolean; Vol: Single);
+var
+  WantPath: string;
+begin
+  if FAudio = nil then
+    Exit;
+  WantPath := '';
+  if not Muted then
+  begin
+    if FWeather = 1 then
+      WantPath := ResolveSfxPath('ambience', 'rain.wav')
+    else if Biome = 1 then
+      WantPath := ResolveSfxPath('ambience', 'farm.wav');
+  end;
+  if WantPath <> FAmbiencePath then
+  begin
+    FAmbiencePath := WantPath;
+    if FAmbiencePath <> '' then
+      FAudio.PlaySoundEffect(FAmbiencePath, Vol);
+  end;
+end;
+
+procedure TSandboxGame.UpdateMovementSfx;
+var
+  I: Integer;
+  U: TSbxUnit;
+  DX, DZ: Single;
+  TankMoving, HeliActive, CatMoving: Boolean;
+  CatFile: string;
+begin
+  if FAudio = nil then
+    Exit;
+
+  TankMoving := False;
+  HeliActive := False;
+  CatMoving := False;
+
+  for I := 0 to FUnits.Count - 1 do
+  begin
+    U := FUnits[I];
+    if U.Dying then
+      Continue;
+    DX := U.CX - U.PrevCX;
+    DZ := U.CZ - U.PrevCZ;
+    case U.Kind of
+      sukHeli:
+        HeliActive := True;
+      sukTank:
+        if (DX * DX + DZ * DZ) > 0.0004 then
+          TankMoving := True;
+      sukSoldier:
+        if (DX * DX + DZ * DZ) > 0.0004 then
+          CatMoving := True;
+    end;
+  end;
+
+  FAudio.SetLoopSound(FTankMoveSnd, TankMoving,
+    ResolveSfxPath('move', 'tank.wav'), 0.35);
+  FAudio.SetLoopSound(FHeliMoveSnd, HeliActive,
+    ResolveSfxPath('move', 'heli.wav'), 0.30);
+
+  // Release the catling handle on stop so the next move picks a fresh random clip
+  if not CatMoving then
+    FAudio.FreeLoopSound(FCatMoveSnd)
+  else if FCatMoveSnd = nil then
+  begin
+    if Random(2) = 0 then
+      CatFile := 'cat 1.wav'
+    else
+      CatFile := 'cat 2.wav';
+    FAudio.SetLoopSound(FCatMoveSnd, True,
+      ResolveSfxPath('move', CatFile), 0.22);
+  end;
+end;
+
+
+procedure TSandboxGame.StopAllMovementSfx;
+begin
+  if FAudio = nil then
+    Exit;
+  FAudio.FreeLoopSound(FTankMoveSnd);
+  FAudio.FreeLoopSound(FHeliMoveSnd);
+  FAudio.FreeLoopSound(FCatMoveSnd);
+end;
+
+
+
+//----------------------------------------
+
 
 end.
 

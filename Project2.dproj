@@ -145,6 +145,7 @@
         <DCCReference Include="uSkiaCatlingCommando3D.pas"/>
         <DCCReference Include="uSkiaCatlingCommandoGame.pas"/>
         <DCCReference Include="uOpenRAMapLoader.pas"/>
+        <DCCReference Include="Yutani.Audio.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>
         </BuildConfiguration>

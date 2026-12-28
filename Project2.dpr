@@ -7,7 +7,9 @@ uses
   Unit2 in 'Unit2.pas' {Form2},
   uSkiaCatlingCommando3DShaders in 'uSkiaCatlingCommando3DShaders.pas',
   uSkiaCatlingCommando3D in 'uSkiaCatlingCommando3D.pas',
-  uSkiaCatlingCommandoGame in 'uSkiaCatlingCommandoGame.pas';
+  uSkiaCatlingCommandoGame in 'uSkiaCatlingCommandoGame.pas',
+  uOpenRAMapLoader in 'uOpenRAMapLoader.pas',
+  Yutani.Audio in 'Yutani.Audio.pas';
 
 {$R *.res}
 

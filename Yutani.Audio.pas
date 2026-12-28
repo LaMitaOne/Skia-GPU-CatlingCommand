@@ -55,6 +55,9 @@ type
     procedure SetMusicVolume(Volume: Single);
     procedure SetMasterVolume(Volume: Single);
     function GetMAEngine: ma_engine;
+    procedure SetLoopSound(var Handle: Pointer; Active: Boolean;
+      const FilePath: string; Volume: Single = 1.0);
+    procedure FreeLoopSound(var Handle: Pointer);
   end;
 
 implementation
@@ -393,6 +396,61 @@ function TYutaniAudioEngine.GetMAEngine: ma_engine;
 begin
   Result := FMAEngine;
 end;
+
+procedure TYutaniAudioEngine.SetLoopSound(var Handle: Pointer; Active: Boolean;
+  const FilePath: string; Volume: Single = 1.0);
+var
+  Snd: ma_sound;
+  Utf8Path: UTF8String;
+begin
+  if (not FMAInitialized) or (FMAEngine = nil) then
+    Exit;
+
+  Snd := ma_sound(Handle);
+  if (not Active) or (FilePath = '') then
+  begin
+    if Snd <> nil then
+      ma_sound_stop(Snd);
+    Exit;
+  end;
+
+  if Snd = nil then
+  begin
+    GetMem(Snd, 4096);
+    FillChar(Snd^, 4096, 0);
+    Utf8Path := UTF8String(FilePath);
+    if ma_sound_init_from_file(FMAEngine, PAnsiChar(Utf8Path),
+      0, nil, nil, Snd) <> MA_SUCCESS then
+    begin
+      FreeMem(Snd);
+      Handle := nil;
+      Exit;
+    end;
+    ma_sound_set_spatialization_enabled(Snd, 0);
+    ma_sound_set_looping(Snd, 1);
+    Handle := Snd;
+  end;
+
+  ma_sound_set_volume(Snd, Volume);
+  if ma_sound_is_playing(Snd) = 0 then
+    ma_sound_start(Snd);
+end;
+
+
+procedure TYutaniAudioEngine.FreeLoopSound(var Handle: Pointer);
+var
+  Snd: ma_sound;
+begin
+  Snd := ma_sound(Handle);
+  if Snd = nil then
+    Exit;
+  if FMAInitialized then
+    ma_sound_stop(Snd);
+  ma_sound_uninit(Snd);
+  FreeMem(Snd);
+  Handle := nil;
+end;
+
 
 end.
 

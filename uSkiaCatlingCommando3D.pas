@@ -1,5 +1,5 @@
 {*******************************************************************************
-  TSkiaCatlingCommando3D v0.6 (Skia4Delphi + OpenGL 4.3 Compute Shader Hybrid)
+  TSkiaCatlingCommando3D v0.65 (Skia4Delphi + OpenGL 4.3 Compute Shader Hybrid)
 ********************************************************************************
 
   Real-time 3D voxel falling-sand RTS ("Catling Command") rendered inside an
@@ -144,13 +144,24 @@ const
   MAX_CPU_BLASTS = 48;
   { Unit voxel stamps (clear + write records of 4 uints) }
   MAX_UNIT_STAMPS = 8192;
-  { SDF unit render buffer - one record of 14 floats per unit: pos xyz,
+  { SDF unit render buffer - one record of 15 floats per unit: pos xyz,
     heading, kind + flags, cat state / heli pitch, turret yaw, shudder,
-    laser vis timer, laser target xyz, terrain pitch, terrain roll. The
-    two ROCKET SILOS ride along as extra records (kindflags bit 5) while
-    they stand - uploaded every render frame after the CPU prefilter. }
+    laser vis timer, laser target xyz, terrain pitch, terrain roll,
+    normalized HP fraction (alive voxels / spawn voxels; silos pin 1.0).
+    The two ROCKET SILOS ride along as extra records (kindflags bit 5)
+    while they stand - uploaded every render frame after the CPU
+    prefilter. kindflags bit 6 marks a SELECTED player unit (the ground
+    selection ring of SRC_RENDER). }
   MAX_SDF_UNITS = 96;
-  SDF_UNIT_FLOATS = 14;
+  SDF_UNIT_FLOATS = 15;
+
+  { Active projectile trail buffer (binding 15) - one record of 8 floats
+    per live projectile of the game layer: position xyz, velocity xyz
+    (voxels/s), kind + team (0 mortar, 1 rocket, 2 shell +8 enemy), age
+    (seconds since launch) and payload id. SRC_RENDER composites the
+    soft volumetric fire trail from these records. }
+  MAX_PROJ_TRAILS = 48;
+  PROJ_TRAIL_FLOATS = 8;
 
   { Hybrid SDF tree canopy buffer (binding 13) - one record of 8 floats
     per tree anchor: X, Y, Z, crown radius, trunk height, sway phase,
@@ -271,6 +282,10 @@ const
   BTN_SET_FPS_240 = 177;         // render rate cap 240 fps
   BTN_SET_FPS_FIRST = 172;       // id span of the six fps cells
   BTN_SET_FPS_LAST = 177;
+  { Info / FPS banner toggle of the Settings tab: the top banner (grid size,
+    FPS, mode + direct-control status) is hidden by default and only drawn
+    while this toggle is on; hidden, its rect stops blocking field clicks. }
+  BTN_SET_INFOPANEL = 178;       // show / hide the info + FPS banner
   FPS_CAP_VALUES: array[0..5] of Integer = (30, 45, 60, 90, 120, 240);
 
   { BUTTON ID UNIQUENESS TABLE (verified - no duplicate ids anywhere):
@@ -284,8 +299,8 @@ const
       130 BTN_WORLD_COMBO (label row between the two stepper ids)
       133 BTN_SPAWN_HELI, 134 BTN_DIG
       140..145     6 mortar charges (BTN_CHARGE_FIRST..+5)
-      150..171     Settings tab controls (pages, toggles, presets, +/-,
-                    style + weather selector buttons)
+      150..178     Settings tab controls (pages, toggles, presets, +/-,
+                    style + weather selector buttons, info panel toggle)
       1000+i       rows of the open world combo dropdown
     ComputeToolbar, HitTestToolbar, ToolbarClicked and DrawHUD all share
     exactly these values. }
@@ -343,8 +358,8 @@ type
     { 1 dock + 17 materials + 2 brush + 1 reset + 1 select + 1 dig + 1 world
       combo + 4 modes + 1 mortar group + 6 charges + 1 unit control
       + 3 spawns + 1 control
-      = 41 buttons of the Play page (the Settings page adds 28 more: 2 tab
-      headers + 26 setting rows). The array keeps generous slack so future
+      = 41 buttons of the Play page (the Settings page adds 29 more: 2 tab
+      headers + 27 setting rows). The array keeps generous slack so future
       rows never overflow. }
     Buttons: array[0..71] of TPowderButton;
     Count: Integer;
@@ -378,6 +393,11 @@ type
 
     { True while the mouse is over the sidebar or info panel (worker thread) }
     FOverUI: Boolean;
+
+    { Info / FPS banner visibility (worker thread): hidden at startup, the
+      Settings tab toggle shows it again. While hidden the banner is not
+      drawn and its rect stops blocking clicks. }
+    FShowInfoPanel: Boolean;
 
     { Compute programs }
     FCmdProgram: Cardinal;
@@ -442,9 +462,19 @@ type
     FLocR_FlashColInt: Integer;
     FLocR_TimeOfDay: Integer;
     FLocR_ShowClouds: Integer;
+    { Eased cloud visibility 0..1: the worker relaxes this toward the
+      Settings toggle every frame so whole cloud layer fades in / out
+      smoothly instead of popping (SRC_RENDER reads uCloudFade). }
+    FCloudFade: Single;
+    FLocR_CloudFade: Integer;
     FLocR_RenderStyle: Integer;
     FLocR_Weather: Integer;
     FLocR_TreeCount: Integer;
+    { Active projectile trails (binding 15) + live count uniform. }
+    FProjTrailBuf: Cardinal;
+    FProjTrailData: array[0..MAX_PROJ_TRAILS * PROJ_TRAIL_FLOATS - 1] of Single;
+    FProjTrailCount: Integer;
+    FLocR_ProjCount: Integer;
 
     { Shared UI state (guarded by FParamLock) }
     FParamLock: TCriticalSection;
@@ -482,6 +512,10 @@ type
     { Viewport size of the last frame (worker thread only) }
     FViewW: Integer;
     FViewH: Integer;
+    { Simulation raster size of the last RENDERED frame: the throttled
+      FPS-cap slots re-composite FPixelBuffer with exactly these dims. }
+    FSimLastW: Integer;
+    FSimLastH: Integer;
 
     { Command list (worker thread only) }
     FCmdData: array[0..MAX_COMMANDS * CMD_FIELD_COUNT - 1] of Cardinal;
@@ -643,6 +677,8 @@ type
       wheel zoom); the render scale drops to 0.75x per axis until rest. }
     FCameraMoving: Boolean;
     FCameraLastMove: Double;
+    FWheelPlaneY: Single;
+
 
     { New compute programs + uniforms }
     FHeightProgram: Cardinal;
@@ -709,8 +745,12 @@ type
     procedure UpdateMaxActiveY;
     { Fills the SDF unit buffer with all units that survive the CPU prefilter
       (behind camera / beyond tMax + 8 dropped), then uploads it into the
-      render SSBO (binding 10). }
-    procedure UploadSdfUnits(const Eye, Fwd: TVec3);
+      render SSBO (binding 10). Alpha is the tick interpolation factor
+      (FTickAccum / TICK_INTERVAL clamped 0..1): every unit transform is
+      blended between its previous and current tick state, so the SDFs,
+      headlight cones and laser origins move smoothly at the free render
+      rate between the fixed 25 Hz simulation states. }
+    procedure UploadSdfUnits(const Eye, Fwd: TVec3; Alpha: Single);
     { Uploads the track marks + dust puffs of the game layer ring buffers
       into the FX SSBO (binding 11) for SRC_RENDER. }
     procedure UploadFxBuffers;
@@ -725,6 +765,10 @@ type
     function ResolveWeather: Integer;
     { Uploads the hybrid SDF tree anchors into the tree SSBO (binding 13). }
     procedure UploadTrees;
+    { Uploads the active projectiles of the game layer (position, velocity,
+      kind + team, age, payload) into the trail SSBO (binding 15) so
+      SRC_RENDER draws soft volumetric fire trails instead of 2D lines. }
+    procedure UploadProjTrails;
     { Clears the brick occupancy mask (binding 14) on the GPU - the next
       PLAN / PHYSICS pass pair rebuilds it around the live simulation. }
     procedure ResetBrickOccupancy;
@@ -738,6 +782,19 @@ type
     { Sandbox battle helpers (worker thread unless noted otherwise) }
     procedure ApplyPendingGameActions;
     procedure ApplyWorldSize(APreset: Integer);
+    { Resolves the current worker pick (voxel hit or ground column) into a
+      friendly BURIED tank within ~4 voxels - the dig tool then orders the
+      selected catlings to shovel the covering bulk matter off its hull.
+      Returns nil when no such tank stands under the pick. }
+    function FindBuriedTankAtPick: TSbxUnit;
+    { Points the orbit camera target AND the eased look-at exactly onto the
+      ground surface of the player base column (PBX = Max(6, FGridX div 12),
+      PBZ = FGridZ div 2): the ground Y comes from the player side's base
+      line SideBaseH(0) converted into world height. Called on startup, on
+      every level reset / next-arena rebuild and after a world size switch,
+      so the camera always opens framing the own base at ground level
+      instead of the map centre air. }
+    procedure FocusCameraOnPlayerBase;
     procedure BuildGameCommands;
     procedure UploadGameBuffers;
     function UploadStamps(ArmorOnly: Boolean; out ClearCnt, WriteCnt: Integer): Boolean;
@@ -1178,10 +1235,11 @@ begin
   FBrushRadius := 3;
   FGroundLevel := 0;
   FSidebarRight := True;
-  FYaw := -0.62;
-  FPitch := 0.42;
-  FYawTgt := -0.62;
-  FPitchTgt := 0.42;
+  FYaw := -1.32;
+  FPitch := 0.44;
+  FYawTgt := -1.32;
+  FPitchTgt := 0.44;
+
   { Orbit distance scales with the active world size; both the eased value
   and its target start there (set again below once the grid constants are
   initialised). }
@@ -1232,8 +1290,11 @@ begin
 
   FViewW := 0;
   FViewH := 0;
+  FSimLastW := 0;
+  FSimLastH := 0;
   FGPUFrameCount := 0;
   FOverUI := True;
+  FShowInfoPanel := False;   // the info / FPS banner starts hidden
   FGPULastTime := 0;
   FRenderLastTime := 0;
   FGPURealFPS := 0;
@@ -1252,9 +1313,10 @@ begin
   FBoxMaxX := FGridX * 0.5 * VOXEL_WORLD;
   FBoxMaxY := FGridY * 0.5 * VOXEL_WORLD;
   FBoxMaxZ := FGridZ * 0.5 * VOXEL_WORLD;
-  { Startup orbit distance scales with the active world size and the
-  look-at starts centred on the map (the player base column only exists
-  after the first arena build). }
+  { Startup orbit distance scales with the active world size; the look-at
+  starts on the ground surface of the player base column (the base line
+  falls back to the default ground formula until the first arena build
+  reports the real one - the arena reset below re-focuses it). }
   FDist := DefaultOrbitDist(FGridX, FGridZ);
   FDistTgt := FDist;
   FLastFrameTime := 0;
@@ -1312,6 +1374,11 @@ begin
   FFxBuf := 0;   // FX SSBO created in InitOffscreenGL
   FTreeBuf := 0; // tree SSBO created in InitOffscreenGL
   FTreeCount := 0;
+  FProjTrailBuf := 0; // projectile trail SSBO created in InitOffscreenGL
+  FProjTrailCount := 0;
+  { Clouds start faded out; the worker eases the value toward the
+    Settings toggle so the first frames fade the layer in gently. }
+  FCloudFade := 0;
   FBrickBuf := 0; // brick occupancy SSBO created in InitOffscreenGL
   { Right-hand PageControl: start on the Play page with default settings
     (13.0h = bright day, clouds and fog of war on). }
@@ -1379,7 +1446,7 @@ begin
   FillChar(FCamUp, SizeOf(FCamUp), 0);
   FCamTanX := 0;
   FCamTanY := 0;
-
+  FocusCameraOnPlayerBase;
   // Auto-load the battle arena so the control starts as a playable sandbox
   // skirmish the moment it is dropped on a form with Active := True.
   FPendingPreset := 1 + Ord(TPowder3DPreset.pdArena);
@@ -1661,6 +1728,8 @@ begin
     FLocR_FlashColInt := glGetUniformLocation(FRenderProgram, 'uFlashColInt[0]');
     FLocR_TimeOfDay := glGetUniformLocation(FRenderProgram, 'uTimeOfDay');
     FLocR_ShowClouds := glGetUniformLocation(FRenderProgram, 'uShowClouds');
+    FLocR_CloudFade := glGetUniformLocation(FRenderProgram, 'uCloudFade');
+    FLocR_ProjCount := glGetUniformLocation(FRenderProgram, 'uProjCount');
     FLocR_RenderStyle := glGetUniformLocation(FRenderProgram, 'uRenderStyle');
     FLocR_Weather := glGetUniformLocation(FRenderProgram, 'uWeather');
     FLocR_TreeCount := glGetUniformLocation(FRenderProgram, 'uTreeCount');
@@ -1702,7 +1771,7 @@ begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FUnitStampBuf);
     glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt((2 + MAX_UNIT_STAMPS * 4) * 4), nil, GL_DYNAMIC_COPY);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 9, FUnitStampBuf);
-    // SDF unit render buffer (12-float records)
+    // SDF unit render buffer (15-float records)
     glGenBuffers(1, @FSdfUnitBuf);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FSdfUnitBuf);
     glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(MAX_SDF_UNITS * SDF_UNIT_FLOATS * 4), nil, GL_DYNAMIC_COPY);
@@ -1717,6 +1786,11 @@ begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FTreeBuf);
     glBufferData(GL_SHADER_STORAGE_BUFFER, MAX_TREES * TREE_FLOATS * 4, nil, GL_DYNAMIC_COPY);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 13, FTreeBuf);
+    // Active projectile trail buffer (8-float records, binding 15)
+    glGenBuffers(1, @FProjTrailBuf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, FProjTrailBuf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, MAX_PROJ_TRAILS * PROJ_TRAIL_FLOATS * 4, nil, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 15, FProjTrailBuf);
     // Brick occupancy mask (4x4x4 bricks, binding 14) - sized for the
     // active grid; ApplyWorldSize reallocates it on every preset switch.
     glGenBuffers(1, @FBrickBuf);
@@ -1841,6 +1915,8 @@ begin
           glDeleteBuffers(1, @FFxBuf);
         if FTreeBuf <> 0 then
           glDeleteBuffers(1, @FTreeBuf);
+        if FProjTrailBuf <> 0 then
+          glDeleteBuffers(1, @FProjTrailBuf);
         if FBrickBuf <> 0 then
           glDeleteBuffers(1, @FBrickBuf);
         if FFogBuf <> 0 then
@@ -2010,11 +2086,23 @@ var
   { Dry shoreline terrace of the dam arena: radius, centre column and
     the trimmed box bounds around the reservoir-side base. }
   TerraceR, TerrCX, TerrX0, TerrX1, TerrZ0, TerrZ1: Integer;
+  { Drivable ramp off the terrace: lane width, start / end columns, the
+    graded step line and the per-column step heights. RampStepY is the
+    cleanly rounded integer level of one column - the carve and both fill
+    commands share it so every step lands on whole voxel rows. }
+  RampX0, RampZ, RampW, RampX, RampEndX, RampLen: Integer;
+  RampStepY: Integer;
+  RampTop, RampBot, RampStep, RampY: Single;
   { Exclusion zones of the tree placement search (bases, modules, roads). }
   Areas: array of TSbxArea;
   TreeTarget, TreesDone, TreeN, TrunkH, Half, CrownX, CrownZ, OffX, OffZ: Integer;
   CrownY, CrownDX, CrownDZ: Integer;
   TX, TZ, SurY, Attempt: Integer;
+  { Local slope test of the tree anchor: the tallest flattened cardinal
+    neighbour column (the trunk must start strictly above it) and the
+    flatness verdict of all 4 neighbours. }
+  MaxNeighborY, TrunkBase: Integer;
+  SlopeOK: Boolean;
   FailTries: Integer;
   Found: Boolean;
   TreeXs, TreeZs: array[0..35] of Integer;   // up to 36 trees + slack
@@ -2247,25 +2335,6 @@ var
     Result := H;
   end;
 
-  { Topmost solid cell of the generated column (the crust voxel), with the
-    same clamps the shader applies: the valley floor dips at most to
-    BaseH - FGridY/12 (never below Y = 3), the crest never rises past
-    BaseH + FGridY/3 nor above FGridY - 6 (open sky above the peaks). }
-  function TopoSurface(X, Z: Integer): Integer;
-  var
-    H, ValFloor: Integer;
-  begin
-    H := Floor(TopoWave(X, Z) + 0.5);
-    ValFloor := Max(3, BaseH - (FGridY div 12));
-    if H < ValFloor then
-      H := ValFloor;
-    if H > BaseH + (FGridY div 3) then
-      H := BaseH + (FGridY div 3);
-    if H > FGridY - 6 then
-      H := FGridY - 6;
-    Result := H - 1;
-  end;
-
   function Rnd01Of(V: Cardinal): Single;
   begin
     Result := V / 4294967295.0;
@@ -2313,6 +2382,92 @@ var
     end
     else
       Result := ZC + Slope * (X - X0);
+  end;
+
+  { Flattened surface of a column - the CPU mirror of topoFlatten in
+    SRC_COMMANDS: the graded base pads, module pads and seeded road bands
+    ease the natural height back toward the flat baseline. Trees must test
+    their anchor against THIS height, not the raw wave, or a trunk rooted
+    on the natural crest sinks into the graded fill of a neighbouring pad. }
+  function TopoFlatHeight(X, Z: Integer): Single;
+  var
+    H, D, XQ, DX, DZ, ZC, Curve, Slope, X0, X1: Single;
+    RI, S: Integer;
+    PBXF, CZF, MZ0, MZ1, MZ2, BX: Single;
+  begin
+    H := TopoWave(X, Z);
+    PBXF := Max(6.0, FGridX / 12.0);
+    CZF := Floor(FGridZ * 0.5);
+    MZ0 := Floor(FGridZ / 6.0);
+    MZ1 := Floor(FGridZ / 3.0);
+    MZ2 := Floor((5.0 * FGridZ) / 6.0);
+    // distance to the two flattened base pads around the ring castles
+    D := 1e9;
+    DX := Max(PBXF - 6.0 - X, Max(X - (PBXF + 6.0), 0.0));
+    DZ := Max(CZF - 6.0 - Z, Max(Z - (CZF + 6.0), 0.0));
+    if Hypot(DX, DZ) < D then
+      D := Hypot(DX, DZ);
+    DX := Max((FGridX - 1.0 - PBXF) - 6.0 - X, Max(X - (FGridX - 1.0 - PBXF + 6.0), 0.0));
+    if Hypot(DX, DZ) < D then
+      D := Hypot(DX, DZ);
+    // distance to the small module pads (both sides, three Z rows each)
+    for S := 0 to 1 do
+    begin
+      if S = 0 then
+        BX := PBXF
+      else
+        BX := FGridX - 1.0 - PBXF;
+      DX := Max(BX - 6.0 - X, Max(X - (BX + 6.0), 0.0));
+      DZ := Max(MZ0 - 3.0 - Z, Max(Z - (MZ0 + 3.0), 0.0));
+      if Hypot(DX, DZ) < D then
+        D := Hypot(DX, DZ);
+      DZ := Max(MZ1 - 3.0 - Z, Max(Z - (MZ1 + 3.0), 0.0));
+      if Hypot(DX, DZ) < D then
+        D := Hypot(DX, DZ);
+      DZ := Max(MZ2 - 3.0 - Z, Max(Z - (MZ2 + 3.0), 0.0));
+      if Hypot(DX, DZ) < D then
+        D := Hypot(DX, DZ);
+    end;
+    if D < 6.0 then
+      H := BaseH + 1.0 + (H - (BaseH + 1.0)) * EnsureRange(D / 6.0, 0.0, 1.0);
+    // graded road shoulders of the seed-driven segments
+    for RI := 0 to RoadCount - 1 do
+    begin
+      RoadSeg(RI, X0, X1, ZC, Curve, Slope);
+      XQ := Min(Max(Single(X), X0), X1);
+      if X < X0 then
+        DX := X0 - X
+      else if X > X1 then
+        DX := X - X1
+      else
+        DX := 0.0;
+      DZ := Z - RoadCenterZ(XQ, RI);
+      D := Hypot(DX, DZ);
+      if D < 11.0 then
+        H := BaseH + 1.0 + (H - (BaseH + 1.0)) * EnsureRange(D / 11.0, 0.0, 1.0);
+    end;
+    Result := H;
+  end;
+
+  { Topmost solid cell of the generated column (the crust voxel), with the
+    same clamps the shader applies: the valley floor dips at most to
+    BaseH - FGridY/12 (never below Y = 3), the crest never rises past
+    BaseH + FGridY/3 nor above FGridY - 6 (open sky above the peaks).
+    The height INCLUDES the pad / road flattening so the surface mirrors
+    the column the shader actually builds. }
+  function TopoSurface(X, Z: Integer): Integer;
+  var
+    H, ValFloor: Integer;
+  begin
+    H := Floor(TopoFlatHeight(X, Z) + 0.5);
+    ValFloor := Max(3, BaseH - (FGridY div 12));
+    if H < ValFloor then
+      H := ValFloor;
+    if H > BaseH + (FGridY div 3) then
+      H := BaseH + (FGridY div 3);
+    if H > FGridY - 6 then
+      H := FGridY - 6;
+    Result := H - 1;
   end;
 
   { True when (X, Z) lies on or near any seeded road segment (inside the
@@ -2515,12 +2670,17 @@ begin
       FWaterLevel := DamWaterY;
       { ---- DRY SHORELINE TERRACE around the upper-side base --------------
         A solid mtSoil bank topped with a sand crust rises to DamWaterY + 1
-        around the reservoir-side base position (radius roughly 12..15,
+        around the reservoir-side base position (radius roughly 18..21,
         clear of the dam wall crest), so the base structure, the start
-        army and every reinforcement spawn stand on dry plateau at
-        DamWaterY + 2 instead of submerged in the reservoir water. The
-        game layer receives the raised ground line through SetSideGround. }
-      TerraceR := 12 + ArenaRandom(4);   // 12..15 voxel radius
+        army and every reinforcement spawn stand on a WIDE dry plateau
+        at DamWaterY + 2 instead of submerged in the reservoir water -
+        the silo anchor sits cleanly seated on the terrace top with full
+        headroom, never clipped by the dam wall trim or the waterline.
+        The game layer receives the raised ground line through
+        SetSideGround, and a sloped soil ramp grades the terrace edge on
+        the dam flank down into the lower valley so tanks and catlings
+        drive off the plateau instead of dropping over the terrace rim. }
+      TerraceR := 18 + ArenaRandom(4);   // 18..21 voxel radius
       if ResSide = 0 then
         TerrCX := PBX
       else
@@ -2545,6 +2705,60 @@ begin
         { the reservoir-side half's ground line sits on the terrace top:
           modules, silo anchor and the spawn height gate follow it. }
         FGame.SetSideGround(ResSide, DamWaterY + 2);
+        { ---- OFF-PLATEAU RAMP: a continuous sloped soil road graded from
+          the terrace top down along the dam flank into the lower valley,
+          so ground units drive off the upper platform cleanly. The ramp
+          leaves the terrace on the wall side at mid-Z and steps down one
+          voxel per column pair; each step is a flat sand-capped soil box
+          spanning the full ramp width, giving a smooth drivable grade. }
+        RampTop := DamWaterY + 1;
+        RampBot := Max(3, BaseH - (FGridY div 12)) + 1;
+        if RampBot >= RampTop then
+          RampBot := RampTop - 1;
+        RampZ := FGridZ div 2;
+        RampW := 3;   // half-width: the drivable lane spans 7 columns
+        if ResSide = 0 then
+        begin
+          { reservoir on the player half: the ramp runs from the terrace
+            edge towards the dam, then bends along the dam flank down to
+            the valley floor }
+          RampX := TerrX1;
+          RampEndX := DamCX + 4;
+        end
+        else
+        begin
+          RampX := TerrX0;
+          RampEndX := DamCX - 4;
+        end;
+        RampLen := Abs(RampEndX - RampX) + 1;
+        if RampLen < 2 then
+          RampLen := 2;
+        RampStep := (RampTop - RampBot) / RampLen;
+        for I := 0 to RampLen - 1 do
+        begin
+          if FCmdCount >= MAX_COMMANDS - 3 then
+            Break;   // never eat the command budget
+          if ResSide = 0 then
+            RampX0 := RampX + I
+          else
+            RampX0 := RampX - I;
+          RampY := RampTop - Round(RampStep * I);
+          if RampY < RampBot then
+            RampY := RampBot;
+          { integer step line: the carve and both fills share one cleanly
+            rounded Y so no column ever truncates to a mismatched level }
+          RampStepY := Round(RampY);
+          { carve the lane clear above the step (a HARD carve through the
+            solid terrace rim - applyPaint would leave solids standing) and
+            fill the step body, so the ramp cuts through the terrace edge
+            instead of climbing it }
+          AddCarveCmd(RampX0, RampX0, RampStepY + 1, FGridY - 4,
+            RampZ - RampW, RampZ + RampW);
+          AddBoxCmd(RampX0, RampX0, 1, RampStepY,
+            RampZ - RampW, RampZ + RampW, TMaterialType.mtSoil);
+          AddBoxCmd(RampX0, RampX0, RampStepY + 1, RampStepY + 1,
+            RampZ - RampW, RampZ + RampW, TMaterialType.mtSand);
+        end;
       end;
     end;
     // ---- OPEN SAND CASTLES (no floor plates, no floating roofs) ----------
@@ -2691,9 +2905,32 @@ begin
         SurY := TopoSurface(TX, TZ);
         { Only natural, unflattened columns take a tree: the raw wave height
           must match the flattened surface, so trunks and SDF canopies sit
-          flush on top of the terrain instead of sinking into slopes. }
+          flush on top of the terrain instead of sinking into slopes. The
+          4 CARDINAL neighbours of the trunk footprint must sit within
+          1 voxel of the anchor (flat local ground) and the flattened
+          surface must match the raw wave, so no trunk ever roots on the
+          flank of a topoMountains cone where a higher neighbour column
+          would bury the lower trunk inside the slope. }
+        MaxNeighborY := TopoSurface(TX + 1, TZ);
+        if TopoSurface(TX - 1, TZ) > MaxNeighborY then
+          MaxNeighborY := TopoSurface(TX - 1, TZ);
+        if TopoSurface(TX, TZ + 1) > MaxNeighborY then
+          MaxNeighborY := TopoSurface(TX, TZ + 1);
+        if TopoSurface(TX, TZ - 1) > MaxNeighborY then
+          MaxNeighborY := TopoSurface(TX, TZ - 1);
+        SlopeOK := (Abs(TopoSurface(TX + 1, TZ) - SurY) <= 1)
+          and (Abs(TopoSurface(TX - 1, TZ) - SurY) <= 1)
+          and (Abs(TopoSurface(TX, TZ + 1) - SurY) <= 1)
+          and (Abs(TopoSurface(TX, TZ - 1) - SurY) <= 1);
+        { the trunk starts strictly above the tallest neighbour column of
+          the footprint, so a crown edge or palm lean never pierces a
+          higher neighbouring slope }
+        TrunkBase := MaxNeighborY + 1;
+        if TrunkBase < SurY + 1 then
+          TrunkBase := SurY + 1;
         if (not InArea(TX, TZ, 2)) and (not TreeTooClose(TX, TZ))
           and (not OnRoad(TX, TZ)) and (SurY >= WaterLevel + 2)
+          and SlopeOK
           and (Floor(TopoWave(TX, TZ) + 0.5) - 1 = SurY) then
         begin
           { The tallest crown (CrownR up to 3.5 + trunk 5) must stay inside
@@ -2712,11 +2949,15 @@ begin
       end;
       FailTries := 0;
       // ---- build the tree (2..4 box commands) --------------------------
-      // compact trunk of 2..4 voxels, rarely a taller one (5), rooted on
-      // the actual generated surface of the column
+      // compact trunk of 2..4 voxels, rarely a taller one (5), rooted at
+      // TrunkBase = the tallest cardinal neighbour column + 1, so no part
+      // of the trunk sits buried inside a steeper neighbouring slope
       TrunkH := 2 + ArenaRandom(3);
       if ArenaRandom(9) = 0 then
         TrunkH := 5;
+      TrunkH := TrunkH + (TrunkBase - SurY - 1);
+      if TrunkH < 2 then
+        TrunkH := 2;
       CrownX := TX;
       CrownZ := TZ;
       if (ArenaRandom(10) < 4) and (TrunkH >= 4) then
@@ -2728,8 +2969,8 @@ begin
         begin
           OffX := 1 - 2 * ArenaRandom(2);   // +1 or -1
           OffZ := 0;
-          AddBoxCmd(TX, TX, SurY + 1, SurY + Half, TZ, TZ, TMaterialType.mtWood);
-          AddBoxCmd(TX + OffX, TX + OffX, SurY + Half + 1, SurY + TrunkH,
+          AddBoxCmd(TX, TX, TrunkBase, TrunkBase + Half - 1, TZ, TZ, TMaterialType.mtWood);
+          AddBoxCmd(TX + OffX, TX + OffX, TrunkBase + Half, TrunkBase + TrunkH - 1,
             TZ, TZ, TMaterialType.mtWood);
           CrownX := TX + OffX;
         end
@@ -2737,21 +2978,21 @@ begin
         begin
           OffX := 0;
           OffZ := 1 - 2 * ArenaRandom(2);
-          AddBoxCmd(TX, TX, SurY + 1, SurY + Half, TZ, TZ, TMaterialType.mtWood);
-          AddBoxCmd(TX, TX, SurY + Half + 1, SurY + TrunkH,
+          AddBoxCmd(TX, TX, TrunkBase, TrunkBase + Half - 1, TZ, TZ, TMaterialType.mtWood);
+          AddBoxCmd(TX, TX, TrunkBase + Half, TrunkBase + TrunkH - 1,
             TZ + OffZ, TZ + OffZ, TMaterialType.mtWood);
           CrownZ := TZ + OffZ;
         end
       end
       else
         // straight trunk: one 1x1 column of mtWood
-        AddBoxCmd(TX, TX, SurY + 1, SurY + TrunkH, TZ, TZ,
+        AddBoxCmd(TX, TX, TrunkBase, TrunkBase + TrunkH - 1, TZ, TZ,
           TMaterialType.mtWood);
       // crown on the trunk top: a voxelized leaf cluster (3x2x3 sphere
       // shape of mtPlant) so every leaf cell collides, burns and shatters
       // on its own; the soft SDF canopy renders from the tree record on
       // top with wind sway
-      MY := SurY + 1 + TrunkH;
+      MY := TrunkBase + TrunkH;
       for CrownY := 0 to 1 do
         for CrownDX := -1 to 1 do
           for CrownDZ := -1 to 1 do
@@ -3042,6 +3283,7 @@ begin
     precipitation seeding of the game layer. }
   FGame.SetWeather(ResolveWeather);
   FGame.Update(TICK_INTERVAL, HI, CI);
+  FGame.UpdateAmbienceSfx(FMapBiome, False, 0.30);
   FParamLock.Acquire;
   try
     FControlledActive := (FGame.ControlledUnit <> nil);
@@ -3073,6 +3315,8 @@ begin
     FHeightValid := False;
     FMinimapImage := nil;
     FMinimapDirty := True;
+    { the fresh arena starts framing the own base at ground level again }
+    FocusCameraOnPlayerBase;
   end;
   // ---- 3. Command list (brush / presets + AI walls) ------------------------
   FParamLock.Acquire;
@@ -3095,6 +3339,8 @@ begin
     FHeightValid := False;
     FMinimapImage := nil;
     FMinimapDirty := True;
+    { the rebuilt arena opens framing the own base at ground level }
+    FocusCameraOnPlayerBase;
   end;
   BuildCommands;
   BuildGameCommands;
@@ -3363,9 +3609,11 @@ begin
     MM := RectF(0, 0, 0, 0)
   else
     MM := MinimapRect(ViewW, ViewH);
+  { Hidden banner = no hit blocking: its rect stops swallowing field
+    clicks while the info panel is switched off. }
   FOverUI := (MX < 0) or (MY < 0) or (MX > ViewW) or (MY > ViewH)
     or TB.BarRect.Contains(PointF(MX, MY))
-    or InfoRect.Contains(PointF(MX, MY))
+    or (FShowInfoPanel and InfoRect.Contains(PointF(MX, MY)))
     or ((MM.Width > 0) and MM.Contains(PointF(MX, MY)));
   // Mouse position in simulation pixels (exact pick pixel)
   PickX := ClampI(Trunc(MX * SimW / Max(ViewW, 1)), 0, SimW - 1);
@@ -3433,13 +3681,19 @@ begin
     with a soft 40-voxel fade into the background so 1024+ worlds do not
     raymarch to the horizon. }
   UpdateMaxActiveY;
-  UploadSdfUnits(Eye, Fwd);
+  { Tick interpolation factor for the smooth sub-tick unit transforms:
+    the fraction of the current tick interval already accumulated (0 = the
+    state right after the last simulation tick, 1 = the next one is due). }
+  UploadSdfUnits(Eye, Fwd, ClampF(FTickAccum / TICK_INTERVAL, 0.0, 1.0));
   { Track marks + dust puffs of the game layer ring buffers ride their own
     FX SSBO (binding 11) into SRC_RENDER every frame. }
   UploadFxBuffers;
   { Radial point flashes + hybrid SDF tree canopies. }
   UploadFlashes;
   UploadTrees;
+  { Active projectile positions / velocities / kinds / ages: the render pass
+    shades the soft volumetric fire trails from them (binding 15). }
+  UploadProjTrails;
   glUniform1i(FLocR_MaxActiveY, FMaxActiveY);
   glUniform1f(FLocR_TMax, FTMax);
   glUniform1i(FLocR_UnitCount, FSdfUnitCount);
@@ -3463,12 +3717,24 @@ begin
   glUniform1f(FLocR_Night, NightV);
   glUniform1i(FLocR_Biome, FMapBiome);
   glUniform1i(FLocR_FogActive, FogOn);
-  { Time-of-day lighting + cloud toggle of the Settings tab. }
+  { Time-of-day lighting + cloud toggle of the Settings tab. uCloudFade is
+    the EASED 0..1 visibility of the whole cloud section: the worker
+    relaxes toward the boolean toggle so switching clouds on / off fades
+    the layer in and out over a few frames instead of popping. }
   glUniform1f(FLocR_TimeOfDay, SettingsLocal.TimeOfDay);
   if SettingsLocal.ShowClouds then
-    glUniform1i(FLocR_ShowClouds, 1)
+  begin
+    glUniform1i(FLocR_ShowClouds, 1);
+    if FCloudFade < 1.0 then
+      FCloudFade := Min(1.0, FCloudFade + 0.06);
+  end
   else
+  begin
     glUniform1i(FLocR_ShowClouds, 0);
+    if FCloudFade > 0.0 then
+      FCloudFade := Max(0.0, FCloudFade - 0.06);
+  end;
+  glUniform1f(FLocR_CloudFade, FCloudFade);
   { Visual style selector (0 voxel / 1 brick / 2 clay) of the Settings tab. }
   glUniform1i(FLocR_RenderStyle, EnsureRange(SettingsLocal.RenderStyle, 0, 2));
   { Weather mode resolves to the shader value (0 clear / 1 rain / 2 snow):
@@ -3692,6 +3958,10 @@ begin
       RectF(ContentX + 4 * Half + 8, Y, ContentX + 5 * Half + 8, Y + RowH));
     AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_240,
       RectF(ContentX + 5 * Half + 10, Y, ContentX + ContentW, Y + RowH));
+    Y := Y + RowH + GAP;
+    // info / FPS banner toggle (full-width row, ON = the banner is drawn)
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_INFOPANEL,
+      RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP;
     Exit;
   end;
@@ -4077,7 +4347,10 @@ begin
     FSettings.WeatherMode := 3
   else if (ID >= BTN_SET_FPS_FIRST) and (ID <= BTN_SET_FPS_LAST) then
     // FPS selector row: pin the render rate to the clicked cell
-    FSettings.FpsCap := FPS_CAP_VALUES[ID - BTN_SET_FPS_FIRST];
+    FSettings.FpsCap := FPS_CAP_VALUES[ID - BTN_SET_FPS_FIRST]
+  else if ID = BTN_SET_INFOPANEL then
+    // show / hide the info + FPS banner (hidden by default at startup)
+    FShowInfoPanel := not FShowInfoPanel;
 end;
 
 { =============================================================================
@@ -4274,6 +4547,12 @@ begin
       BTN_SET_FPS_90: Txt := '90';
       BTN_SET_FPS_120: Txt := '120';
       BTN_SET_FPS_240: Txt := '240';
+      BTN_SET_INFOPANEL:
+      begin
+        Txt := 'Show Info / FPS';
+        if FShowInfoPanel then
+          Val := 'ON';
+      end;
     else
       Txt := '';
     end;
@@ -4401,6 +4680,14 @@ var
   DigActive: Boolean;   // Dig button highlight state
   LastPathText: string;
   CU: TSbxUnit;
+  { Selected player HP stack of the bottom viewport corner opposite the
+    docked sidebar: the anchor column of the stack plus the loop vars, the
+    running stack geometry and the normalized health fraction of a row. }
+  U2: TSbxUnit;
+  HPShown: Integer;
+  HPCornerLeft: Single;
+  HPTop, HPBottom, HPFrac: Single;
+  HPRect: TRectF;
   { Operational state of the own ROCKET SILO - greys the Mortar button + the
       sbmMortar mode button out and feeds the status hint "SILO LOST" while
       the silo is destroyed. }
@@ -4444,12 +4731,18 @@ begin
   Paint.AntiAlias := True;
 
   // ---- Info panel (shifts right when sidebar is docked left) -----------------
+  { The banner is hidden unless the Settings toggle turned it on: nothing
+    of it is drawn, and the control lines below keep writing into a local
+    Txt that is simply never shown. }
   InfoRect := ComputeInfoRect(ViewW, ViewH, SideRight);
-  Paint.Color := $C0101420;
-  ACanvas.DrawRoundRect(InfoRect, 6, 6, Paint);
-  Paint.Color := TAlphaColors.White;
-  ACanvas.DrawSimpleText(Format('Catling Command | Skia + OpenGL 4.3 | 3D Falling Sand %dx%dx%d | %d FPS',
-    [FGridX, FGridY, FGridZ, GetRealFPS]), InfoRect.Left + 8, 24, Font, Paint);
+  if FShowInfoPanel then
+  begin
+    Paint.Color := $C0101420;
+    ACanvas.DrawRoundRect(InfoRect, 6, 6, Paint);
+    Paint.Color := TAlphaColors.White;
+    ACanvas.DrawSimpleText(Format('Catling Command | Skia + OpenGL 4.3 | 3D Falling Sand %dx%dx%d | %d FPS',
+      [FGridX, FGridY, FGridZ, GetRealFPS]), InfoRect.Left + 8, 24, Font, Paint);
+  end;
   Paint.Color := $FFB8C4D8;
   case ModeL of
     sbmBuild:
@@ -4519,20 +4812,23 @@ begin
         Txt := Format('CONTROL %s | BURIED - catlings must dig it free! | HP %d/%d',
           [TSbxUnit.KindName(CU.Kind), CU.Alive, CU.Total])
       else if CU.Kind = sukSoldier then
-        Txt := Format('CONTROL Catling | WASD walk | LMB laser | RMB/E dig | V freak-out/vomit',
+        Txt := Format('CONTROL Catling | WASD walk | LMB laser | RMB/E/G dig | V freak-out/vomit',
           [])
       else if CU.Kind = sukTank then
         Txt := 'CONTROL Tank | WASD drive | mouse = turret | LMB cannon'
       else
         Txt := 'CONTROL Heli | WASD fly | Q/E down-up | LMB laser';
-      Paint.Color := $FF7FE0FF;
-      ACanvas.DrawSimpleText(Txt, InfoRect.Left + 8, 45, SmallFont, Paint);
-      Paint.Color := $FFB8C4D8;
+      if FShowInfoPanel then
+      begin
+        Paint.Color := $FF7FE0FF;
+        ACanvas.DrawSimpleText(Txt, InfoRect.Left + 8, 45, SmallFont, Paint);
+        Paint.Color := $FFB8C4D8;
+      end
     end
-    else
+    else if FShowInfoPanel then
       ACanvas.DrawSimpleText(Txt, InfoRect.Left + 8, 45, SmallFont, Paint);
   end
-  else
+  else if FShowInfoPanel then
     ACanvas.DrawSimpleText(Txt, InfoRect.Left + 8, 45, SmallFont, Paint);
 
   // ---- Vertical sidebar -------------------------------------------------------
@@ -4562,6 +4858,72 @@ begin
     ACanvas.DrawRoundRect(TB.GroupRect, 5, 5, Paint);
     Paint.Style := TSkPaintStyle.Fill;
   end;
+
+  { ---- SELECTED PLAYER HP STACK (bottom corner opposite the sidebar) -----
+    Compact semi-transparent health bars of the CURRENTLY SELECTED PLAYER
+    units only (U2.Selected and not U2.IsEnemy), stacked in the bottom
+    viewport corner on the side AWAY from the docked sidebar - never over
+    the sidebar controls and never over the top-corner minimap. Enemy
+    units never appear (their state stays readable through the diegetic
+    damage wear of the SDF hulls). Every bar shows the kind tag, the
+    live / spawn voxel counts and a green -> amber -> red fill. }
+  if SideRight then
+    HPCornerLeft := 10.0
+  else
+    HPCornerLeft := ViewW - 154.0;
+  if HPCornerLeft < 10.0 then
+    HPCornerLeft := 10.0;
+  HPBottom := ViewH - 10.0;
+  HPTop := HPBottom;
+  HPShown := 0;
+  for I := 0 to FGame.UnitCount - 1 do
+  begin
+    U2 := FGame.Units[I];
+    if U2.Dying or U2.IsEnemy or (not U2.Selected) then
+      Continue;
+    Inc(HPShown);
+    if HPShown > 12 then
+      Break;
+    HPTop := HPTop - 15.0;
+    HPRect := RectF(HPCornerLeft, HPTop, HPCornerLeft + 144.0, HPTop + 12.0);
+    { semi-transparent card background of one stack row - the 3D field
+      stays faintly visible through the stack }
+    Paint.Style := TSkPaintStyle.Fill;
+    Paint.Color := $78101622;
+    ACanvas.DrawRoundRect(HPRect, 3, 3, Paint);
+    { fill: green while healthy, amber past half, red near death (the
+      $B8 alpha keeps the bar readable yet translucent) }
+    if U2.Total > 0 then
+      HPFrac := U2.Alive / U2.Total
+    else
+      HPFrac := 0;
+    if HPFrac > 0.999 then
+      HPFrac := 0.999;
+    if HPFrac > 0.55 then
+      Paint.Color := $B83CD96A
+    else if HPFrac > 0.25 then
+      Paint.Color := $B8E8C860
+    else
+      Paint.Color := $B8FF5040;
+    ACanvas.DrawRect(RectF(HPRect.Left + 1, HPRect.Top + 1,
+      HPRect.Left + 1 + (HPRect.Width - 2) * HPFrac, HPRect.Bottom - 1), Paint);
+    { kind tag + live counts over the fill }
+    Paint.Color := $DCE6ECF5;
+    Txt := Format('%s %d/%d', [TSbxUnit.KindName(U2.Kind), U2.Alive, U2.Total]);
+    ACanvas.DrawSimpleText(Txt, HPRect.Left + 5,
+      HPRect.Top + HPRect.Height - 2.0, SmallFont, Paint);
+  end;
+  if HPShown > 0 then
+  begin
+    { section header above the stack }
+    Paint.Style := TSkPaintStyle.Fill;
+    Paint.Color := $DCB8C4D8;
+    ACanvas.DrawSimpleText(Format('SELECTED %d', [HPShown]),
+      HPCornerLeft + 8, HPTop - 4.0, SmallFont, Paint);
+    { the stack never grows past the first 12 selected units; the count
+      header reports anything beyond }
+  end;
+  Paint.Style := TSkPaintStyle.Fill;
 
   BrushMinusRect := RectF(0, 0, 0, 0);
   BrushPlusRect := RectF(0, 0, 0, 0);
@@ -5147,6 +5509,7 @@ var
   Delta: Double;
   Ticks: Integer;
   CapLocal: Integer;
+  Throttled: Boolean;
 begin
   ViewW := Round(ADest.Width);
   ViewH := Round(ADest.Height);
@@ -5157,21 +5520,42 @@ begin
     inherited RenderEffect(ACanvas, ADest, ATime);
     Exit;
   end;
-  { FPS cap of the Settings tab: renders early-out while the next slot of
-    the selected rate (30/45/60/90/120/240) has not opened yet. }
+  { FPS cap of the Settings tab: while the next slot of the selected rate
+    (30/45/60/90/120/240) has not opened yet only the GPU dispatch is
+    throttled - the LAST valid frame is still composited onto the canvas
+    together with the HUD. Returning early without blitting would leave
+    the swap surface uninitialized and flash white / black at 30/45 FPS. }
   FParamLock.Acquire;
   CapLocal := FSettings.FpsCap;
   FParamLock.Release;
+  Throttled := False;
   if CapLocal > 0 then
   begin
     if FRenderLastTime <= 0 then
       FRenderLastTime := ATime;
     if (ATime - FRenderLastTime) < (1.0 / CapLocal) - 0.0005 then
-      Exit;
-    FRenderLastTime := ATime;
+      Throttled := True
+    else
+      FRenderLastTime := ATime;
   end
   else
     FRenderLastTime := ATime;
+  if Throttled and (FPixelBuffer <> nil) and (FViewW > 0) and (FViewH > 0)
+    and InitOffscreenGL then
+  begin
+    { Throttled slot: re-composite the cached frame so the canvas always
+      holds a complete image (the sizes of the last rendered frame are
+      kept in FSimLastW / FSimLastH). }
+    ACanvas.Clear(TAlphaColors.Black);
+    ImgInfo := TSkImageInfo.Create(FSimLastW, FSimLastH, TSkColorType.BGRA8888, TSkAlphaType.Premul);
+    GPUImg := TSkImage.MakeFromRaster(ImgInfo, Pointer(FPixelBuffer), FSimLastW * 4);
+    if Assigned(GPUImg) then
+      ACanvas.DrawImageRect(GPUImg, RectF(0, 0, FSimLastW, FSimLastH),
+        RectF(0, 0, ViewW, ViewH), TSkSamplingOptions.Medium);
+    DrawHUD(ACanvas, ViewW, ViewH);
+    DrawGameOverlay(ACanvas, ViewW, ViewH);
+    Exit;
+  end;
   if not InitOffscreenGL then
   begin
     // GL 4.3 not available: draw the error instead of a black box
@@ -5184,21 +5568,25 @@ begin
     Exit;
   end;
 
-  // Automatic half-resolution simulation scaling for large windows; the
-  // dynamic camera-motion scale (0.75x per axis) multiplies on top while
-  // the orbit / pan / zoom is actively moving, returning to 1.0x at rest.
+  { Automatic simulation scaling for very large windows: a viewport past
+    the threshold renders at a 0.85x rest scale so angled voxel edges stay
+    crisp; the dynamic camera-motion scale (0.75x per axis strictly)
+    multiplies on top while the orbit / pan / zoom is actively moving,
+    returning to the rest scale at stand. }
   SimW := ViewW;
   SimH := ViewH;
   if (ViewW > 1100) or (ViewH > 750) then
   begin
-    SimW := ViewW div 2;
-    SimH := ViewH div 2;
+    SimW := Max(160, Round(ViewW * 0.85));
+    SimH := Max(120, Round(ViewH * 0.85));
   end;
   if FCameraMoving then
   begin
     SimW := Max(160, Round(SimW * CAMERA_MOVE_SCALE));
     SimH := Max(120, Round(SimH * CAMERA_MOVE_SCALE));
   end;
+  FSimLastW := SimW;
+  FSimLastH := SimH;
 
   FViewW := ViewW;
   FViewH := ViewH;
@@ -5291,7 +5679,8 @@ begin
         end;
       end;
 
-      OverUI := TB.BarRect.Contains(PointF(X, Y)) or InfoRect.Contains(PointF(X, Y))
+      OverUI := TB.BarRect.Contains(PointF(X, Y))
+        or (FShowInfoPanel and InfoRect.Contains(PointF(X, Y)))
         or ((MM.Width > 0) and MM.Contains(PointF(X, Y)));
       if OverUI then
       begin
@@ -5461,7 +5850,8 @@ begin
       Side := FSidebarRight;
       TB := ComputeToolbar(Width, Height);
       InfoRect := ComputeInfoRect(Width, Height, Side);
-      if TB.BarRect.Contains(PointF(X, Y)) or InfoRect.Contains(PointF(X, Y)) then
+      if TB.BarRect.Contains(PointF(X, Y))
+        or (FShowInfoPanel and InfoRect.Contains(PointF(X, Y))) then
         FPainting := False;
     end;
   finally
@@ -5524,11 +5914,13 @@ end;
 procedure TSkiaCatlingCommando3D.MouseWheel(Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
 var
   WheelDir: Integer;
+  OldDist, NewDist, AnchorShift: Single;
+  NowSec, NdcX, NdcY, RayLen, PlaneT, CenterK: Single;
+  Anchor, RayDir: TVec3;
+  RayOk: Boolean;
 begin
   FParamLock.Acquire;
   try
-    // While the world size dropdown is open the wheel scrolls its list
-    // instead of zooming the camera.
     if FWorldComboOpen then
     begin
       if WheelDelta > 0 then
@@ -5542,19 +5934,74 @@ begin
       Handled := True;
       Exit;
     end;
-    // Sign-based zoom: robust against different wheel-delta magnitudes.
-    // The fine step eases toward the target distance; the upper bound
-    // covers the huge 2048-wide worlds (box ~25 units wide). The lower
-    // limit (~9.6 voxels above the target) lets the camera dive right
-    // down to the catlings. The Settings tab can invert the direction.
+
+    NowSec := Now * 86400.0;
+    if (NowSec - FCameraLastMove) > 0.35 then
+    begin
+      if FSharedPickMode = 1 then
+        FWheelPlaneY := FBoxMinY + (FSharedPickY + 0.5) * VOXEL_WORLD
+      else
+        FWheelPlaneY := FTargetY;
+    end;
+
     WheelDir := 1;
     if FSettings.InvertWheelZoom then
       WheelDir := -1;
+    OldDist := FDistTgt;
     if WheelDelta > 0 then
       FDistTgt := ClampF(FDistTgt / Power(1.046, WheelDir), 0.12, 24.0)
     else if WheelDelta < 0 then
       FDistTgt := ClampF(FDistTgt * Power(1.046, WheelDir), 0.12, 24.0);
-    FCameraLastMove := Now * 86400.0;   // mark the camera as moving
+    NewDist := FDistTgt;
+
+    if NewDist < OldDist - 1e-6 then
+    begin
+      RayOk := (not FOverUI) and (FViewW > 0) and (FViewH > 0)
+        and (Abs(FCamTanX) > 1e-4) and (Abs(FCamTanY) > 1e-4);
+      if RayOk then
+      begin
+        NdcX := ClampF(FMousePos.X / FViewW, 0.0, 1.0) * 2.0 - 1.0;
+        NdcY := 1.0 - ClampF(FMousePos.Y / FViewH, 0.0, 1.0) * 2.0;
+        RayDir.X := FCamFwd.X + FCamRight.X * (NdcX * FCamTanX)
+                  + FCamUp.X * (NdcY * FCamTanY);
+        RayDir.Y := FCamFwd.Y + FCamRight.Y * (NdcX * FCamTanX)
+                  + FCamUp.Y * (NdcY * FCamTanY);
+        RayDir.Z := FCamFwd.Z + FCamRight.Z * (NdcX * FCamTanX)
+                  + FCamUp.Z * (NdcY * FCamTanY);
+        RayLen := Sqrt(RayDir.X * RayDir.X + RayDir.Y * RayDir.Y
+                     + RayDir.Z * RayDir.Z);
+        if (RayLen > 1e-6) and (Abs(RayDir.Y / RayLen) > 1e-4) then
+        begin
+          RayDir.X := RayDir.X / RayLen;
+          RayDir.Y := RayDir.Y / RayLen;
+          RayDir.Z := RayDir.Z / RayLen;
+          PlaneT := (FWheelPlaneY - FCamEye.Y) / RayDir.Y;
+          if PlaneT > 0.02 then
+          begin
+            Anchor.X := FCamEye.X + RayDir.X * PlaneT;
+            Anchor.Y := FWheelPlaneY;
+            Anchor.Z := FCamEye.Z + RayDir.Z * PlaneT;
+            AnchorShift := 1.0 - (NewDist / OldDist);
+            FTargetX := ClampF(FTargetX + AnchorShift * (Anchor.X - FTargetX),
+              FBoxMinX + 0.05, FBoxMaxX - 0.05);
+            FTargetY := ClampF(FTargetY + AnchorShift * (Anchor.Y - FTargetY),
+              FBoxMinY + 0.05, FBoxMaxY - 0.05);
+            FTargetZ := ClampF(FTargetZ + AnchorShift * (Anchor.Z - FTargetZ),
+              FBoxMinZ + 0.05, FBoxMaxZ - 0.05);
+          end;
+        end;
+      end;
+    end
+    else if NewDist > OldDist + 1e-6 then
+    begin
+      if NewDist > 18.0 then
+      begin
+        CenterK := 0.12 * ClampF((NewDist - 18.0) / 6.0, 0.0, 1.0);
+        FTargetX := FTargetX * (1.0 - CenterK);
+        FTargetZ := FTargetZ * (1.0 - CenterK);
+      end;
+    end;
+    FCameraLastMove := NowSec;
   finally
     FParamLock.Release;
   end;
@@ -5596,6 +6043,7 @@ begin
     'R': VK := vkR;
     'F': VK := vkF;   // take over / release the selected unit
     'V': VK := vkV;   // catling vomit / special of the direct mode
+    'G': VK := vkG;   // catling dig key of the direct mode
   end;
   if VK = 0 then
     VK := Key;
@@ -5660,7 +6108,7 @@ begin
       // drives / the heli flies (the worker reads FKeys every tick).
       case VK of
         vkW, vkUp, vkS, vkDown, vkA, vkLeft, vkD, vkRight, vkQ, vkE,
-        vkSpace, vkV:
+        vkSpace, vkV, vkG:
           Handled := True;
       end;
     end
@@ -5768,6 +6216,7 @@ begin
     'R': VK := vkR;
     'F': VK := vkF;
     'V': VK := vkV;
+    'G': VK := vkG;
   end;
   if VK = 0 then
     VK := Key;
@@ -5789,6 +6238,42 @@ end;
   with the worker-owned pick/camera state. The pick resolution for orders
   is shared by the Select tool clicks and the quick right-click commands.
 ----------------------------------------------------------------------------- }
+{ Resolves the current pick into a nearby friendly buried tank: the pick
+  voxel (or the ground column) is matched against every own sukTank with
+  Buried set inside a ~4 voxel radius around its hull centre - a dig click
+  on the sand pile covering a stuck tank then targets exactly that tank. }
+function TSkiaCatlingCommando3D.FindBuriedTankAtPick: TSbxUnit;
+var
+  I: Integer;
+  U: TSbxUnit;
+  PX, PY, PZ: Integer;
+begin
+  Result := nil;
+  if (FPickMode <> 1) and (FPickMode <> 2) then
+    Exit;
+  if FPickMode = 1 then
+  begin
+    PX := FPickX;
+    PY := FPickY;
+    PZ := FPickZ;
+  end
+  else
+  begin
+    PX := FPickGX;
+    PY := FGame.TerrainY(FPickGX, FPickGZ);
+    PZ := FPickGZ;
+  end;
+  for I := 0 to FGame.UnitCount - 1 do
+  begin
+    U := FGame.Units[I];
+    if U.Dying or U.IsEnemy or (U.Kind <> sukTank) or (not U.Buried) then
+      Continue;
+    if (Abs(U.CX - PX) <= 4.0) and (Abs(U.CZ - PZ) <= 4.0)
+      and (PY >= U.BaseY - 4) and (PY <= U.BaseY + U.FH + 6) then
+      Exit(U);
+  end;
+end;
+
 procedure TSkiaCatlingCommando3D.ApplyPendingGameActions;
 var
   WorldSize, GameMode, SpawnUnit, MortarCharge: Integer;
@@ -5800,6 +6285,8 @@ var
   { Resolved dig start / end voxel points }
   DSX, DSY, DSZ, DEX, DEY, DEZ: Integer;
   DValid: Boolean;
+  { Friendly buried tank under the dig tool pick (dig-to-free order). }
+  BT: TSbxUnit;
 
   { Resolves the current 3D pick into a unit order: clicking an enemy unit
     (or the enemy base zone) becomes an attack order, anything else is a
@@ -5993,6 +6480,17 @@ begin
     Build/RTS; a miss (no pick) keeps the mode armed for the next try. }
   if DigRelease and FGame.Ready then
   begin
+    { BURIED TANK CHECK FIRST: the pick hit (or lies within ~4 voxels of) a
+      friendly buried tank -> issue a dig order to the selected catlings
+      targeting that tank's coordinates, so TryCatlingDigStep clears the
+      covering bulk matter off its hull instead of digging a hole. }
+    BT := FindBuriedTankAtPick;
+    if BT <> nil then
+    begin
+      FGame.OrderSelectedDigHole(Round(BT.CX), BT.BaseY + 1, Round(BT.CZ));
+      FPendingGameMode := 0;   // sbmBuild - order set, the tool ends
+      Exit;
+    end;
     DValid := False;
     FParamLock.Acquire;
     try
@@ -6044,6 +6542,41 @@ begin
         next left click selects / paints again) }
       FPendingGameMode := 0;   // sbmBuild
     end;
+  end;
+end;
+
+{ Points the orbit camera onto the ground surface of the player base: the
+  base column is PBX = Max(6, FGridX div 12), PBZ = FGridZ div 2, and the
+  ground surface Y is the player side's base line (SideBaseH(0)) converted
+  into world height. Both the input target (FTarget*) and the eased look-at
+  (FLook*) snap onto that exact ground-level point, so every startup, level
+  reset and world size switch opens with the camera framing the own base. }
+procedure TSkiaCatlingCommando3D.FocusCameraOnPlayerBase;
+var
+  PBX, PBZ: Integer;
+  BaseY: Single;
+  TX, TY, TZ: Single;
+begin
+   PBX := Min(FGridX - 7, Max(6, FGridX div 12) + (FGridX div 3));
+
+  PBZ := FGridZ div 2;
+  if FGame <> nil then
+    BaseY := FGame.SideBaseH(0)
+  else
+    BaseY := FGridY div 3;
+  TX := FBoxMinX + (PBX + 0.5) * VOXEL_WORLD;
+  TY := FBoxMinY + (BaseY + 0.5) * VOXEL_WORLD;
+  TZ := FBoxMinZ + (PBZ + 0.5) * VOXEL_WORLD;
+  FParamLock.Acquire;
+  try
+    FTargetX := TX;
+    FTargetY := TY;
+    FTargetZ := TZ;
+    FLookX := TX;
+    FLookY := TY;
+    FLookZ := TZ;
+  finally
+    FParamLock.Release;
   end;
 end;
 
@@ -6103,21 +6636,16 @@ begin
   FBoxMaxZ := FGridZ * 0.5 * VOXEL_WORLD;
   { World size switch: reframe the orbit onto the new field - the distance
   scales with the longer horizontal axis and the eased value and target
-  move together, centred on the map (the player base column of the fresh
-  arena is placed by the game layer after the rebuild). }
+  move together, aimed at the ground surface of the own base column (the
+  fresh arena places the player base at the same PBX / PBZ). }
   FParamLock.Acquire;
   try
     FDistTgt := DefaultOrbitDist(FGridX, FGridZ);
     FDist := FDistTgt;
-    FTargetX := 0;
-    FTargetZ := 0;
-    FTargetY := 0;
-    FLookX := 0;
-    FLookY := 0;
-    FLookZ := 0;
   finally
     FParamLock.Release;
   end;
+  FocusCameraOnPlayerBase;
 
   if FVoxels[0] <> 0 then
     glDeleteBuffers(1, @FVoxels[0]);
@@ -6509,20 +7037,40 @@ end;
     - or it is farther away than the raymarch limit + 8 voxels.
   The GPU then tests each surviving unit with a cheap ray-bounding-sphere
   distance before evaluating the full SDF (see SRC_RENDER). One record =
-  12 floats: pos.x, pos.y, pos.z, heading, kindOrFlags, catState / heli
-  pitch, turretYaw, shudder, laserVisTimer, laserTarget.x/y/z. The
+  15 floats: pos.x, pos.y, pos.z, heading, kindOrFlags, catState / heli
+  pitch, turretYaw, shudder, laserVisTimer, laserTarget.x/y/z, terrain
+  pitch, terrain roll, hpFrac. The
   positions are the UN-ROUNDED Single sub-voxel coordinates - the SDFs
   move smoothly, only the voxel stamps round. kindflags bit 4 (+16) marks
   a MOVING catling (Speed > 0.15 or dig / freak-out state - the walk
-  animation gate), and the two ROCKET SILOS ride along as extra records
-  (bit 5 = +32) while they stand. }
-procedure TSkiaCatlingCommando3D.UploadSdfUnits(const Eye, Fwd: TVec3);
+  animation gate), bit 6 (+64) marks a SELECTED player unit (the ground
+  selection ring), and the two ROCKET SILOS ride along as extra records
+  (bit 5 = +32, hpFrac pinned to 1.0) while they stand. }
+procedure TSkiaCatlingCommando3D.UploadSdfUnits(const Eye, Fwd: TVec3; Alpha: Single);
 var
   I, Cnt, S: Integer;
   U: TSbxUnit;
   MX, MY, MZ: Integer;
   DX, DY, DZ: Single;
   KindFlags: Single;
+  ICX, IPY, ICZ: Single;   // interpolated transform of the current record
+  IAng, ITurret: Single;   // shortest-arc blended heading / turret yaw
+
+  { Shortest-arc angle interpolation between the previous and current tick
+    angle: the blend never whips through 2*PI when a heading crosses the
+    wrap boundary between two ticks. }
+  function LerpAngle(A, B, T: Single): Single;
+  var
+    D: Single;
+  begin
+    D := B - A;
+    while D > PI do
+      D := D - 2 * PI;
+    while D < -PI do
+      D := D + 2 * PI;
+    Result := A + D * T;
+  end;
+
 begin
   Cnt := 0;
   for I := 0 to FGame.UnitCount - 1 do
@@ -6562,38 +7110,57 @@ begin
     if (U.Kind = sukSoldier) and ((U.CurSpeed > 0.15) or
       (U.CatState in [1, 3])) then
       KindFlags := KindFlags + 16.0;
-    FSdfUnitData[Cnt * 14] := U.CX;
-    FSdfUnitData[Cnt * 14 + 1] := U.PosY;
-    FSdfUnitData[Cnt * 14 + 2] := U.CZ;
-    FSdfUnitData[Cnt * 14 + 3] := U.Angle;
-    FSdfUnitData[Cnt * 14 + 4] := KindFlags;
+    { Bit 6 marks a SELECTED PLAYER unit - SRC_RENDER draws the flat
+      ground-hugging selection ring from this flag (enemy records and
+      unselected player units keep it off). }
+    if (not U.IsEnemy) and U.Selected then
+      KindFlags := KindFlags + 64.0;
+    { Sub-tick interpolation: blend the record transform between the
+      previous-tick snapshot and the current state with Alpha, so the SDF,
+      the headlight cone and the laser origin glide smoothly between the
+      fixed 25 Hz simulation states on every rendered frame. }
+    ICX := U.PrevCX + (U.CX - U.PrevCX) * Alpha;
+    IPY := U.PrevPosY + (U.PosY - U.PrevPosY) * Alpha;
+    ICZ := U.PrevCZ + (U.CZ - U.PrevCZ) * Alpha;
+    IAng := LerpAngle(U.PrevAngle, U.Angle, Alpha);
+    ITurret := LerpAngle(U.PrevTurretYaw, U.TurretYaw, Alpha);
+    FSdfUnitData[Cnt * 15] := ICX;
+    FSdfUnitData[Cnt * 15 + 1] := IPY;
+    FSdfUnitData[Cnt * 15 + 2] := ICZ;
+    FSdfUnitData[Cnt * 15 + 3] := IAng;
+    FSdfUnitData[Cnt * 15 + 4] := KindFlags;
     // slot 5: catlings carry their catState (SDF animation), helis carry
     // the lerped nose pitch (the shader decodes it per unit kind)
     if U.Kind = sukHeli then
-      FSdfUnitData[Cnt * 14 + 5] := U.Pitch
+      FSdfUnitData[Cnt * 15 + 5] := U.Pitch
     else
-      FSdfUnitData[Cnt * 14 + 5] := U.CatState;
-    FSdfUnitData[Cnt * 14 + 6] := U.TurretYaw;
-    FSdfUnitData[Cnt * 14 + 7] := U.Shudder;
+      FSdfUnitData[Cnt * 15 + 5] := U.CatState;
+    FSdfUnitData[Cnt * 15 + 6] := ITurret;
+    FSdfUnitData[Cnt * 15 + 7] := U.Shudder;
     { Slots 8..11 - the two-stage laser beam stays visible while
       LaserVisTimer > 0 (0.18 s after the shot), the target slots name the
       beam end point of the last shot. }
-    FSdfUnitData[Cnt * 14 + 8] := U.LaserVisTimer;
-    FSdfUnitData[Cnt * 14 + 9] := U.LaserTX;
-    FSdfUnitData[Cnt * 14 + 10] := U.LaserTY;
-    FSdfUnitData[Cnt * 14 + 11] := U.LaserTZ;
+    FSdfUnitData[Cnt * 15 + 8] := U.LaserVisTimer;
+    FSdfUnitData[Cnt * 15 + 9] := U.LaserTX;
+    FSdfUnitData[Cnt * 15 + 10] := U.LaserTY;
+    FSdfUnitData[Cnt * 15 + 11] := U.LaserTZ;
     { Slots 12..13 - terrain slope alignment (clamped pitch / roll of the
       ground under the hull; flying helis keep 0 = level). }
     if U.Kind = sukHeli then
     begin
-      FSdfUnitData[Cnt * 14 + 12] := 0;
-      FSdfUnitData[Cnt * 14 + 13] := 0;
+      FSdfUnitData[Cnt * 15 + 12] := 0;
+      FSdfUnitData[Cnt * 15 + 13] := 0;
     end
     else
     begin
-      FSdfUnitData[Cnt * 14 + 12] := U.Pitch2;
-      FSdfUnitData[Cnt * 14 + 13] := U.Roll2;
+      FSdfUnitData[Cnt * 15 + 12] := U.Pitch2;
+      FSdfUnitData[Cnt * 15 + 13] := U.Roll2;
     end;
+    { Slot 14 - normalized hull HP: live voxels / voxels at spawn, clamped
+      to 0..1. SRC_RENDER drives the diegetic damage look (dirt speckles,
+      crack seams, dimming eyes, the tank spine bar, the rotor warning
+      tint) from this fraction. }
+    FSdfUnitData[Cnt * 15 + 14] := ClampF(U.Alive / Max(1, U.Total), 0.0, 1.0);
     Inc(Cnt);
   end;
   { The two ROCKET SILOS ride the same buffer as SDF records (kindflags
@@ -6608,20 +7175,21 @@ begin
       Break;
     if FGame.SiloIntact(S) and FGame.SiloPos(S, MX, MY, MZ) then
     begin
-      FSdfUnitData[Cnt * 14] := MX + 0.5;
-      FSdfUnitData[Cnt * 14 + 1] := MY + 1.0;
-      FSdfUnitData[Cnt * 14 + 2] := MZ + 0.5;
-      FSdfUnitData[Cnt * 14 + 3] := 0;              // heading unused
-      FSdfUnitData[Cnt * 14 + 4] := 32.0 + S;       // bit5 silo, bit0 enemy
-      FSdfUnitData[Cnt * 14 + 5] := 0;
-      FSdfUnitData[Cnt * 14 + 6] := 0;
-      FSdfUnitData[Cnt * 14 + 7] := 0;
-      FSdfUnitData[Cnt * 14 + 8] := 0;
-      FSdfUnitData[Cnt * 14 + 9] := 0;
-      FSdfUnitData[Cnt * 14 + 10] := 0;
-      FSdfUnitData[Cnt * 14 + 11] := 0;
-      FSdfUnitData[Cnt * 14 + 12] := 0;             // silos sit level
-      FSdfUnitData[Cnt * 14 + 13] := 0;
+      FSdfUnitData[Cnt * 15] := MX + 0.5;
+      FSdfUnitData[Cnt * 15 + 1] := MY + 1.0;
+      FSdfUnitData[Cnt * 15 + 2] := MZ + 0.5;
+      FSdfUnitData[Cnt * 15 + 3] := 0;              // heading unused
+      FSdfUnitData[Cnt * 15 + 4] := 32.0 + S;      // bit5 silo, bit0 enemy
+      FSdfUnitData[Cnt * 15 + 5] := 0;
+      FSdfUnitData[Cnt * 15 + 6] := 0;
+      FSdfUnitData[Cnt * 15 + 7] := 0;
+      FSdfUnitData[Cnt * 15 + 8] := 0;
+      FSdfUnitData[Cnt * 15 + 9] := 0;
+      FSdfUnitData[Cnt * 15 + 10] := 0;
+      FSdfUnitData[Cnt * 15 + 11] := 0;
+      FSdfUnitData[Cnt * 15 + 12] := 0;             // silos sit level
+      FSdfUnitData[Cnt * 15 + 13] := 0;
+      FSdfUnitData[Cnt * 15 + 14] := 1.0;           // silos render undamaged
       Inc(Cnt);
     end;
   end;
@@ -6784,6 +7352,55 @@ begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FTreeBuf);
     glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * TREE_FLOATS * 4),
       @FTreeData[0], GL_DYNAMIC_COPY);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+  end;
+end;
+
+{ Fills the projectile trail SSBO (binding 15) with the ACTIVE projectiles
+  of the game layer: position, velocity, kind + team (0 mortar, 1 rocket,
+  2 shell, +8 while enemy), flight age and the mortar payload id. Enemy
+  shots hidden by the fog of war are skipped so no tracer betrays an
+  unseen attacker. SRC_RENDER shades the soft volumetric glow trail from
+  these records (hot core + fiery halo along the recent flight path). }
+procedure TSkiaCatlingCommando3D.UploadProjTrails;
+var
+  I, Cnt: Integer;
+  P: TSbxProjectile;
+  KindVal: Single;
+begin
+  Cnt := 0;
+  for I := 0 to FGame.ProjCount - 1 do
+  begin
+    if Cnt >= MAX_PROJ_TRAILS then
+      Break;
+    P := FGame.Projs[I];
+    if P.Enemy and EnemyProjHiddenByFog(P) then
+      Continue;
+    case P.Kind of
+      pkMortar: KindVal := 0.0;
+      pkRocket: KindVal := 1.0;
+    else
+      KindVal := 2.0;   // tank shell (pkShell / pkEnemyShell)
+    end;
+    if P.Enemy then
+      KindVal := KindVal + 8.0;
+    FProjTrailData[Cnt * PROJ_TRAIL_FLOATS] := P.X;
+    FProjTrailData[Cnt * PROJ_TRAIL_FLOATS + 1] := P.Y;
+    FProjTrailData[Cnt * PROJ_TRAIL_FLOATS + 2] := P.Z;
+    FProjTrailData[Cnt * PROJ_TRAIL_FLOATS + 3] := P.VX;
+    FProjTrailData[Cnt * PROJ_TRAIL_FLOATS + 4] := P.VY;
+    FProjTrailData[Cnt * PROJ_TRAIL_FLOATS + 5] := P.VZ;
+    FProjTrailData[Cnt * PROJ_TRAIL_FLOATS + 6] := KindVal;
+    FProjTrailData[Cnt * PROJ_TRAIL_FLOATS + 7] := P.Age;
+    Inc(Cnt);
+  end;
+  FProjTrailCount := Cnt;
+  glUniform1i(FLocR_ProjCount, Cnt);
+  if Cnt > 0 then
+  begin
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, FProjTrailBuf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * PROJ_TRAIL_FLOATS * 4),
+      @FProjTrailData[0], GL_DYNAMIC_COPY);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
@@ -6973,12 +7590,12 @@ end;
 
 { Builds the unified per-tick control input of the directly controlled unit
   from the held keys and the pending fire/dig flags. The mouse-side intents
-  (LMB fire, RMB dig, TurretYaw from the pick) are fed through the pending
-  flags below and merged in here. }
+  (LMB fire, RMB / E / G dig, the aim point from the pick) are fed through
+  the pending flags below and merged in here. }
 function TSkiaCatlingCommando3D.ControlInputFromKeys: TSbxControlInput;
 var
   U: TSbxUnit;
-  FX, FZ: Single;
+  FX, FZ, FY: Single;
 begin
   FillChar(Result, SizeOf(Result), 0);
   U := FGame.ControlledUnit;
@@ -7010,7 +7627,8 @@ begin
       Result.Special := FKeys[vkQ] or FKeys[vkV];
       Result.Up := False;
       Result.Down := False;
-      Result.Dig := FPendingControlDig or FKeys[vkE];
+      { Dig = RMB, E or G - three aliases of the same 1:1 shovel input. }
+      Result.Dig := FPendingControlDig or FKeys[vkE] or FKeys[vkG];
     end
     else
     begin
@@ -7023,25 +7641,36 @@ begin
   finally
     FParamLock.Release;
   end;
-  { Tank: the turret follows the mouse pick - the 3D pick point converted
-    into an absolute yaw around the hull. Catlings dig towards the pick,
-    helis keep WASD only. }
-  if (U.Kind = sukTank) and (FPickMode > 0) then
+  { Aim point of the direct mode from the current 3D mouse pick: the tank
+    converts it into its absolute turret yaw, and the catling / heli fire
+    their laser beam and shells straight at the picked voxel / ground
+    point (the aim Y follows the pick: the hit voxel height, or the
+    terrain top of the ground column). }
+  if FPickMode = 1 then
   begin
-    if FPickMode = 1 then
-    begin
-      FX := FPickX + 0.5;
-      FZ := FPickZ + 0.5;
-    end
-    else
-    begin
-      FX := FPickGX + 0.5;
-      FZ := FPickGZ + 0.5;
-    end;
-    Result.TurretYaw := ArcTan2(FZ - U.CZ, FX - U.CX);
+    FX := FPickX + 0.5;
+    FZ := FPickZ + 0.5;
+    FY := FPickY + 0.5;
+    Result.AimValid := True;
+  end
+  else if FPickMode = 2 then
+  begin
+    FX := FPickGX + 0.5;
+    FZ := FPickGZ + 0.5;
+    FY := FGame.TerrainY(FPickGX, FPickGZ) + 0.5;
+    Result.AimValid := True;
   end
   else
-    Result.TurretYaw := U.TurretYaw;
+  begin
+    FX := U.CX + Cos(U.Angle) * 10.0;
+    FZ := U.CZ + Sin(U.Angle) * 10.0;
+    FY := U.PosY;
+    Result.AimValid := False;
+  end;
+  Result.AimX := FX;
+  Result.AimY := FY;
+  Result.AimZ := FZ;
+  Result.TurretYaw := ArcTan2(FZ - U.CZ, FX - U.CX);
 end;
 
 { First-person cockpit camera of the helicopter (Heli mode only). }
@@ -7603,7 +8232,7 @@ begin
   Paint.Color := $FFE6ECF5;
   case U.Kind of
     sukSoldier:
-      Txt := 'Catling: WASD walk, LMB laser, RMB/E dig, V freak-out';
+      Txt := 'Catling: WASD walk, LMB laser, RMB/E/G dig, V freak-out';
     sukTank:
       Txt := 'Tank: WASD drive, mouse turret, LMB cannon';
   else
@@ -7624,11 +8253,8 @@ var
   I, SelCount: Integer;
   U, T: TSbxUnit;
   P: TSbxProjectile;
-  { projectile tracer trail }
-  K, SegN, Alpha: Integer;
+  { leading dot colour of a projectile (the glow trail lives in SRC_RENDER) }
   CoreCol: TAlphaColor;
-  SegL, VL, Grav, SX, SY, SZ: Single;
-  PrevPt: TPointF;
   W3, W3E: TVec3;
   Pt, Pt2, SelStart, SelEnd: TPointF;
   SelRect: TRectF;
@@ -7687,6 +8313,11 @@ begin
   end;
 
   // ---- projectile tracers (all modes) --------------------------------------
+  // The visible flight ribbon is the SOFT VOLUMETRIC GLOW TRAIL SRC_RENDER
+  // composites from the trail SSBO (binding 15: position, velocity, kind,
+  // age). This 2D pass keeps only the compact leading dot at the exact
+  // projectile position, so mortar / rocket / shell shots stay precisely
+  // readable on the field without jagged polyline segments.
   for I := 0 to FGame.ProjCount - 1 do
   begin
     P := FGame.Projs[I];
@@ -7696,7 +8327,7 @@ begin
     Pt := WorldToView(VoxelToWorld(Trunc(P.X), Trunc(P.Y), Trunc(P.Z)));
     if (Pt.X < 0) or (Pt.Y < 0) then
       Continue;
-    { core + trail colour follow the payload of the shot: warm orange for
+    { leading dot colour follows the payload of the shot: warm orange for
       blast, sand for sand charges, blue for water, dark amber for oil,
       ember for lava, toxic green for nitro }
     case P.Payload of
@@ -7714,45 +8345,7 @@ begin
       CoreCol := $FFFF5040
     else if (P.Kind = pkShell) and (not P.Enemy) then
       CoreCol := $FF50FFE0;
-    { trail: a short strip of segments along the flight path; mortar arcs
-      carry the long readable ribbon, tank shells the compact fading streak }
-    if P.Kind = pkMortar then
-      SegN := 7
-    else if P.Kind = pkShell then
-      SegN := 4
-    else
-      SegN := 5;
-    case P.Kind of
-      pkRocket: Grav := 18.0;
-      pkShell: Grav := 6.0;
-    else
-      Grav := 30.0;
-    end;
-    VL := Sqrt(Sqr(P.VX) + Sqr(P.VY) + Sqr(P.VZ));
-    if VL > 0.01 then
-    begin
-      SegL := 0.06;   // seconds of flight per trail segment
-      Paint.Style := TSkPaintStyle.Stroke;
-      { chain the segments: every piece connects its own back-projected
-        flight point with the next newer one, fading and thinning outwards }
-      PrevPt := Pt;
-      for K := 1 to SegN - 1 do
-      begin
-        SX := P.X - P.VX * SegL * K;
-        SY := P.Y - P.VY * SegL * K + 0.5 * Grav * Sqr(SegL * K);
-        SZ := P.Z - P.VZ * SegL * K;
-        Pt2 := WorldToView(VoxelToWorld(Trunc(SX), Trunc(SY), Trunc(SZ)));
-        if (Pt2.X >= 0) and (Pt2.Y >= 0) then
-        begin
-          Alpha := 255 - K * (220 div Max(1, SegN));
-          Paint.StrokeWidth := 3.4 - 2.6 * K / Max(1, SegN);
-          Paint.Color := TAlphaColor((Alpha shl 24) or (CoreCol and $FFFFFF));
-          ACanvas.DrawLine(Pt2, PrevPt, Paint);
-          PrevPt := Pt2;
-        end;
-      end;
-      Paint.Style := TSkPaintStyle.Fill;
-    end;
+    Paint.Style := TSkPaintStyle.Fill;
     Paint.Color := CoreCol;
     ACanvas.DrawCircle(Pt, 2.2, Paint);
   end;
@@ -7888,33 +8481,17 @@ begin
     // live box select: mark everything inside the rubber band
     if Selecting and (not U.IsEnemy) then
       U.Selected := SelRect.Contains(Pt);
-    // selection ring
+    { The selected units are counted here for the status line; their visual
+      marker is the flat ground-hugging ring SRC_RENDER draws from the
+      selection flag of the SDF unit record - selection markers and unit
+      HP live on the ground plane / in the sidebar (selected player HP
+      shows in the stack of DrawHUD), never as floating 2D overlays. }
     if U.Selected then
-    begin
       Inc(SelCount);
-      Paint.Style := TSkPaintStyle.Stroke;
-      Paint.StrokeWidth := 1.6;
-      Paint.Color := $FF00FF00;
-      ACanvas.DrawCircle(Pt, 11, Paint);
-      Paint.Style := TSkPaintStyle.Fill;
-    end;
-    // health bar = live voxels / voxels at spawn
-    { Enemy health bars and BURIED tags outside active sight stay hidden
-      while the fog of war is on (the SDF renderer hides the same units). }
+    { BURIED status tag over a stuck tank - the player sees immediately why
+      it does not drive and that catlings must dig it out. }
     if (not U.IsEnemy) or (not EnemyHiddenByFog(U)) then
     begin
-      Paint.Color := $C0101418;
-      ACanvas.DrawRect(RectF(Pt.X - 8, Pt.Y - 7, Pt.X + 8, Pt.Y - 4), Paint);
-      if U.Total > 0 then
-      begin
-        if U.IsEnemy then
-          Paint.Color := $FFFF5040
-        else
-          Paint.Color := $FF3CD96A;
-        ACanvas.DrawRect(RectF(Pt.X - 8, Pt.Y - 7, Pt.X - 8 + 16 * (U.Alive / U.Total), Pt.Y - 4), Paint);
-      end;
-      { BURIED status tag over a stuck tank - the player sees immediately why
-        it does not drive and that catlings must dig it out. }
       if U.Buried then
       begin
         Paint.Color := $FFE8B050;
