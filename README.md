@@ -7,7 +7,7 @@ A 3D falling-sand sandbox and real-time strategy game built with Delphi (FMX), S
             
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LaMitaOne/Skia-GPU-CatlingCommando)    
 
-<img height="500" alt="Unbenannt" src="https://github.com/user-attachments/assets/b2661cc3-d98c-438b-a290-50afa3124a8d" />
+<img height="400" alt="Unbenannt" src="https://github.com/user-attachments/assets/b2661cc3-d98c-438b-a290-50afa3124a8d" />
      
 
 Sample Videos:  
@@ -23,7 +23,8 @@ v0.4: https://youtu.be/YC0kA5TJYKI
 * **Scalable world sizes**: 16 presets from `96x48x96` up to `2048x48x2048`—including tall cubic compact worlds (`96x96x96` and `128x128x128`)—with bottom-up `FGridY`-anchored terrain heights and a transparent, material-colored minimap.
 * **Level progression & sandbox mode**: Clearing all enemy ground units, helicopters, and structures triggers a `VICTORY` banner and advances to a fresh seeded arena; **Only Build** turns off enemy AI, spawns, and incoming fire so you can experiment freely.
 
-<img height="300" alt="1" src="https://github.com/user-attachments/assets/31119409-ef60-4ee8-b413-42f2464ad4bf" />
+<img height="300" alt="Wallpaper" src="https://github.com/user-attachments/assets/2ab00b3c-430d-423b-ab35-1633903c926e" />
+
 
 ### Units & Direct Control
 * **Shared RTS roster**: Select, box-select, move, and attack with **Catlings**, **Tanks**, and **Helicopters** from one list, spawn more anytime with **Catling +**, **Tank +**, and **Heli +**, and fight enemy forces that include patrolling and reinforcing helicopters with 3D separation.
@@ -45,6 +46,9 @@ v0.4: https://youtu.be/YC0kA5TJYKI
 * **Sound effects & ambience**: Randomized explosion and payload-specific mortar impact sounds (`sfx\impact\`), looping unit movement sounds (`sfx\move\`) that stop on arrival or destruction, optional `rain.wav` and `farm.wav` ambience loops (`sfx\ambience\`), and match outcome cues (`sfx\menu\`).
 * **Selectable render styles**: Switch live between **Voxel** (crisp edges with rock strata on steep cliffs and softer neighborhood normals on natural ground), **Brick** (top-face studs and subtle plastic specular), and **Toon** (three-band cel shading with ink outlines).
 * **Ground feedback & tabbed sidebar**: Flat ground selection rings tinted by unit health (green to amber to red), hull wear and cracks, fading track marks and dust puffs, a compact semi-transparent HP stack for selected player units opposite the dockable sidebar, and **Play** / **Settings** tabs whose options persist across resets and new seeds (with the info/FPS overlay toggleable in **Settings**).
+
+<img height="300" alt="1" src="https://github.com/user-attachments/assets/31119409-ef60-4ee8-b413-42f2464ad4bf" />
+
 
 ## Controls
 
