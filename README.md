@@ -75,7 +75,7 @@ MIT
 
 **latest Updates:**  
 
-## v0.75
+## v0.7
 
 <img width="273" height="206" alt="Unbenannt" src="https://github.com/user-attachments/assets/e759f695-8795-4d3f-8c9f-681554ccde73" />
 
