@@ -1,4 +1,4 @@
-# Skia GPU Catling Command v0.65
+# Skia GPU Catling Command v0.7
 
 <img height="250" alt="CatlingCommand_Icon" src="https://github.com/user-attachments/assets/a1ac82a8-1318-4f69-b340-e91df3c2b3e8" />
 
@@ -73,7 +73,41 @@ Open the included project files in Delphi (Win64, FMX with Skia4Delphi) or launc
 MIT
 
 
-latest Updates:  
+**latest Updates:**  
+
+## v0.75
+
+<img width="273" height="206" alt="Unbenannt" src="https://github.com/user-attachments/assets/e759f695-8795-4d3f-8c9f-681554ccde73" />
+
+## New Features & Gameplay
+- **OpenRA Map Import (`uOpenRAMapLoader.pas`, `uSkiaCatlingCommandoGame.pas`, `uSkiaCatlingCommando3D.pas`):**
+  - Hardened `map.yaml` indentation parsing (spaces and tabs) and clamped `Bounds` cleanly inside map dimensions.
+  - Mapped `TOpenRAMapData` onto the active voxel grid (`DESERT`, `TEMPERAT`, `SNOW` / `WINTER`), converting water, clear ground, road lanes, and raised cliff plateaus.
+  - Placed actors relative to map bounds (`mpspawn` base/silo sites, destructible voxel trees on flat dry ground, low `mtWall` fences, and `mtNitro` / `mtOil` barrel clusters).
+  - Added `'Load OpenRA Map'` cycling button in the HUD toolbar and `'Download OpenRA'` (`https://openra.net`) in Settings.
+- **3x3 Sloped Tunnels & Floor Navigation (`uSkiaCatlingCommandoGame.pas`):**
+  - Replaced self-blocking wall/spoil writes in `TryCatlingDigStep` and `TryCatlingTunnelStep` with a clean `3x3` sloped bore carved strictly via `FDugCells` (`TargetDepth = 5.0` voxels, smooth entry/exit ramps).
+  - Added `FloorAt(X, Z, RefY)` so Catlings and Tanks stay on the carved tunnel floor beneath intact overhead roofs instead of popping up to the surface.
+  - Updated crater rescue towing so freed friendly Tanks are pulled smoothly onto open dry ground while relaxing `Pitch`, `Roll`, and heading back to level.
+- **Context-Sensitive Bottom-Center Unit Command Bar (`uSkiaCatlingCommando3D.pas`, `uSkiaCatlingCommandoGame.pas`):**
+  - Added a semi-transparent dark rounded command strip centered inside the usable 3D viewport (never overlapping the sidebar), shown only while friendly units (`Side = 0`) are selected.
+  - Dynamically populates shared actions (`Move`, `Stop`, `Control`, `Clear`) plus unit-specific controls (`Dig`, `Tunnel`, `Acid` for Catlings; `Mortar`, `Hold` for Tanks; `Attack`, `Hover` for Helis).
+- **Catling Zoomies & Combat Tuning (`uSkiaCatlingCommandoGame.pas`):**
+  - Added Catling Zoomies bursts with faster movement and tail wagging.
+  - Toned down combat acid hairball frequency and splash impact.
+
+## Visuals, Models & Shaders
+- **`.glb` Catlings & Ratlings (`models\toon_cat_free.glb`, `models\Rat.glb`):**
+  - Switched loader to `TMeshParticlePoint` from the `models\` directory, removed debug `mesh_names.txt` dumping, and aligned upright orientation separately for Catlings (`ASide = 0`) and Ratlings (`ASide = 1`).
+  - Replaced thin white point dots with solid shaded splats, per-unit coat colours (ginger, brown, slate grey, warm cream), tabby stripes, and front eyes.
+  - Added procedural leg stride, subtle body bob, and speed-scaled tail wag without skeletal rigs.
+  - Replaced the floating back HP bar with a diegetic glowing tail HP gauge driven directly by `hpRamp(hpf)`.
+- **Scene Depth Occlusion (`uSkiaCatlingCommando3DShaders.pas`):**
+  - Stored raymarched scene depth (`min` of voxel terrain and SDF hits) so `.glb` unit splats occlude behind tanks, helis, silos, trees, and blocks.
+- **Silo & Heli Fixes (`uSkiaCatlingCommando3DShaders.pas`):**
+  - Fixed `evalSiloSDF` ring/bevel overlaps and corrected `UNIT_SCALE` distance scaling so the Silo stays intact across oblique and overhead camera angles without hiding Tanks or Helis.
+  - Repositioned the Heli tail rotor to the side of the vertical tail fin spinning in the vertical `XY` plane.
+
 
 ## v0.65
 
