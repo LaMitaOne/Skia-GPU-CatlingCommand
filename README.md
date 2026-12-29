@@ -212,7 +212,7 @@ Includes:
 - **[TinySoundFont for Delphi](https://github.com/LaMitaOne/TinySoundFont4Delphi)**     
 - **[Yutani.Audio out of Yutani Engine repo](https://github.com/LaMitaOne/Yutani-Building-better-worlds)**     
 - **[OpenRA-Map-Loader](https://github.com/LaMitaOne/OpenRA-Map-Loader)**
-
+- **[Yutani-Skia-Holographic-Splash](https://github.com/LaMitaOne/Yutani-Skia-Holographic-Splash)**     
 
 ----
 
