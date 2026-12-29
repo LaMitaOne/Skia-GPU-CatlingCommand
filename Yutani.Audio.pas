@@ -48,7 +48,8 @@ type
     // Direct live play (bypasses queue, instant trigger)
     procedure PlayLiveNote(MidiNote: Integer; Velocity: Single = 1.0);
     // --- MiniAudio Convenience Methods ---
-    procedure PlaySoundEffect(const FilePath: string; Volume: Single = 1.0);
+    procedure PlaySoundEffect(const FilePath: string; Volume: Single = 1.0;
+      Pan: Single = 0.0);
     procedure SetSFXVolume(Volume: Single);
     procedure SetSFXPitch(Pitch: Single);
     procedure SetTSFPitch(Pitch: Single);
@@ -56,7 +57,8 @@ type
     procedure SetMasterVolume(Volume: Single);
     function GetMAEngine: ma_engine;
     procedure SetLoopSound(var Handle: Pointer; Active: Boolean;
-      const FilePath: string; Volume: Single = 1.0);
+      const FilePath: string; Volume: Single = 1.0; Pan: Single = 0.0);
+
     procedure FreeLoopSound(var Handle: Pointer);
   end;
 
@@ -334,16 +336,21 @@ end;
 // MINIAUDIO CONVENIENCE METHODS
 // =============================================================================
 
-procedure TYutaniAudioEngine.PlaySoundEffect(const FilePath: string; Volume: Single = 1.0);
+procedure TYutaniAudioEngine.PlaySoundEffect(const FilePath: string;
+  Volume: Single = 1.0; Pan: Single = 0.0);
 begin
   if not FMAInitialized then
     Exit;
-  // Set volume for the SFX bus right before playing
+  // Set volume and stereo pan for the SFX bus right before playing
   if FSFXGroup <> nil then
+  begin
     ma_sound_group_set_volume(FSFXGroup, Volume);
+    ma_sound_group_set_pan(FSFXGroup, Pan);
+  end;
   // Play sound routed into the SFX group
   ma_engine_play_sound(FMAEngine, PAnsiChar(AnsiString(FilePath)), FSFXGroup);
 end;
+
 
 procedure TYutaniAudioEngine.SetSFXVolume(Volume: Single);
 begin
@@ -398,14 +405,13 @@ begin
 end;
 
 procedure TYutaniAudioEngine.SetLoopSound(var Handle: Pointer; Active: Boolean;
-  const FilePath: string; Volume: Single = 1.0);
+  const FilePath: string; Volume: Single = 1.0; Pan: Single = 0.0);
 var
   Snd: ma_sound;
   Utf8Path: UTF8String;
 begin
   if (not FMAInitialized) or (FMAEngine = nil) then
     Exit;
-
   Snd := ma_sound(Handle);
   if (not Active) or (FilePath = '') then
   begin
@@ -413,7 +419,6 @@ begin
       ma_sound_stop(Snd);
     Exit;
   end;
-
   if Snd = nil then
   begin
     GetMem(Snd, 4096);
@@ -430,11 +435,13 @@ begin
     ma_sound_set_looping(Snd, 1);
     Handle := Snd;
   end;
-
+  // Apply distance gain and stereo pan for the active loop sound
   ma_sound_set_volume(Snd, Volume);
+  ma_sound_set_pan(Snd, Pan);
   if ma_sound_is_playing(Snd) = 0 then
     ma_sound_start(Snd);
 end;
+
 
 
 procedure TYutaniAudioEngine.FreeLoopSound(var Handle: Pointer);

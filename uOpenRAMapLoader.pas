@@ -266,6 +266,26 @@ begin
 
   Data.MapW := W;
   Data.MapH := H;
+  { Clamp the playable Bounds rectangle into the real map dimensions: the
+    yaml rectangle may start at a negative offset or extend past the edges,
+    so every edge is clamped before anything samples tiles out of it. A
+    non-positive size after clamping falls back to the full map. }
+  if Data.BoundsX < 0 then
+    Data.BoundsX := 0;
+  if Data.BoundsX > Integer(W) - 1 then
+    Data.BoundsX := Integer(W) - 1;
+  if Data.BoundsY < 0 then
+    Data.BoundsY := 0;
+  if Data.BoundsY > Integer(H) - 1 then
+    Data.BoundsY := Integer(H) - 1;
+  if Data.BoundsW < 0 then
+    Data.BoundsW := 0;
+  if Data.BoundsW > Integer(W) - Data.BoundsX then
+    Data.BoundsW := Integer(W) - Data.BoundsX;
+  if Data.BoundsH < 0 then
+    Data.BoundsH := 0;
+  if Data.BoundsH > Integer(H) - Data.BoundsY then
+    Data.BoundsH := Integer(H) - Data.BoundsY;
   if (Data.BoundsW <= 0) or (Data.BoundsH <= 0) then
   begin
     Data.BoundsX := 0;

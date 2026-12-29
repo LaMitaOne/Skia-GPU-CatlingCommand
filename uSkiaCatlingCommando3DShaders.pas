@@ -1,5 +1,5 @@
 {*******************************************************************************
-  uSkiaCatlingCommando3DShaders v0.65 (GLSL 4.30 compute shader sources)
+  uSkiaCatlingCommando3DShaders v0.7 (GLSL 4.30 compute shader sources)
 ********************************************************************************
   Pure GLSL source provider for TSkiaCatlingCommando3D
   (uSkiaCatlingCommando3D.pas). Every shader is returned by a function
@@ -18,6 +18,11 @@
     6. SRC_HEIGHTMAP  topmost solid Y + surface material + water bed Y per column.
     7. SRC_OCCUPANCY  coarse 8x8x8 block occupancy.
     8. SRC_RENDER     per-pixel 3D DDA raymarcher + SDF units + FX.
+    9. SRC_MODELS     point-splat pass of the optional local .glb soldier
+                      models (cat / rat), depth-tested against the voxel
+                      terrain through the heightmap image.
+   10. SRC_SHADOWS    grounded contact shadows beneath the living units,
+                      height-scaled and offset against the sun direction.
 
   NVIDIA GLSL compatibility:
     - No variable is named "packed" (reserved layout-qualifier keyword).
@@ -45,6 +50,18 @@ function SRC_PHYSICS: AnsiString;
 
 // Per-pixel 3D DDA raymarcher + mouse pick.
 function SRC_RENDER: AnsiString;
+
+// Point-splat pass of the optional local .glb soldier models: one thread
+// per model point / HP-strip segment, projected onto the render camera,
+// occluded by the voxel terrain through the heightmap image and blended
+// into the final image SRC_RENDER wrote.
+function SRC_MODELS: AnsiString;
+
+// Grounded contact shadows: one thread per living unit record, drawing a
+// soft dark ellipse onto the terrain surface under the unit (height-scaled
+// alpha and radius, offset against the sun direction, occlusion-checked
+// against the heightmap so tunnelled units never betray themselves).
+function SRC_SHADOWS: AnsiString;
 
 // One thread per (x,z) column: writes the topmost solid voxel (excluding
 // gases + unit armor) into an R8UI height texture, and the surface material
@@ -190,6 +207,15 @@ begin
   Result := Result + '  if (m == MAT_OIL) return 8u;'#10;
   Result := Result + '  if (m == MAT_PLANT) return 1u;'#10;
   Result := Result + '  return 0u;'#10;
+  Result := Result + '}'#10;
+  Result := Result + ''#10;
+  Result := Result + '// Burn life a flammable cell receives when it ignites. OIL pools'#10;
+  Result := Result + '// keep a visibly longer flame (28 + rnd % 14 ticks) than wood or'#10;
+  Result := Result + '// foliage, so a burning slick reads as a lasting pool fire instead'#10;
+  Result := Result + '// of flickering out within a few ticks.'#10;
+  Result := Result + 'uint burnLifeOf(uint m, uint rnd) {'#10;
+  Result := Result + '  if (m == MAT_OIL) return 28u + (rnd % 14u);'#10;
+  Result := Result + '  return 14u + flammableOf(m) * 3u + (rnd % 8u);'#10;
   Result := Result + '}'#10;
   Result := Result + ''#10;
   Result := Result + '// Structural HP of solids against blasts (2D reference values).'#10;
@@ -882,19 +908,21 @@ begin
   Result := Result + '  return (m == MAT_ARMOR_P || m == MAT_ARMOR_E);'#10;
   Result := Result + '}'#10;
   Result := Result + ''#10;
-  Result := Result + '// FALLING PLANTS: a plant cell holds while solid ground or a cardinal'#10;
-  Result := Result + '// plant / wood neighbour that itself stands on solid ground carries it.'#10;
-  Result := Result + '// A canopy above a destroyed trunk loses every anchor and drops.'#10;
+  Result := Result + '// FALLING PLANTS: a plant cell holds only while a CONTINUOUS solid'#10;
+  Result := Result + '// column reaches real ground below it. The trace walks down one'#10;
+  Result := Result + '// cell at a time (up to 10): MAT_PLANT / MAT_WOOD cells carry it'#10;
+  Result := Result + '// on, MAT_SOIL / MAT_SAND / MAT_WALL / MAT_ICE terminate it as'#10;
+  Result := Result + '// ground, and ANYTHING ELSE - air, gases, liquids, loose powders -'#10;
+  Result := Result + '// breaks it at once. A trace never skips across an air gap, so a'#10;
+  Result := Result + '// severed leaf cluster can never hold itself floating in mid-air:'#10;
+  Result := Result + '// every freed treetop drops the moment its support is gone.'#10;
   Result := Result + 'bool plantHeld(ivec3 p) {'#10;
-  Result := Result + '  ivec3 bp = p + ivec3(0, -1, 0);'#10;
-  Result := Result + '  if (inBounds(bp) && isSolidMat(voxMat(vx[voxIndex(bp)]))) return true;'#10;
-  Result := Result + '  for (int k = 0; k < 4; k++) {'#10;
-  Result := Result + '    ivec3 q = p + CARD4[k];'#10;
-  Result := Result + '    if (!inBounds(q)) continue;'#10;
-  Result := Result + '    uint qm = voxMat(vx[voxIndex(q)]);'#10;
-  Result := Result + '    if (qm != MAT_PLANT && qm != MAT_WOOD) continue;'#10;
-  Result := Result + '    ivec3 qb = q + ivec3(0, -1, 0);'#10;
-  Result := Result + '    if (inBounds(qb) && isSolidMat(voxMat(vx[voxIndex(qb)]))) return true;'#10;
+  Result := Result + '  for (int k = 1; k <= 10; k++) {'#10;
+  Result := Result + '    ivec3 bp = p + ivec3(0, -k, 0);'#10;
+  Result := Result + '    if (!inBounds(bp)) break;'#10;
+  Result := Result + '    uint m = voxMat(vx[voxIndex(bp)]);'#10;
+  Result := Result + '    if (m == MAT_SOIL || m == MAT_SAND || m == MAT_WALL || m == MAT_ICE) return true;'#10;
+  Result := Result + '    if (m != MAT_PLANT && m != MAT_WOOD) return false;'#10;
   Result := Result + '  }'#10;
   Result := Result + '  return false;'#10;
   Result := Result + '}'#10;
@@ -1306,13 +1334,35 @@ begin
   Result := Result + '    // patch, the fire never sweeps across the whole map'#10;
   Result := Result + '    bool slowGrass = (mat == MAT_PLANT)'#10;
   Result := Result + '      && rnd01(rnd ^ 0x5EEDu) >= 0.08;'#10;
-  Result := Result + '    if (anyNeighborIs(p, MAT_FIRE) && !slowGrass)'#10;
-  Result := Result + '      return packVox(MAT_FIRE, 14u + flammableOf(mat) * 3u + (rnd % 8u), 0u, 0u, 0u);'#10;
+  Result := Result + '    // OIL pools ignite from a WIDER flame neighbourhood: besides the'#10;
+  Result := Result + '    // 6 face neighbours they also catch from the 4 horizontal'#10;
+  Result := Result + '    // diagonals and the cell directly above, so flames rising over'#10;
+  Result := Result + '    // a slick and fires lapping at its edge set the surface alight'#10;
+  Result := Result + '    // reliably across XZ.'#10;
+  Result := Result + '    bool fireNear = anyNeighborIs(p, MAT_FIRE);'#10;
+  Result := Result + '    if (mat == MAT_OIL && !fireNear) {'#10;
+  Result := Result + '      fireNear = matAt(p + ivec3(1, 0, 1)) == MAT_FIRE'#10;
+  Result := Result + '             || matAt(p + ivec3(-1, 0, 1)) == MAT_FIRE'#10;
+  Result := Result + '             || matAt(p + ivec3(1, 0, -1)) == MAT_FIRE'#10;
+  Result := Result + '             || matAt(p + ivec3(-1, 0, -1)) == MAT_FIRE'#10;
+  Result := Result + '             || matAt(p + ivec3(0, 1, 0)) == MAT_FIRE;'#10;
+  Result := Result + '    }'#10;
+  Result := Result + '    if (fireNear && !slowGrass)'#10;
+  Result := Result + '      return packVox(MAT_FIRE, burnLifeOf(mat, rnd), 0u, 0u, 0u);'#10;
   Result := Result + '    // Lava ignition is rare (3%): a burning lava front still sets wooden'#10;
   Result := Result + '    // structures on fire eventually, but single lava voxels do not'#10;
-  Result := Result + '    // torch everything they touch.'#10;
-  Result := Result + '    if (anyNeighborIs(p, MAT_LAVA) && rnd01(rnd ^ 0xBEEFu) < 0.03)'#10;
-  Result := Result + '      return packVox(MAT_FIRE, 14u + flammableOf(mat) * 3u + (rnd % 8u), 0u, 0u, 0u);'#10;
+  Result := Result + '    // torch everything they touch. Oil checks the same widened'#10;
+  Result := Result + '    // neighbourhood for lava contacts.'#10;
+  Result := Result + '    bool lavaNear = anyNeighborIs(p, MAT_LAVA);'#10;
+  Result := Result + '    if (mat == MAT_OIL && !lavaNear) {'#10;
+  Result := Result + '      lavaNear = matAt(p + ivec3(1, 0, 1)) == MAT_LAVA'#10;
+  Result := Result + '             || matAt(p + ivec3(-1, 0, 1)) == MAT_LAVA'#10;
+  Result := Result + '             || matAt(p + ivec3(1, 0, -1)) == MAT_LAVA'#10;
+  Result := Result + '             || matAt(p + ivec3(-1, 0, -1)) == MAT_LAVA'#10;
+  Result := Result + '             || matAt(p + ivec3(0, 1, 0)) == MAT_LAVA;'#10;
+  Result := Result + '    }'#10;
+  Result := Result + '    if (lavaNear && rnd01(rnd ^ 0xBEEFu) < 0.03)'#10;
+  Result := Result + '      return packVox(MAT_FIRE, burnLifeOf(mat, rnd), 0u, 0u, 0u);'#10;
   Result := Result + '    return cur;'#10;
   Result := Result + '  }'#10;
   Result := Result + ''#10;
@@ -1682,7 +1732,19 @@ begin
   Result := Result + '  // patchy, cirrus thin streaks near the very top of the field'#10;
   Result := Result + '  float lo = (deck == 0) ? 0.52 : ((deck == 1) ? 0.50 : 0.58);'#10;
   Result := Result + '  float hi = (deck == 0) ? 0.72 : ((deck == 1) ? 0.76 : 0.88);'#10;
-  Result := Result + '  return smoothstep(lo, hi, n);'#10;
+  Result := Result + '  // Clear sky thins the decks: rain (uWeather == 1) and snow'#10;
+  Result := Result + '  // (uWeather == 2) keep the full overcast coverage, clear weather'#10;
+  Result := Result + '  // (uWeather == 0) raises the threshold band and multiplies the'#10;
+  Result := Result + '  // returned coverage by ~0.28, so only a few light clouds drift'#10;
+  Result := Result + '  // across a clear sky (the shadow / ground-dim paths sample the'#10;
+  Result := Result + '  // same field and calm down with it).'#10;
+  Result := Result + '  float covK = 1.0;'#10;
+  Result := Result + '  if (uWeather == 0) {'#10;
+  Result := Result + '    lo += 0.10;'#10;
+  Result := Result + '    hi += 0.14;'#10;
+  Result := Result + '    covK = 0.28;'#10;
+  Result := Result + '  }'#10;
+  Result := Result + '  return smoothstep(lo, hi, n) * covK;'#10;
   Result := Result + '}'#10;
   Result := Result + '// Column coverage of the low cumulus deck alone: the ground-dim'#10;
   Result := Result + '// and fog paths sample it (it is the shadow-casting layer above'#10;
@@ -1733,9 +1795,15 @@ begin
   Result := Result + 'const float SM_HELIGLASS = 7.0;// heli canopy (specular)'#10;
   Result := Result + 'const float SM_ROTOR = 8.0;    // spinning rotor blades'#10;
   Result := Result + 'const float SM_LASER = 9.0;     // catling laser beam (emissive)'#10;
-  Result := Result + '// Recessed diegetic spine health bar of the tank rear deck:'#10;
-  Result := Result + '// the lit groove fraction glows (cyan/green -> amber/red).'#10;
-  Result := Result + 'const float SM_TANKBAR = 12.0;   // tank hull health spine bar'#10;
+  Result := Result + '// Diegetic health strips of the tank rear deck and the heli spine:'#10;
+  Result := Result + '// the lit fraction glows green -> amber -> red, the depleted'#10;
+  Result := Result + '// fraction keeps a near-black casing.'#10;
+  Result := Result + 'const float SM_TANKBAR = 12.0;   // lit fraction of a health strip'#10;
+  Result := Result + 'const float SM_TANKBAR_OFF = 13.0; // depleted backing of a health strip'#10;
+  Result := Result + '// Catling collar LED strip: the same hpFrac ramp as the strips above,'#10;
+  Result := Result + '// with a softer emissive pulse so an injured catling reads at a glance'#10;
+  Result := Result + '// in craters and tunnels.'#10;
+  Result := Result + 'const float SM_CATLED = 14.0;'#10;
   Result := Result + '// The visible silo look over the single anchor'#10;
   Result := Result + '// voxel - flat grey launch ring plus a team-glowing hatch lip.'#10;
   Result := Result + 'const float SM_SILO = 10.0;      // silo launch ring (grey metal)'#10;
@@ -1762,9 +1830,12 @@ begin
   Result := Result + '// Friendly units keep the pointed Catling ears and the upright tail;'#10;
   Result := Result + '// enemy units sculpt as Mouselings: larger rounded disc ears, a'#10;
   Result := Result + '// slightly tapered snout and a long slender trailing tail.'#10;
+  Result := Result + '// hpFrac drives the small raised collar LED strip on the upper back'#10;
+  Result := Result + '// (pack top): the lit fraction glows along the same green -> amber ->'#10;
+  Result := Result + '// red ramp as the tank spine bar, so an injured catling stays readable.'#10;
   Result := Result + 'vec2 evalCatlingSDF(vec3 p, float heading, float catState,'#10;
   Result := Result + '                 float shudder, vec3 teamCol, float moving,'#10;
-  Result := Result + '                 float isEnemyF) {'#10;
+  Result := Result + '                 float isEnemyF, float hpFrac) {'#10;
   Result := Result + '  bool isEnemy = isEnemyF >= 0.5;'#10;
   Result := Result + '  vec3 q = p; // local frame already applied by the PR wrapper'#10;
   Result := Result + '  float jit = 0.0;'#10;
@@ -1830,6 +1901,17 @@ begin
   Result := Result + '  if (dtl < d) { d = dtl; mat = SM_FUR; }'#10;
   Result := Result + '  float dp = sdRoundBox(q - vec3(-0.24, 0.44, 0.0), vec3(0.14, 0.08, 0.11), 0.025);'#10;
   Result := Result + '  if (dp < d) { d = dp; mat = SM_PACK; }'#10;
+  Result := Result + '  // DIEGETIC HP COLLAR LED: a small raised strip standing proud of the'#10;
+  Result := Result + '  // pack top on the upper back. A plain union (never a CSG slot), so it'#10;
+  Result := Result + '  // always surfaces; the lit fraction of the local z span glows along'#10;
+  Result := Result + '  // the hp ramp, the depleted fraction keeps the near-black casing.'#10;
+  Result := Result + '  vec3 qc = q - vec3(-0.24, 0.555, 0.0);'#10;
+  Result := Result + '  float dled = sdRoundBox(qc, vec3(0.085, 0.012, 0.105), 0.006);'#10;
+  Result := Result + '  if (dled < d) {'#10;
+  Result := Result + '    d = dled;'#10;
+  Result := Result + '    float litK = clamp((q.z + 0.105) / 0.21, 0.0, 1.0);'#10;
+  Result := Result + '    mat = (litK < hpFrac) ? SM_CATLED : SM_TANKBAR_OFF;'#10;
+  Result := Result + '  }'#10;
   Result := Result + '  return vec2(d, mat);'#10;
   Result := Result + '}'#10;
   Result := Result + ''#10;
@@ -1841,12 +1923,16 @@ begin
   Result := Result + '// stamped heading; the turret yaw comes from the mouse / target.'#10;
   Result := Result + '// pitch / roll (slots 12 / 13 of the unit record) tilt the hull basis'#10;
   Result := Result + '// onto the terrain slope so the tracks hug hills and ramps.'#10;
-  Result := Result + '// hpFrac (slot 14) carves a RECESSED DIEGETIC SPINE BAR along the'#10;
-  Result := Result + '// rear engine deck (q.x around -0.74, local q.z -0.34 .. +0.34):'#10;
-  Result := Result + '// a shallow inset trough returning the dedicated SM_TANKBAR'#10;
-  Result := Result + '// material id, shaded by the caller as a glowing health fill'#10;
-  Result := Result + '// (cyan/green -> amber/red) on the lit fraction and a dark casing'#10;
-  Result := Result + '// on the depleted fraction.'#10;
+  Result := Result + '// hpFrac (slot 14) drives a RAISED DIEGETIC SPINE BAR standing proud'#10;
+  Result := Result + '// BEHIND and above the rear engine deck edge (local q.x around'#10;
+  Result := Result + '// -0.86, q.z -0.44 .. +0.44): a glowing strip UNIONED with the hull'#10;
+  Result := Result + '// SDF (a CSG subtraction could never surface - max(d, -dbarS) is'#10;
+  Result := Result + '// never smaller than d). Sitting fully behind the hull rear face'#10;
+  Result := Result + '// and above the deck edge, neither the hull nor the turret'#10;
+  Result := Result + '// occludes it from rear or oblique camera angles. Pixels on the'#10;
+  Result := Result + '// LIT fraction (< hpFrac) return SM_TANKBAR (a strong green ->'#10;
+  Result := Result + '// amber -> red glow), the depleted fraction the near-black'#10;
+  Result := Result + '// SM_TANKBAR_OFF casing.'#10;
   Result := Result + 'vec2 evalTankSDFPR(vec3 p, float heading, float turretYaw,'#10;
   Result := Result + '                 float shudder, vec3 teamCol, float pitch, float roll,'#10;
   Result := Result + '                 float hpFrac) {'#10;
@@ -1893,21 +1979,19 @@ begin
   Result := Result + '  float dbar = sdCapsule(t, vec3(0.20 - recoil, 0.02, 0.0), vec3(0.85 - recoil, 0.02, 0.0), 0.055);'#10;
   Result := Result + '  if (dbar < dtu) { dtu = dbar; }'#10;
   Result := Result + '  if (dtu < d) { d = dtu; mat = SM_TANKTUR; }'#10;
-  Result := Result + '  // DIEGETIC SPINE BAR along the rear engine deck: a shallow slot'#10;
-  Result := Result + '  // carved INTO the deck by CSG subtraction (q.x around -0.74, local'#10;
-  Result := Result + '  // q.z spanning -0.34..+0.34). The thin box crosses the deck plane,'#10;
-  Result := Result + '  // so max(d, -dbarS) cuts an opening whose floor sits recessed into'#10;
-  Result := Result + '  // the hull; pixels of the groove surface carry SM_TANKBAR over the'#10;
-  Result := Result + '  // LIT fraction of the local z span (dark hull casing over the'#10;
-  Result := Result + '  // depleted fraction) - the caller tints the fill cyan/green ->'#10;
-  Result := Result + '  // amber/red from hpFrac.'#10;
-  Result := Result + '  vec3 qb = q - vec3(-0.74, 0.425, 0.0);'#10;
-  Result := Result + '  float dbarS = sdRoundBox(qb, vec3(0.055, 0.032, 0.34), 0.012);'#10;
-  Result := Result + '  float dcarve = max(d, -dbarS);'#10;
-  Result := Result + '  if (dcarve < d) {'#10;
-  Result := Result + '    d = dcarve;'#10;
-  Result := Result + '    float litK = clamp((q.z + 0.34) / 0.68, 0.0, 1.0);'#10;
-  Result := Result + '    mat = (litK < hpFrac) ? SM_TANKBAR : SM_TANKHULL;'#10;
+  Result := Result + '  // RAISED DIEGETIC SPINE BAR behind the rear engine deck edge: a'#10;
+  Result := Result + '  // glowing strip standing proud of the hull rear face (a plain union'#10;
+  Result := Result + '  // with d, so it always renders - a recessed CSG slot could never'#10;
+  Result := Result + '  // surface), spanning local q.z -0.44..+0.44. Neither the hull nor'#10;
+  Result := Result + '  // the turret occludes it from rear or oblique camera angles. The'#10;
+  Result := Result + '  // LIT fraction of the span (< hpFrac) carries SM_TANKBAR, the'#10;
+  Result := Result + '  // depleted fraction the near-black SM_TANKBAR_OFF casing.'#10;
+  Result := Result + '  vec3 qb = q - vec3(-0.86, 0.36, 0.0);'#10;
+  Result := Result + '  float dbarS = sdRoundBox(qb, vec3(0.06, 0.045, 0.44), 0.012);'#10;
+  Result := Result + '  if (dbarS < d) {'#10;
+  Result := Result + '    d = dbarS;'#10;
+  Result := Result + '    float litK = clamp((q.z + 0.44) / 0.88, 0.0, 1.0);'#10;
+  Result := Result + '    mat = (litK < hpFrac) ? SM_TANKBAR : SM_TANKBAR_OFF;'#10;
   Result := Result + '  }'#10;
   Result := Result + '  return vec2(d, mat);'#10;
   Result := Result + '}'#10;
@@ -1924,7 +2008,8 @@ begin
   Result := Result + '// rotated by the pitch / roll pair so catlings rest flush on hills.'#10;
   Result := Result + 'vec2 evalCatlingSDFPR(vec3 p, float heading, float catState,'#10;
   Result := Result + '                     float shudder, vec3 teamCol, float moving,'#10;
-  Result := Result + '                     float pitch, float roll, float isEnemyF) {'#10;
+  Result := Result + '                     float pitch, float roll, float isEnemyF,'#10;
+  Result := Result + '                     float hpFrac) {'#10;
   Result := Result + '  vec3 fwd0 = vec3(cos(heading), 0.0, sin(heading));'#10;
   Result := Result + '  vec3 right0 = vec3(-fwd0.z, 0.0, fwd0.x);'#10;
   Result := Result + '  vec3 fwd = normalize(fwd0 * cos(pitch) + vec3(0.0, -1.0, 0.0) * sin(pitch));'#10;
@@ -1932,15 +2017,16 @@ begin
   Result := Result + '  vec3 up = cross(right, fwd);'#10;
   Result := Result + '  if (up.y < 0.0) up = -up;'#10;
   Result := Result + '  vec3 q = vec3(dot(p, fwd), dot(p, up), dot(p, right));'#10;
-  Result := Result + '  return evalCatlingSDF(q, 0.0, catState, shudder, teamCol, moving, isEnemyF);'#10;
+  Result := Result + '  return evalCatlingSDF(q, 0.0, catState, shudder, teamCol, moving, isEnemyF, hpFrac);'#10;
   Result := Result + '}'#10;
   Result := Result + ''#10;
   Result := Result + '// ------------------ evalHeliSDF ------------------------------------------'#10;
   Result := Result + '// Helicopter: fuselage, glassed canopy, tail boom with fin, main and'#10;
   Result := Result + '// tail rotor spinning with uTime. Nose pitch leans into the flight.'#10;
-  Result := Result + '// dmgF (1 - hpFrac) blends the rotor blade albedo and a subtle'#10;
-  Result := Result + '// emissive tint from dark metal toward warning red as damage rises'#10;
-  Result := Result + '// (the SM_ROTOR shading of the caller applies the same mix).'#10;
+  Result := Result + '// dmgF (1 - hpFrac) drives the diegetic health signals: the rotor'#10;
+  Result := Result + '// blades carry the full green -> amber -> red health curve (the'#10;
+  Result := Result + '// SM_ROTOR shading of the caller applies it), while a spine strip'#10;
+  Result := Result + '// between canopy and rotor mast mirrors the tank rear deck bar.'#10;
   Result := Result + 'vec2 evalHeliSDF(vec3 p, float heading, float pitch, vec3 teamCol,'#10;
   Result := Result + '                float dmgF) {'#10;
   Result := Result + '  // The same heading basis as catling / tank: the nose (+X local)'#10;
@@ -1961,43 +2047,77 @@ begin
   Result := Result + '  float db = sdCapsule(q, vec3(-0.30, 0.02, 0.0), vec3(-1.05, 0.10, 0.0), 0.09);'#10;
   Result := Result + '  db = min(db, sdRoundBox(q - vec3(-1.00, 0.26, 0.0), vec3(0.04, 0.16, 0.12), 0.02));'#10;
   Result := Result + '  if (db < d) { d = db; mat = SM_HELIBODY; }'#10;
-  Result := Result + '  // main rotor: thin spun disc above the mast'#10;
+  Result := Result + '  // main rotor: the mast keeps plain fuselage metal, the two spun'#10;
+  Result := Result + '  // blades override it afterwards - the health-coloured disc never'#10;
+  Result := Result + '  // collides with a neutral mast'#10;
   Result := Result + '  float spin = uTime * 24.0;'#10;
   Result := Result + '  vec3 rp = q - vec3(0.05, 0.42, 0.0);'#10;
+  Result := Result + '  float dmast = sdCapsule(rp, vec3(0.0, -0.10, 0.0), vec3(0.0, 0.14, 0.0), 0.05);'#10;
+  Result := Result + '  if (dmast < d) { d = dmast; mat = SM_HELIBODY; }'#10;
   Result := Result + '  float drot = sdCapsule(rp, vec3(0.0, 0.0, 0.0), rotY(vec3(1.15, 0.0, 0.0), spin), 0.035);'#10;
   Result := Result + '  drot = min(drot, sdCapsule(rp, vec3(0.0, 0.0, 0.0), rotY(vec3(-1.15, 0.0, 0.0), spin), 0.035));'#10;
-  Result := Result + '  drot = min(drot, sdCapsule(rp, vec3(0.0, -0.10, 0.0), vec3(0.0, 0.14, 0.0), 0.05));'#10;
   Result := Result + '  if (drot < d) { d = drot; mat = SM_ROTOR; }'#10;
-  Result := Result + '  // tail rotor: small vertical spinner at the fin'#10;
-  Result := Result + '  vec3 trp = q - vec3(-1.02, 0.22, 0.10);'#10;
-  Result := Result + '  float dtro = sdCapsule(trp, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.28 * cos(spin * 1.5), 0.28 * sin(spin * 1.5)), 0.03);'#10;
+  Result := Result + '  // TAIL ROTOR: the hub sits slightly to the side of the vertical tail'#10;
+  Result := Result + '  // fin (z = +0.11, at the tail tip x and the fin centre height) - never'#10;
+  Result := Result + '  // centred on the rear end cap. The blades spin in the vertical XY'#10;
+  Result := Result + '  // plane around the lateral Z axis (thin along Z), carrying the same'#10;
+  Result := Result + '  // SM_ROTOR hpFrac colour curve as the main rotor blades.'#10;
+  Result := Result + '  vec3 trp = q - vec3(-1.05, 0.26, 0.11);'#10;
+  Result := Result + '  float tca = cos(spin * 1.5);'#10;
+  Result := Result + '  float tsa = sin(spin * 1.5);'#10;
+  Result := Result + '  float dtro = sdCapsule(trp, vec3(-0.28 * tca, -0.28 * tsa, 0.0),'#10;
+  Result := Result + '                               vec3(0.28 * tca, 0.28 * tsa, 0.0), 0.028);'#10;
   Result := Result + '  if (dtro < d) { d = dtro; mat = SM_ROTOR; }'#10;
   Result := Result + '  // skids'#10;
   Result := Result + '  float dsk = sdCapsule(q, vec3(0.25, -0.34, 0.22), vec3(-0.25, -0.34, 0.22), 0.04);'#10;
   Result := Result + '  dsk = min(dsk, sdCapsule(q, vec3(0.25, -0.34, -0.22), vec3(-0.25, -0.34, -0.22), 0.04));'#10;
   Result := Result + '  if (dsk < d) { d = dsk; mat = SM_HELIBODY; }'#10;
+  Result := Result + '  // DIEGETIC HP STRIP on the upper tail-boom / fuselage spine: the'#10;
+  Result := Result + '  // same SM_TANKBAR signal as the tank rear deck, driven by the'#10;
+  Result := Result + '  // health fraction (1.0 - dmgF). A thin glowing strip stands proud'#10;
+  Result := Result + '  // of the spine between the canopy rear and the rotor mast - the'#10;
+  Result := Result + '  // lit fraction (< hpFrac) glows green -> amber -> red, the'#10;
+  Result := Result + '  // depleted fraction keeps the near-black SM_TANKBAR_OFF casing,'#10;
+  Result := Result + '  // so the helicopter health reads directly in the 3D view.'#10;
+  Result := Result + '  float hpf = 1.0 - dmgF;'#10;
+  Result := Result + '  vec3 qb = q - vec3(0.05, 0.28, 0.0);'#10;
+  Result := Result + '  float dbarS = sdRoundBox(qb, vec3(0.28, 0.022, 0.055), 0.010);'#10;
+  Result := Result + '  if (dbarS < d) {'#10;
+  Result := Result + '    d = dbarS;'#10;
+  Result := Result + '    float litK = clamp((q.x + 0.33) / 0.66, 0.0, 1.0);'#10;
+  Result := Result + '    mat = (litK < hpf) ? SM_TANKBAR : SM_TANKBAR_OFF;'#10;
+  Result := Result + '  }'#10;
   Result := Result + '  return vec2(d, mat);'#10;
   Result := Result + '}'#10;
   Result := Result + ''#10;
   Result := Result + '// ------------------ evalSiloSDF -----------------------------------------'#10;
   Result := Result + '// The gameplay side of the silo is a SINGLE destructible 1x1x1 anchor'#10;
   Result := Result + '// voxel (mtWall, built by BuildPresetCommands); this compact 3D SDF'#10;
-  Result := Result + '// draws everything VISIBLE around it while SiloIntact = True: a flat'#10;
-  Result := Result + '// launch ring around the anchor column, an open hatch (the ring lip'#10;
-  Result := Result + '// with an open middle - the anchor cube itself is the tube plug) and'#10;
-  Result := Result + '// the subtle team-coloured glow rim of the lip (SM_SILOLIP). The'#10;
-  Result := Result + '// query point is expected in VOXEL units around the anchor centre,'#10;
-  Result := Result + '// y = 0 exactly at the arena floor surface.'#10;
+  Result := Result + '// draws everything VISIBLE around it while SiloIntact = True: a tall'#10;
+  Result := Result + '// launch ring around the anchor column, the team-glowing hatch lip,'#10;
+  Result := Result + '// a central cap that fully swallows the anchor cube (radius 0.72 so'#10;
+  Result := Result + '// no cube corner ever pokes between the rings) and a bright top rim'#10;
+  Result := Result + '// bevel that keeps the silo readable from a straight overhead view.'#10;
+  Result := Result + '// All parts combine STRICTLY by union (closest wins) - nothing cuts'#10;
+  Result := Result + '// into the rings. The query point is expected in VOXEL units around'#10;
+  Result := Result + '// the anchor centre, y = 0 exactly at the arena floor surface.'#10;
   Result := Result + 'vec2 evalSiloSDF(vec3 p) {'#10;
   Result := Result + '  float rad = length(p.xz);'#10;
-  Result := Result + '  // flat outer ring: radius 0.95..1.75 voxels, 0.56 voxels tall'#10;
-  Result := Result + '  float dring = max(rad - 1.75, max(0.95 - rad, abs(p.y - 0.28) - 0.28));'#10;
-  Result := Result + '  // raised inner lip around the OPEN hatch: radius 0.58..0.95,'#10;
-  Result := Result + '  // the middle stays clear (the open launch tube mouth)'#10;
-  Result := Result + '  float dlip = max(rad - 0.95, max(0.58 - rad, abs(p.y - 0.52) - 0.22));'#10;
-  Result := Result + '  if (dlip < dring) return vec2(dlip, SM_SILOLIP);'#10;
-  Result := Result + '  return vec2(dring, SM_SILO);'#10;
+  Result := Result + '  // Outer rim: radius 0.96..1.75, height 0.00..1.34'#10;
+  Result := Result + '  float dring = max(rad - 1.75, max(0.96 - rad, abs(p.y - 0.67) - 0.67));'#10;
+  Result := Result + '  // Top rim bevel sits strictly above the outer rim: height 1.34..1.52'#10;
+  Result := Result + '  float dbev = max(rad - 1.68, max(1.03 - rad, abs(p.y - 1.43) - 0.09));'#10;
+  Result := Result + '  // Hatch lip ring occupies radius 0.73..0.95 with no overlap into cap or rim'#10;
+  Result := Result + '  float dlip = max(rad - 0.95, max(0.73 - rad, abs(p.y - 0.60) - 0.60));'#10;
+  Result := Result + '  // Central cap fills radius 0.00..0.72 cleanly inside the hatch lip'#10;
+  Result := Result + '  float dcap = max(rad - 0.72, abs(p.y - 0.56) - 0.56);'#10;
+  Result := Result + '  vec2 res = vec2(dring, SM_SILO);'#10;
+  Result := Result + '  if (dbev < res.x) res = vec2(dbev, SM_SILOLIP);'#10;
+  Result := Result + '  if (dlip < res.x) res = vec2(dlip, SM_SILOLIP);'#10;
+  Result := Result + '  if (dcap < res.x) res = vec2(dcap, SM_SILO);'#10;
+  Result := Result + '  return res;'#10;
   Result := Result + '}'#10;
+
   Result := Result + ''#10;
   Result := Result + 'float voxelRnd(ivec3 v) {'#10;
   Result := Result + '  return rnd01(uint(v.x + 96 * v.y + 7680 * v.z));'#10;
@@ -2496,7 +2616,8 @@ begin
   Result := Result + '    // cat state / heli pitch, turret yaw, shudder, laser vis timer,'#10;
   Result := Result + '    // laser target xyz, terrain pitch, terrain roll, HP fraction).'#10;
   Result := Result + '    // kindflags: bit0 enemy, 1 tank, 2 heli, 3 shudder, 4 moving,'#10;
-  Result := Result + '    // 5 silo, 6 selected - the silo records of the host ride along.'#10;
+  Result := Result + '    // 5 silo, 6 selected, 7 hidden-from-player (tunnel stealth) -'#10;
+  Result := Result + '    // the silo records of the host ride along.'#10;
   Result := Result + '    float base = float(ui) * 15.0;'#10;
   Result := Result + '    float uhead = su[int(base + 3.0)];'#10;
   Result := Result + '    float kflags = su[int(base + 4.0)];'#10;
@@ -2515,10 +2636,18 @@ begin
   Result := Result + '    bool isMoving = mod(floor(kflags * 0.0625), 2.0) >= 1.0;'#10;
   Result := Result + '    bool isSilo = mod(floor(kflags * 0.03125), 2.0) >= 1.0;'#10;
   Result := Result + '    bool isSelected = mod(floor(kflags * 0.015625), 2.0) >= 1.0;'#10;
+  Result := Result + '    bool isHidden = mod(floor(kflags * 0.0078125), 2.0) >= 1.0;'#10;
   Result := Result + '    vec3 teamCol = isEnemy ? vec3(0.90, 0.24, 0.14) : vec3(0.20, 0.80, 0.95);'#10;
   Result := Result + '    // enemy units render only inside actively sighted cells (silos stay)'#10;
   Result := Result + '    if (uFogActive == 1 && isEnemy && !isSilo'#10;
   Result := Result + '        && fogVisVox(vec2(su[int(base)], su[int(base + 2.0)])) < 1.5)'#10;
+  Result := Result + '      continue;'#10;
+  Result := Result + '    // TUNNEL STEALTH: enemy records flagged hidden by the host (no unit'#10;
+  Result := Result + '    // of the player side currently sees them - covered bore, no portal)'#10;
+  Result := Result + '    // never render. Player records never carry the flag, so a player'#10;
+  Result := Result + '    // catling inside a tunnel stays fully visible, selectable and'#10;
+  Result := Result + '    // commandable through its own SDF at all times.'#10;
+  Result := Result + '    if (isEnemy && !isSilo && isHidden)'#10;
   Result := Result + '      continue;'#10;
   Result := Result + '    // GROUND CONTACT of the scaled models. UNIT_SCALE'#10;
   Result := Result + '    // grows the feet / track / skid depth below the model origin too.'#10;
@@ -2534,52 +2663,81 @@ begin
   Result := Result + '    // uniform scale - rd is already normalized)'#10;
   Result := Result + '    vec3 lo = (ro - gBoxMin) / VOX_SIZE - upos;'#10;
   Result := Result + '    vec3 ld = rd;'#10;
-  Result := Result + '    // cheap ray-sphere prefilter: the SDF only runs when the ray'#10;
-  Result := Result + '    // passes within r of the unit centre. Radii:'#10;
-  Result := Result + '    // catling 3.8 / tank 5.5 / heli 4.6 (UNIT_SCALE 2.2) - the heli'#10;
-  Result := Result + '    // sphere hugs the compact fuselage + tail extent, so the longer'#10;
-  Result := Result + '    // trace below spends its 64 steps on geometry, not empty space.'#10;
-  Result := Result + '    // The silo keeps a generous 4.0: evalSiloSDF works in VOXEL units'#10;
-  Result := Result + '    // while the trace divides ps by UNIT_SCALE, so a tight 2.6'#10;
-  Result := Result + '    // clipped the ring of a close-up camera and the silo vanished.'#10;
-  Result := Result + '    float r = isSilo ? 4.0 : (isHeli ? 4.6 : (isTank ? 5.5 : 3.8));'#10;
-  Result := Result + '    vec3 oc = -lo;            // sphere centre = local origin'#10;
-  Result := Result + '    float proj = dot(oc, ld);'#10;
-  Result := Result + '    float d2 = dot(oc, oc) - proj * proj;'#10;
-  Result := Result + '    if (d2 > r * r) continue;'#10;
-  Result := Result + '    // a camera INSIDE the bounding sphere still sees the model:'#10;
-  Result := Result + '    // proj + r < 0 only rejects a sphere fully behind the ray'#10;
-  Result := Result + '    if (proj + r < 0.0) continue;'#10;
-  Result := Result + '    // sphere entry of the bounding sphere caps the march start (a ray'#10;
-  Result := Result + '    // starting inside the sphere begins at 0, never behind the eye)'#10;
-  Result := Result + '    float sT = (length(lo) <= r) ? 0.0 : max(proj - r, 0.0);'#10;
-    Result := Result + '    // the trace end caps at the sphere exit - and only against a'#10;
-    Result := Result + '    // GENUINE solid voxel hit in front of the unit (the silo adds'#10;
-    Result := Result + '    // its +1 voxel slack so the ring reads whole at the anchor)'#10;
-    Result := Result + '    float sEnd = proj + r;'#10;
-    Result := Result + '    if (hitVoxel.x >= 0)'#10;
-    Result := Result + '      sEnd = min(sEnd, (hitT / VOX_SIZE.x) + (isSilo ? 1.0 : 0.0));'#10;
-    Result := Result + '    if (sT > sEnd) continue;'#10;
+  Result := Result + '    float sT;'#10;
+  Result := Result + '    float sEnd;'#10;
+  Result := Result + '    if (isSilo) {'#10;
+  Result := Result + '      // SILO PREFILTER: an axis-aligned slab test spans the full raised'#10;
+  Result := Result + '      // silhouette - x / z within OuterRadius + 0.75 (2.5), y from a'#10;
+  Result := Result + '      // quarter voxel below the base to SiloHeight + 1.5 (3.0) above -'#10;
+  Result := Result + '      // so steep overhead rays always enter the march instead of'#10;
+  Result := Result + '      // missing the cap of a sphere. Near-zero direction components'#10;
+  Result := Result + '      // are guarded before the division so tEnter..tExit never invert.'#10;
+  Result := Result + '      vec3 srd = mix(ld, vec3(1e-5), lessThan(abs(ld), vec3(1e-5)));'#10;
+  Result := Result + '      vec3 invRd = vec3(1.0) / srd;'#10;
+  Result := Result + '      vec3 sa1 = (vec3(-2.5, -0.25, -2.5) - lo) * invRd;'#10;
+  Result := Result + '      vec3 sa2 = (vec3(2.5, 3.0, 2.5) - lo) * invRd;'#10;
+  Result := Result + '      vec3 san = min(sa1, sa2);'#10;
+  Result := Result + '      vec3 sax = max(sa1, sa2);'#10;
+  Result := Result + '      float tEnter = max(max(san.x, san.y), san.z);'#10;
+  Result := Result + '      float tExit = min(min(sax.x, sax.y), sax.z);'#10;
+  Result := Result + '      if (tExit < max(tEnter, 0.0)) continue;'#10;
+  Result := Result + '      sT = max(tEnter, 0.0);'#10;
+  Result := Result + '      sEnd = tExit;'#10;
+  Result := Result + '      // terrain cap with a small surface bias: the silo wins within'#10;
+  Result := Result + '      // 0.35 voxels of the terrain hit and stays solid from oblique'#10;
+  Result := Result + '      // angles all the way to the straight 90 degree top-down view'#10;
+  Result := Result + '      if (hitVoxel.x >= 0)'#10;
+  Result := Result + '        sEnd = min(sEnd, (hitT / VOX_SIZE.x) + 0.35);'#10;
+  Result := Result + '      if (sT > sEnd) continue;'#10;
+  Result := Result + '    } else {'#10;
+  Result := Result + '      // cheap ray-sphere prefilter: the SDF only runs when the ray'#10;
+  Result := Result + '      // passes within r of the unit centre. Radii:'#10;
+  Result := Result + '      // catling 3.8 / tank 5.5 / heli 4.6 (UNIT_SCALE 2.2) - the heli'#10;
+  Result := Result + '      // sphere hugs the compact fuselage + tail extent, so the longer'#10;
+  Result := Result + '      // trace below spends its steps on geometry, not empty space.'#10;
+  Result := Result + '      float r = (isHeli ? 4.6 : (isTank ? 5.5 : 3.8));'#10;
+  Result := Result + '      vec3 oc = -lo;            // sphere centre = local origin'#10;
+  Result := Result + '      float proj = dot(oc, ld);'#10;
+  Result := Result + '      float d2 = dot(oc, oc) - proj * proj;'#10;
+  Result := Result + '      if (d2 > r * r) continue;'#10;
+  Result := Result + '      // a camera INSIDE the bounding sphere still sees the model:'#10;
+  Result := Result + '      // proj + r < 0 only rejects a sphere fully behind the ray'#10;
+  Result := Result + '      if (proj + r < 0.0) continue;'#10;
+  Result := Result + '      // sphere entry of the bounding sphere caps the march start (a ray'#10;
+  Result := Result + '      // starting inside the sphere begins at 0, never behind the eye)'#10;
+  Result := Result + '      sT = (length(lo) <= r) ? 0.0 : max(proj - r, 0.0);'#10;
+  Result := Result + '      // the trace end caps at the sphere exit - and only against a'#10;
+  Result := Result + '      // GENUINE solid voxel hit in front of the unit.'#10;
+  Result := Result + '      sEnd = proj + r;'#10;
+  Result := Result + '      if (hitVoxel.x >= 0)'#10;
+  Result := Result + '        sEnd = min(sEnd, (hitT / VOX_SIZE.x));'#10;
+  Result := Result + '      if (sT > sEnd) continue;'#10;
+  Result := Result + '    }'#10;
   Result := Result + '    // Short sphere trace of the unit SDF (the query'#10;
   Result := Result + '    // point is divided by UNIT_SCALE - the SDFs stay authored at'#10;
   Result := Result + '    // their compact size - and the returned distance is'#10;
-  Result := Result + '    // scaled back into ray units before stepping). 64 steps with a'#10;
-  Result := Result + '    // conservative step scale (0.55 heli / 0.85 the rest) and a'#10;
+  Result := Result + '    // scaled back into ray units before stepping). 96 steps with a'#10;
+  Result := Result + '    // conservative step scale (0.55 heli / 0.70 silo / 0.85 the rest) and a'#10;
   Result := Result + '    // minimum advance of 0.012 ray units keep grazing rays across'#10;
   Result := Result + '    // the long heli fuselage and the thin rotor blades inside the'#10;
   Result := Result + '    // budget, so neither turns transparent at shallow angles.'#10;
   Result := Result + '    vec2 res = vec2(1e9, 0.0);'#10;
   Result := Result + '    float tS = sT;'#10;
-  Result := Result + '    for (int k = 0; k < 64; k++) {'#10;
+  Result := Result + '    // 96 steps: the silo trace runs on small steps (0.70 scale) within'#10;
+  Result := Result + '    // its slab span, and grazing rays across the outer base ring need'#10;
+  Result := Result + '    // the extra headroom to reach the far side without the budget'#10;
+  Result := Result + '    // running dry'#10;
+  Result := Result + '    for (int k = 0; k < 96; k++) {'#10;
   Result := Result + '      vec3 ps = (lo + ld * tS) / UNIT_SCALE;'#10;
   Result := Result + '      vec2 h;'#10;
-  Result := Result + '      if (isSilo) h = evalSiloSDF(ps * UNIT_SCALE); // authored in VOXEL units'#10;
+  Result := Result + '      if (isSilo) h = evalSiloSDF(ps * UNIT_SCALE) * vec2(1.0 / UNIT_SCALE, 1.0);'#10;
   Result := Result + '      else if (isHeli) h = evalHeliSDF(ps, uhead, ustate, teamCol, 1.0 - uhpf);'#10;
   Result := Result + '      else if (isTank) h = evalTankSDFPR(ps, uhead, utur, ushud, teamCol, upitch, uroll, uhpf);'#10;
   Result := Result + '      else h = evalCatlingSDFPR(ps, uhead, ustate, ushud, teamCol,'#10;
   Result := Result + '                                 isMoving ? 1.0 : 0.0, upitch, uroll,'#10;
-  Result := Result + '                                 isEnemy ? 1.0 : 0.0);'#10;
+  Result := Result + '                                 isEnemy ? 1.0 : 0.0, uhpf);'#10;
   Result := Result + '      if (tS > sEnd) break;'#10;
+
   Result := Result + '      float d = h.x * UNIT_SCALE;   // back into ray units'#10;
   Result := Result + '      // the silo ring is shallow and close to the anchor cell: a'#10;
   Result := Result + '      // slightly smaller hit epsilon keeps its thin lip from being'#10;
@@ -2588,10 +2746,11 @@ begin
   Result := Result + '      float eps = isSilo ? 0.0012 : 0.003;'#10;
   Result := Result + '      if (d < eps) { res = vec2(tS, h.y); break; }'#10;
   Result := Result + '      // conservative sphere-march advance: the scaled step (0.55'#10;
-  Result := Result + '      // heli / 0.85 the rest) never overshoots a curved surface, and'#10;
-  Result := Result + '      // the floor keeps a near-tangent reading (rotor edge,'#10;
-  Result := Result + '      // fuselage side) from stalling the trace in place'#10;
-  Result := Result + '      tS += max(d * (isHeli ? 0.55 : 0.85), 0.012);'#10;
+  Result := Result + '      // heli / 0.70 silo / 0.85 the rest) never overshoots a curved'#10;
+  Result := Result + '      // surface, and the floor keeps a near-tangent reading (rotor'#10;
+  Result := Result + '      // edge, fuselage side, the flat silo ring) from stalling the'#10;
+  Result := Result + '      // trace in place'#10;
+  Result := Result + '      tS += max(d * (isSilo ? 0.70 : (isHeli ? 0.55 : 0.85)), 0.012);'#10;
   Result := Result + '      if (tS > sEnd) break;'#10;
   Result := Result + '    }'#10;
   Result := Result + '    if (res.y > 0.0 && (sdfT < 0.0 || res.x < sdfT)) {'#10;
@@ -2625,16 +2784,16 @@ begin
   Result := Result + '      } else {'#10;
   Result := Result + '        h0 = evalCatlingSDFPR(ps + vec3(eps, 0.0, 0.0), uhead, ustate, ushud, teamCol,'#10;
   Result := Result + '                            isMoving ? 1.0 : 0.0, upitch, uroll,'#10;
-  Result := Result + '                            isEnemy ? 1.0 : 0.0);'#10;
+  Result := Result + '                            isEnemy ? 1.0 : 0.0, uhpf);'#10;
   Result := Result + '        h1 = evalCatlingSDFPR(ps + vec3(0.0, eps, 0.0), uhead, ustate, ushud, teamCol,'#10;
   Result := Result + '                            isMoving ? 1.0 : 0.0, upitch, uroll,'#10;
-  Result := Result + '                            isEnemy ? 1.0 : 0.0);'#10;
+  Result := Result + '                            isEnemy ? 1.0 : 0.0, uhpf);'#10;
   Result := Result + '        h2 = evalCatlingSDFPR(ps + vec3(0.0, 0.0, eps), uhead, ustate, ushud, teamCol,'#10;
   Result := Result + '                            isMoving ? 1.0 : 0.0, upitch, uroll,'#10;
-  Result := Result + '                            isEnemy ? 1.0 : 0.0);'#10;
+  Result := Result + '                            isEnemy ? 1.0 : 0.0, uhpf);'#10;
   Result := Result + '        hx = evalCatlingSDFPR(ps, uhead, ustate, ushud, teamCol,'#10;
   Result := Result + '                            isMoving ? 1.0 : 0.0, upitch, uroll,'#10;
-  Result := Result + '                            isEnemy ? 1.0 : 0.0);'#10;
+  Result := Result + '                            isEnemy ? 1.0 : 0.0, uhpf);'#10;
   Result := Result + '      }'#10;
   Result := Result + '      sdfN = normalize(vec3(h0.x - hx.x, h1.x - hx.x, h2.x - hx.x));'#10;
   Result := Result + '      // remember the winning record state for the diegetic wear below'#10;
@@ -2652,22 +2811,47 @@ begin
   Result := Result + '      }'#10;
   Result := Result + '      else if (sdfMat == SM_TANKTUR) { sdfAlbedo = teamCol * 0.85; sdfSpecAmt = 0.55; }'#10;
   Result := Result + '      else if (sdfMat == SM_TANKBAR) {'#10;
-  Result := Result + '        // recessed spine health bar: the glowing fill cools from'#10;
-  Result := Result + '        // cyan/green through amber to red as the hull drains'#10;
+  Result := Result + '        // diegetic health strip: the glowing fill cools from green'#10;
+  Result := Result + '        // through amber to red as the hull drains - strong emissive'#10;
+  Result := Result + '        // output keeps it readable against every hull tone'#10;
   Result := Result + '        vec3 hpCol = mix(mix(vec3(0.95, 0.20, 0.12), vec3(0.95, 0.70, 0.10),'#10;
   Result := Result + '                          clamp((uhpf - 0.25) * 2.0, 0.0, 1.0)),'#10;
   Result := Result + '                      vec3(0.15, 0.95, 0.75), clamp((uhpf - 0.55) * 2.2, 0.0, 1.0));'#10;
   Result := Result + '        sdfAlbedo = hpCol * 0.5;'#10;
-  Result := Result + '        sdfEmiss = hpCol * 0.85;'#10;
+  Result := Result + '        sdfEmiss = hpCol * 1.65;'#10;
   Result := Result + '        sdfSpecAmt = 0.25;'#10;
+  Result := Result + '      }'#10;
+  Result := Result + '      else if (sdfMat == SM_TANKBAR_OFF) {'#10;
+  Result := Result + '        // depleted backing of the health strips: near-black casing'#10;
+  Result := Result + '        // behind the glowing fill, so the empty fraction reads too'#10;
+  Result := Result + '        sdfAlbedo = vec3(0.08, 0.09, 0.11);'#10;
+  Result := Result + '        sdfSpecAmt = 0.20;'#10;
+  Result := Result + '      }'#10;
+  Result := Result + '      else if (sdfMat == SM_CATLED) {'#10;
+  Result := Result + '        // catling collar LED: the same hp ramp as the tank spine bar,'#10;
+  Result := Result + '        // slightly softer emissive so the small strip glows without'#10;
+  Result := Result + '        // washing out the fur - an injured catling stays readable in'#10;
+  Result := Result + '        // craters and tunnels at a glance'#10;
+  Result := Result + '        vec3 hpCol = mix(mix(vec3(0.95, 0.20, 0.12), vec3(0.95, 0.70, 0.10),'#10;
+  Result := Result + '                          clamp((uhpf - 0.25) * 2.0, 0.0, 1.0)),'#10;
+  Result := Result + '                      vec3(0.15, 0.95, 0.75), clamp((uhpf - 0.55) * 2.2, 0.0, 1.0));'#10;
+  Result := Result + '        sdfAlbedo = hpCol * 0.45;'#10;
+  Result := Result + '        sdfEmiss = hpCol * 0.95;'#10;
+  Result := Result + '        sdfSpecAmt = 0.20;'#10;
   Result := Result + '      }'#10;
   Result := Result + '      else if (sdfMat == SM_TANKHULL) { sdfAlbedo = vec3(0.34, 0.35, 0.38); sdfSpecAmt = 0.45; }'#10;
   Result := Result + '      else if (sdfMat == SM_HELIBODY) { sdfAlbedo = teamCol * 0.55; sdfSpecAmt = 0.40; }'#10;
   Result := Result + '      else if (sdfMat == SM_HELIGLASS) { sdfAlbedo = vec3(0.25, 0.45, 0.55); sdfSpecAmt = 0.95; }'#10;
   Result := Result + '      else if (sdfMat == SM_ROTOR) {'#10;
-  Result := Result + '        // rotor blades warn: dark metal blends toward red with damage'#10;
-  Result := Result + '        sdfAlbedo = mix(vec3(0.16, 0.17, 0.19), vec3(0.95, 0.14, 0.08), 1.0 - uhpf);'#10;
-  Result := Result + '        sdfEmiss = vec3(0.95, 0.14, 0.08) * max(1.0 - uhpf - 0.35, 0.0) * 0.35;'#10;
+  Result := Result + '        // rotor blades carry the full health curve: green (healthy)'#10;
+  Result := Result + '        // through amber to bright red (about to die), emissive so'#10;
+  Result := Result + '        // the spinning disc reads at any blur - heli health is'#10;
+  Result := Result + '        // immediately visible on main and tail rotor alike'#10;
+  Result := Result + '        vec3 hpCol = mix(mix(vec3(0.95, 0.20, 0.12), vec3(0.95, 0.70, 0.10),'#10;
+  Result := Result + '                          clamp((uhpf - 0.25) * 2.0, 0.0, 1.0)),'#10;
+  Result := Result + '                      vec3(0.15, 0.95, 0.75), clamp((uhpf - 0.55) * 2.2, 0.0, 1.0));'#10;
+  Result := Result + '        sdfAlbedo = hpCol * 0.55;'#10;
+  Result := Result + '        sdfEmiss = hpCol * 1.15;'#10;
   Result := Result + '        sdfSpecAmt = 0.35;'#10;
   Result := Result + '      }'#10;
   Result := Result + '      // Rocket silo: grey metal ring + the team-glowing hatch lip'#10;
@@ -2697,7 +2881,8 @@ begin
   Result := Result + '      // spine bar / rotor, which already encode the state): dirt'#10;
   Result := Result + '      // speckles darken the hull and procedural crack seams roughen'#10;
   Result := Result + '      // it, both scaled by dmg so damage visibly accumulates grime.'#10;
-  Result := Result + '      if (sdfMat != SM_EYE && sdfMat != SM_TANKBAR && sdfMat != SM_ROTOR && sdfDmg > 0.01) {'#10;
+  Result := Result + '      if (sdfMat != SM_EYE && sdfMat != SM_TANKBAR && sdfMat != SM_TANKBAR_OFF'#10;
+  Result := Result + '          && sdfMat != SM_ROTOR && sdfMat != SM_CATLED && sdfDmg > 0.01) {'#10;
   Result := Result + '        vec3 pW = ps * 9.7 + vec3(31.0, 17.0, 47.0);'#10;
   Result := Result + '        float speck = step(0.82, fract(sin(dot(floor(pW * 2.0), vec3(12.9898, 78.233, 37.719))) * 43758.5453));'#10;
   Result := Result + '        sdfAlbedo *= 1.0 - 0.34 * speck * sdfDmg;'#10;
@@ -3427,7 +3612,12 @@ begin
   Result := Result + '  outCol.rgb = mix(outCol.rgb, navg, 0.25 * acceptAA);'#10;
   Result := Result + '  acc = max(acc, vec3(0.0));'#10;
   Result := Result + '  acc = acc / (vec3(1.0) + acc);'#10;
+  Result := Result + '  float sceneT = 320.0;'#10;
+  Result := Result + '  if (hitVoxel.x >= 0) sceneT = min(sceneT, hitT / VOX_SIZE.x);'#10;
+  Result := Result + '  if (sdfWon && sdfT >= 0.0) sceneT = min(sceneT, sdfT);'#10;
+  Result := Result + '  outCol.a = clamp(sceneT / 320.0, 0.0, 1.0);'#10;
   Result := Result + '  imageStore(imgOut, pix, outCol);'#10;
+
   Result := Result + ''#10;
   Result := Result + '  // ---- Mouse pick: the exact same DDA result for the CPU brush ------------'#10;
   Result := Result + '  if (uPickActive == 1 && pix == ivec2(uMousePix)) {'#10;
@@ -3704,6 +3894,401 @@ begin
   Result := Result + '      markBrick(p);'#10;
   Result := Result + '    }'#10;
   Result := Result + '  }'#10;
+  Result := Result + '}'#10;
+end;
+
+{------------------------------------------------------------------------------
+  SRC_MODELS - point-splat pass of the optional local .glb soldier models.
+  The host loads the per-side point sets (toon cat / rat) once at startup,
+  normalizes them into unit local space (forward +X, min Y at 0) and uploads
+  them into the ModelPts SSBO (binding 16, 8 floats per point: x, y, z,
+  r, g, b, a, spare). Every frame it fills the ModelXf transform SSBO
+  (binding 17, 16 floats per living sukSoldier of a modelled side):
+    [0..2]  interpolated unit centre (voxel coords)
+    [3]     heading, [4] uniform model scale
+    [5..7]  team tint rgb, [8] tint amount
+    [9]     global point start, [10] point count of the side
+    [11]    hp fraction, [12] flags (bit0 enemy, bit1 hidden, bit2 selected,
+            bit3 zoomies, bit4 moving)
+    [13]    local Y of the diegetic HP collar strip
+    [14]    deterministic seed (the unit serial), [15] measured speed
+  Side-wide extents ride the uModelDim0 / uModelDim1 uniforms
+  ((max local Y, max local length) of the normalized cloud). One thread per
+  (point | HP strip segment): the thread resolves its unit by scanning the
+  transform records, animates the local sample (tail wag, diagonal leg
+  stride, body bob - friendly Catlings additionally wear a per-unit natural
+  coat with tabby stripes and readable eyes), transforms it by heading /
+  scale, projects it with the render camera, occludes it against the voxel
+  terrain through the heightmap image (binding 2) and blends a solid disc
+  splat into the final image SRC_RENDER just wrote. Enemy splats obey the
+  fog of war; records flagged hidden (tunnel stealth) are skipped entirely
+  - player models never hide.
+------------------------------------------------------------------------------}
+function SRC_MODELS: AnsiString;
+begin
+  Result := '';
+  Result := Result + '#version 430'#10;
+  Result := Result + 'layout(local_size_x = 64) in;'#10;
+  Result := Result + '// Final image of SRC_RENDER - the splats blend into it in place.'#10;
+  Result := Result + 'layout(rgba8, binding = 0) uniform image2D imgOut;'#10;
+  Result := Result + '// Topmost solid voxel Y per column (written by SRC_HEIGHTMAP) - the'#10;
+  Result := Result + '// occlusion oracle of the splats: a sample under a column top is'#10;
+  Result := Result + '// behind a hill / wall / debris and never drawn.'#10;
+  Result := Result + 'layout(r8ui, binding = 2) readonly uniform uimage2D uHeight;'#10;
+  Result := Result + '// Coarse fog of war grid (0 unexplored, 1 shroud, 2 visible).'#10;
+  Result := Result + 'layout(std430, binding = 12) readonly buffer FogBuf { uint fogv[]; };'#10;
+  Result := Result + '// Normalized model points, 8 floats each (see header).'#10;
+  Result := Result + 'layout(std430, binding = 16) readonly buffer ModelPts { float mp[]; };'#10;
+  Result := Result + '// Per-unit transforms, 16 floats each (see header).'#10;
+  Result := Result + 'layout(std430, binding = 17) readonly buffer ModelXf { float mx[]; };'#10;
+  Result := Result + 'uniform vec2 uRes;'#10;
+  Result := Result + 'uniform vec3 uCamPos;'#10;
+  Result := Result + 'uniform vec3 uCamFwd;'#10;
+  Result := Result + 'uniform vec3 uCamRight;'#10;
+  Result := Result + 'uniform vec3 uCamUp;'#10;
+  Result := Result + 'uniform vec2 uTanFov;'#10;
+  Result := Result + 'uniform int uModelUnitCount;'#10;
+  Result := Result + 'uniform int uFogActive;'#10;
+  Result := Result + '// shared clock of the gait animation (matches uTime of SRC_RENDER)'#10;
+  Result := Result + 'uniform float uTime;'#10;
+  Result := Result + '// per-side normalized extents: (max local Y, max local length) of the'#10;
+  Result := Result + '// loaded cloud - side 0 friendly Catlings, side 1 enemy Ratlings'#10;
+  Result := Result + 'uniform vec2 uModelDim0;'#10;
+  Result := Result + 'uniform vec2 uModelDim1;'#10;
+  Result := Result + GLSL_COMMON;
+  Result := Result + ''#10;
+  Result := Result + 'const vec3 VOX_SIZE = vec3(0.0125);'#10;
+  Result := Result + 'vec3 gBoxMin = vec3(0.0);'#10;
+  Result := Result + ''#10;
+  Result := Result + '// Diegetic HP collar strip: one segment lights up while its index'#10;
+  Result := Result + '// sits inside the lit fraction of the span.'#10;
+  Result := Result + 'vec3 hpRamp(float hpf) {'#10;
+  Result := Result + '  return mix(mix(vec3(0.95, 0.20, 0.12), vec3(0.95, 0.70, 0.10),'#10;
+  Result := Result + '                    clamp((hpf - 0.25) * 2.0, 0.0, 1.0)),'#10;
+  Result := Result + '                vec3(0.15, 0.95, 0.75), clamp((hpf - 0.55) * 2.2, 0.0, 1.0));'#10;
+  Result := Result + '}'#10;
+  Result := Result + ''#10;
+  Result := Result + 'void main() {'#10;
+  Result := Result + '  // world box of the simulation (mirrors SRC_RENDER)'#10;
+  Result := Result + '  gBoxMin = -vec3(uGridDim) * (0.5 * VOX_SIZE);'#10;
+  Result := Result + '  int tid = int(gl_GlobalInvocationID.x);'#10;
+  Result := Result + '  // resolve the owning unit record by scanning the transform list:'#10;
+  Result := Result + '  // every record owns PtCount model points + 10 strip segments'#10;
+  Result := Result + '  float acc = 0.0;'#10;
+  Result := Result + '  int sel = -1;'#10;
+  Result := Result + '  float localK = -1.0;'#10;
+  Result := Result + '  for (int u = 0; u < uModelUnitCount; u++) {'#10;
+  Result := Result + '    float b = float(u) * 16.0;'#10;
+  Result := Result + '    float cnt = mx[int(b + 10.0)] + 10.0;'#10;
+  Result := Result + '    if (float(tid) >= acc + cnt) { acc = acc + cnt; continue; }'#10;
+  Result := Result + '    sel = u;'#10;
+  Result := Result + '    localK = float(tid) - acc;'#10;
+  Result := Result + '    break;'#10;
+  Result := Result + '  }'#10;
+  Result := Result + '  if (sel < 0) return;'#10;
+  Result := Result + '  float b = float(sel) * 16.0;'#10;
+  Result := Result + '  vec3 upos = vec3(mx[int(b)], mx[int(b + 1.0)], mx[int(b + 2.0)]);'#10;
+  Result := Result + '  float uhead = mx[int(b + 3.0)];'#10;
+  Result := Result + '  float mscale = mx[int(b + 4.0)];'#10;
+  Result := Result + '  vec3 tint = vec3(mx[int(b + 5.0)], mx[int(b + 6.0)], mx[int(b + 7.0)]);'#10;
+  Result := Result + '  float tintAmt = mx[int(b + 8.0)];'#10;
+  Result := Result + '  float ptStart = mx[int(b + 9.0)];'#10;
+  Result := Result + '  float ptCount = mx[int(b + 10.0)];'#10;
+  Result := Result + '  float hpf = clamp(mx[int(b + 11.0)], 0.0, 1.0);'#10;
+  Result := Result + '  float uflags = mx[int(b + 12.0)];'#10;
+  Result := Result + '  float stripY = mx[int(b + 13.0)];'#10;
+  Result := Result + '  float seed = mx[int(b + 14.0)];'#10;
+  Result := Result + '  float uspd = max(mx[int(b + 15.0)], 0.0);'#10;
+  Result := Result + '  bool isEnemy = mod(uflags, 2.0) >= 1.0;'#10;
+  Result := Result + '  bool isHidden = mod(floor(uflags * 0.5), 2.0) >= 1.0;'#10;
+  Result := Result + '  bool isSel = mod(floor(uflags * 0.25), 2.0) >= 1.0;'#10;
+  Result := Result + '  bool isZoom = mod(floor(uflags * 0.125), 2.0) >= 1.0;'#10;
+  Result := Result + '  bool isMoving = mod(floor(uflags * 0.0625), 2.0) >= 1.0;'#10;
+  Result := Result + '  // tunnel stealth: hidden enemy models never render (player records'#10;
+  Result := Result + '  // never carry the flag)'#10;
+  Result := Result + '  if (isHidden) return;'#10;
+  Result := Result + '  // normalized extents of this side loaded cloud (local units)'#10;
+  Result := Result + '  vec2 mdim = isEnemy ? uModelDim1 : uModelDim0;'#10;
+  Result := Result + '  float maxLY = max(mdim.x, 0.35);'#10;
+  Result := Result + '  float maxLL = max(mdim.y, 0.35);'#10;
+  Result := Result + ''#10;
+  Result := Result + '  // GAIT: the stride frequency follows the measured speed, the phase'#10;
+  Result := Result + '  // offset is deterministic per unit (serial seed)'#10;
+  Result := Result + '  float gaitFreq = 2.0 + min(uspd, 8.0) * 1.2;'#10;
+  Result := Result + '  float gaitPhase = uTime * gaitFreq + seed * 2.4;'#10;
+  Result := Result + '  // body bob fades smoothly down to zero when idle'#10;
+  Result := Result + '  float bobK = clamp(uspd / 0.8, 0.0, 1.0);'#10;
+  Result := Result + '  float bob = abs(sin(gaitPhase)) * (0.05 * maxLY) * bobK;'#10;
+  Result := Result + ''#10;
+  Result := Result + '  // local point: model cloud or one HP collar strip segment'#10;
+  Result := Result + '  vec3 lp;'#10;
+  Result := Result + '  vec3 rgb;'#10;
+  Result := Result + '  bool isCloud = localK < ptCount;'#10;
+  Result := Result + '  if (isCloud) {'#10;
+  Result := Result + '    float pb = (ptStart + localK) * 8.0;'#10;
+  Result := Result + '    lp = vec3(mp[int(pb)], mp[int(pb + 1.0)], mp[int(pb + 2.0)]);'#10;
+  Result := Result + '    rgb = vec3(mp[int(pb + 3.0)], mp[int(pb + 4.0)], mp[int(pb + 5.0)]);'#10;
+  Result := Result + '    // TAIL WAG: rear samples swing sideways, faster while zooming'#10;
+  Result := Result + '    float tw = 0.0;'#10;
+  Result := Result + '    if (lp.x < -0.32 * maxLL) {'#10;
+  Result := Result + '      tw = clamp((-0.32 * maxLL - lp.x) / max(0.15 * maxLL, 0.05), 0.0, 1.0);'#10;
+  Result := Result + '      float tailFreq = isZoom ? 9.0 : 3.5;'#10;
+  Result := Result + '      lp.z += sin(uTime * tailFreq + seed) * tw * tw * (0.14 * maxLL);'#10;
+  Result := Result + '    }'#10;
+
+  Result := Result + '    // DIAGONAL LEG STRIDE: lower-body samples swing fore / aft in'#10;
+  Result := Result + '    // trot pairs while the unit actually moves'#10;
+  Result := Result + '    if (isMoving && lp.y < 0.34 * maxLY) {'#10;
+  Result := Result + '      float legW = 1.0 - lp.y / max(0.34 * maxLY, 0.001);'#10;
+  Result := Result + '      float diag = gaitPhase + 3.14159265'#10;
+  Result := Result + '                   * (((lp.x >= 0.0) != (lp.z >= 0.0)) ? 1.0 : 0.0);'#10;
+  Result := Result + '      lp.x += sin(diag) * (0.12 * maxLL) * legW;'#10;
+  Result := Result + '    }'#10;
+  Result := Result + '    // PER-UNIT COAT: friendly Catlings wear one of four natural coats'#10;
+  Result := Result + '    // picked from their serial, shaded vertically; Ratlings keep the'#10;
+  Result := Result + '    // loaded slate colour'#10;
+  Result := Result + '    if (!isEnemy) {'#10;
+  Result := Result + '      int coat = int(mod(seed, 4.0));'#10;
+  Result := Result + '      vec3 base = (coat == 0) ? vec3(0.84, 0.40, 0.14)'#10;
+  Result := Result + '                 : (coat == 1) ? vec3(0.52, 0.34, 0.20)'#10;
+  Result := Result + '                 : (coat == 2) ? vec3(0.46, 0.48, 0.52)'#10;
+  Result := Result + '                 : vec3(0.82, 0.77, 0.68);'#10;
+  Result := Result + '      float vsh = 0.72 + 0.36 * clamp(lp.y / maxLY, 0.0, 1.0);'#10;
+  Result := Result + '      rgb = base * vsh;'#10;
+  Result := Result + '      // tabby stripes on roughly half of the units (serial parity)'#10;
+  Result := Result + '      if (mod(seed * 0.5, 2.0) < 1.0) {'#10;
+  Result := Result + '        float stripe = smoothstep(0.35, 0.75,'#10;
+  Result := Result + '          sin(lp.x * 15.0 + sin(lp.y * 7.5) * 1.3));'#10;
+  Result := Result + '        rgb *= mix(1.0, 0.62, stripe);'#10;
+  Result := Result + '      }'#10;
+  Result := Result + '    }'#10;
+  Result := Result + '    // EYES: forward head samples near the sockets glow amber-green with'#10;
+  Result := Result + '    // a tiny dark pupil centre - readable from front and oblique angles'#10;
+  Result := Result + '    // for Catlings and Ratlings alike'#10;
+    Result := Result + '    if (lp.x > 0.41 * maxLL'#10;
+    Result := Result + '        && lp.y > 0.75 * maxLY && lp.y < 0.81 * maxLY'#10;
+    Result := Result + '        && abs(abs(lp.z) - 0.10 * maxLL) < 0.028 * maxLL) {'#10;
+
+
+  Result := Result + '      rgb = vec3(0.95, 0.82, 0.18);'#10;
+  Result := Result + '      if (lp.x > 0.40 * maxLL && abs(abs(lp.z) - 0.11 * maxLL) < 0.02 * maxLL)'#10;
+  Result := Result + '        rgb = vec3(0.08, 0.07, 0.05);'#10;
+  Result := Result + '    }'#10;
+  Result := Result + '    // subtle body bounce while moving (after the eye band test so the'#10;
+  Result := Result + '    // sockets stay at their anatomical height)'#10;
+  Result := Result + '    lp.y += bob;'#10;
+  Result := Result + '    // subtle team tint keeps the sides readable'#10;
+  Result := Result + '    rgb = mix(rgb, tint, tintAmt);'#10;
+  Result := Result + '    if (tw > 0.0) {'#10;
+  Result := Result + '      rgb = (tw <= hpf) ? hpRamp(hpf) * 1.35 : (rgb * 0.35);'#10;
+  Result := Result + '    }'#10;
+  Result := Result + '  } else {'#10;
+  Result := Result + '    return;'#10;
+  Result := Result + '  }'#10;
+
+  Result := Result + ''#10;
+  Result := Result + '  // world position of the point (voxel coordinates)'#10;
+  Result := Result + '  vec3 fwd = vec3(cos(uhead), 0.0, sin(uhead));'#10;
+  Result := Result + '  vec3 rgt = vec3(-fwd.z, 0.0, fwd.x);'#10;
+  Result := Result + '  vec3 wpos = upos + (fwd * lp.x + vec3(0.0, 1.0, 0.0) * lp.y + rgt * lp.z) * mscale;'#10;
+  Result := Result + '  if (wpos.x < 0.5 || wpos.x > float(uGridDim.x) - 0.5'#10;
+  Result := Result + '    || (wpos.z < 0.5 || wpos.z > float(uGridDim.z) - 0.5)'#10;
+  Result := Result + '    || (wpos.y < 0.5 || wpos.y > float(uGridDim.y) - 0.5)) return;'#10;
+  Result := Result + ''#10;
+  Result := Result + '  // project onto the render camera (world units)'#10;
+  Result := Result + '  vec3 wpt = gBoxMin + wpos * VOX_SIZE;'#10;
+  Result := Result + '  vec3 d = wpt - uCamPos;'#10;
+  Result := Result + '  float dep = dot(d, uCamFwd);'#10;
+  Result := Result + '  if (dep <= 0.02) return;'#10;
+  Result := Result + '  float sx = dot(d, uCamRight) / (dep * uTanFov.x);'#10;
+  Result := Result + '  float sy = dot(d, uCamUp) / (dep * uTanFov.y);'#10;
+  Result := Result + '  if (abs(sx) > 1.0 || abs(sy) > 1.0) return;'#10;
+  Result := Result + '  ivec2 ip = ivec2(int(uRes.x * 0.5 * (1.0 + sx)),'#10;
+  Result := Result + '                     int(uRes.y * 0.5 * (1.0 - sy)));'#10;
+  Result := Result + '  if (ip.x < 0 || ip.x >= int(uRes.x) || ip.y < 0 || ip.y >= int(uRes.y)) return;'#10;
+  Result := Result + ''#10;
+  Result := Result + '  // OCCLUSION against the voxel terrain: sample the height image'#10;
+  Result := Result + '  // along the eye-to-point segment - a sample whose column top rises'#10;
+  Result := Result + '  // to or above it stands behind a hill / wall / debris and the'#10;
+  Result := Result + '  // splat is dropped. The end zones (camera / point) are skipped so'#10;
+  Result := Result + '  // a model resting on its own floor column never occludes itself.'#10;
+  Result := Result + '  vec3 camVox = (uCamPos - gBoxMin) / VOX_SIZE;'#10;
+  Result := Result + '  vec3 seg = wpos - camVox;'#10;
+  Result := Result + '  float segLen = length(seg);'#10;
+  Result := Result + '  float splatT = length(wpt - uCamPos) / VOX_SIZE.x;'#10;
+  Result := Result + '  float sceneT = imageLoad(imgOut, ip).a * 320.0;'#10;
+  Result := Result + '  if (splatT > sceneT + 0.45) return;'#10;
+
+  Result := Result + ''#10;
+  Result := Result + '  // fog of war dims enemy splats (player models never hide)'#10;
+  Result := Result + '  float dim = 1.0;'#10;
+  Result := Result + '  if (uFogActive == 1 && isEnemy) {'#10;
+  Result := Result + '    int fw = (uGridDim.x + 3) / 4;'#10;
+  Result := Result + '    int fd = (uGridDim.z + 3) / 4;'#10;
+  Result := Result + '    int fcx = clamp(int(wpos.x) / 4, 0, fw - 1);'#10;
+  Result := Result + '    int fcz = clamp(int(wpos.z) / 4, 0, fd - 1);'#10;
+  Result := Result + '    float vis = float(fogv[uint(fcx + fw * fcz)]);'#10;
+  Result := Result + '    dim = (vis >= 2.0) ? 1.0 : ((vis >= 1.0) ? 0.45 : 0.10);'#10;
+  Result := Result + '  }'#10;
+  Result := Result + ''#10;
+  Result := Result + '  // SOLID DISC SPLAT: the radius covers the neighbouring sample'#10;
+  Result := Result + '  // spacing at the camera distance (pixels per voxel scaled by'#10;
+  Result := Result + '  // 0.13, at least 2.2 px), so the silhouette reads as one solid'#10;
+  Result := Result + '  // body instead of single see-through dots. Simple directional'#10;
+  Result := Result + '  // shading lights the model points from above / in front (the'#10;
+  Result := Result + '  // outward pseudo-normal of the local point against an upper light)'#10;
+  Result := Result + '  // so the rounded body gains volume; the emissive HP strip'#10;
+  Result := Result + '  // segments keep their unshaded glow.'#10;
+  Result := Result + '  float ppxu = (uRes.x * 0.5 * VOX_SIZE.x) / max(dep * uTanFov.x, 1e-4);'#10;
+  Result := Result + '  float rad = clamp(max(2.2, 0.13 * ppxu), 2.2, 7.0);'#10;
+  Result := Result + '  vec3 col;'#10;
+  Result := Result + '  if (isCloud) {'#10;
+  Result := Result + '    vec3 nrm = normalize(vec3(lp.x, lp.y + 0.45, lp.z) + 1e-4);'#10;
+  Result := Result + '    vec3 ldir = normalize(vec3(0.35, 0.80, 0.45));'#10;
+  Result := Result + '    float shade = 0.62 + 0.38 * max(dot(nrm, ldir), 0.0);'#10;
+  Result := Result + '    col = rgb * shade * dim;'#10;
+  Result := Result + '  } else {'#10;
+  Result := Result + '    col = rgb * dim;'#10;
+  Result := Result + '  }'#10;
+  Result := Result + '  // selected friendly Catlings lift only subtly in brightness - the'#10;
+  Result := Result + '  // ground selection ring already marks them, no colour shift'#10;
+  Result := Result + '  if (isSel) col *= 1.08;'#10;
+  Result := Result + '  int ir = int(rad);'#10;
+  Result := Result + '  for (int yy = -ir; yy <= ir; yy++)'#10;
+  Result := Result + '    for (int xx = -ir; xx <= ir; xx++) {'#10;
+  Result := Result + '      ivec2 q = ip + ivec2(xx, yy);'#10;
+  Result := Result + '      if (q.x < 0 || q.x >= int(uRes.x) || q.y < 0 || q.y >= int(uRes.y)) continue;'#10;
+  Result := Result + '      float dpx = sqrt(float(xx * xx + yy * yy));'#10;
+  Result := Result + '      if (dpx > rad) continue;'#10;
+  Result := Result + '      // disc falloff: fully solid at the centre, easing out at the rim'#10;
+  Result := Result + '      float a = clamp(1.0 - dpx / max(rad, 1.0), 0.0, 1.0);'#10;
+  Result := Result + '      vec4 dst = imageLoad(imgOut, q);'#10;
+  Result := Result + '      float qSceneT = dst.a * 320.0;'#10;
+  Result := Result + '      if (splatT > qSceneT + 0.45) continue;'#10;
+  Result := Result + '      imageStore(imgOut, q, vec4(mix(dst.rgb, col, a), dst.a));'#10;
+
+
+
+  Result := Result + '    }'#10;
+  Result := Result + '}'#10;
+end;
+
+{------------------------------------------------------------------------------
+  SRC_SHADOWS - grounded contact shadows beneath the living units.
+  The host uploads one record per living unit (binding 18, 8 floats:
+  X, Z, ground-surface Y, height above ground AGL, footprint radius, kind,
+  spare, spare) - units inside a covered bore (a terrain roof above their
+  head) and enemy units the player side cannot currently see carry no
+  record at all, so a hidden unit never casts a telltale shadow. One
+  thread per record projects the contact point onto the render camera,
+  occlusion-checks the eye-to-ground segment against the heightmap image
+  (binding 2) and blends a soft dark, slightly flattened ellipse into the
+  final image: the centre drifts a little away from the horizontal sun
+  direction (time-of-day driven, mirrored from SRC_RENDER), the alpha
+  sits tight and dark on ground contact (~0.40) and fades smoothly as
+  airborne helis climb (1 / (1 + AGL * 0.14)), while the radius matches
+  the unit footprint and widens slightly with height.
+------------------------------------------------------------------------------}
+function SRC_SHADOWS: AnsiString;
+begin
+  Result := '';
+  Result := Result + '#version 430'#10;
+  Result := Result + 'layout(local_size_x = 64) in;'#10;
+  Result := Result + '// Final image of SRC_RENDER - the shadow ellipse blends into it.'#10;
+  Result := Result + 'layout(rgba8, binding = 0) uniform image2D imgOut;'#10;
+  Result := Result + '// Topmost solid voxel Y per column - the occlusion oracle.'#10;
+  Result := Result + 'layout(r8ui, binding = 2) readonly uniform uimage2D uHeight;'#10;
+  Result := Result + '// One contact-shadow record per living unit (see header).'#10;
+  Result := Result + 'layout(std430, binding = 18) readonly buffer ShadowBuf { float sh[]; };'#10;
+  Result := Result + 'uniform vec2 uRes;'#10;
+  Result := Result + 'uniform vec3 uCamPos;'#10;
+  Result := Result + 'uniform vec3 uCamFwd;'#10;
+  Result := Result + 'uniform vec3 uCamRight;'#10;
+  Result := Result + 'uniform vec3 uCamUp;'#10;
+  Result := Result + 'uniform vec2 uTanFov;'#10;
+  Result := Result + 'uniform int uShadowCount;'#10;
+  Result := Result + '// time of day in hours: drives the sun direction of the offset'#10;
+  Result := Result + 'uniform float uTimeOfDay;'#10;
+  Result := Result + GLSL_COMMON;
+  Result := Result + ''#10;
+  Result := Result + 'const vec3 VOX_SIZE = vec3(0.0125);'#10;
+  Result := Result + 'vec3 gBoxMin = vec3(0.0);'#10;
+  Result := Result + ''#10;
+  Result := Result + '// Sun elevation / direction of the time of day (mirrors SRC_RENDER)'#10;
+  Result := Result + 'float sunElevSh(float tod) {'#10;
+  Result := Result + '  return sin((tod - 6.0) / 12.0 * 3.14159265);'#10;
+  Result := Result + '}'#10;
+  Result := Result + 'vec3 sunDirSh(float tod) {'#10;
+  Result := Result + '  float e = sunElevSh(tod);'#10;
+  Result := Result + '  float a = (tod / 24.0) * 2.0 * 3.14159265 - 1.1;'#10;
+  Result := Result + '  return normalize(vec3(cos(a) * 0.55, max(e, -0.35) * 0.90 + 0.35,'#10;
+  Result := Result + '                           sin(a) * 0.45));'#10;
+  Result := Result + '}'#10;
+  Result := Result + ''#10;
+  Result := Result + 'void main() {'#10;
+  Result := Result + '  gBoxMin = -vec3(uGridDim) * (0.5 * VOX_SIZE);'#10;
+  Result := Result + '  int tid = int(gl_GlobalInvocationID.x);'#10;
+  Result := Result + '  if (tid >= uShadowCount) return;'#10;
+  Result := Result + '  float b = float(tid) * 8.0;'#10;
+  Result := Result + '  // ground contact point of the unit (voxel coordinates)'#10;
+  Result := Result + '  vec3 gpos = vec3(sh[int(b)], sh[int(b + 1.0)], sh[int(b + 2.0)]);'#10;
+  Result := Result + '  float agl = max(sh[int(b + 3.0)], 0.0);'#10;
+  Result := Result + '  float baseR = max(sh[int(b + 4.0)], 0.4);'#10;
+  Result := Result + '  // the shadow centre drifts slightly away from the horizontal sun'#10;
+  Result := Result + '  vec3 sun = sunDirSh(uTimeOfDay);'#10;
+  Result := Result + '  vec2 sunH = normalize(sun.xz + vec2(1e-4, 1e-4));'#10;
+  Result := Result + '  vec3 cpos = vec3(gpos.x - sunH.x * 0.35, gpos.y + 0.06,'#10;
+  Result := Result + '                       gpos.z - sunH.y * 0.35);'#10;
+  Result := Result + '  // contact strength: tight and dark on the ground, fading smoothly'#10;
+  Result := Result + '  // while airborne units climb; the radius widens slightly with height'#10;
+  Result := Result + '  float alpha = 0.40 / (1.0 + agl * 0.14);'#10;
+  Result := Result + '  float R = baseR * (1.0 + min(agl, 12.0) * 0.08);'#10;
+  Result := Result + ''#10;
+  Result := Result + '  // project the contact point onto the render camera (world units)'#10;
+  Result := Result + '  vec3 wpt = gBoxMin + cpos * VOX_SIZE;'#10;
+  Result := Result + '  vec3 d = wpt - uCamPos;'#10;
+  Result := Result + '  float dep = dot(d, uCamFwd);'#10;
+  Result := Result + '  if (dep <= 0.02) return;'#10;
+  Result := Result + '  float sx = dot(d, uCamRight) / (dep * uTanFov.x);'#10;
+  Result := Result + '  float sy = dot(d, uCamUp) / (dep * uTanFov.y);'#10;
+  Result := Result + '  if (abs(sx) > 1.0 || abs(sy) > 1.0) return;'#10;
+  Result := Result + '  ivec2 ip = ivec2(int(uRes.x * 0.5 * (1.0 + sx)),'#10;
+  Result := Result + '                     int(uRes.y * 0.5 * (1.0 - sy)));'#10;
+  Result := Result + '  if (ip.x < 0 || ip.x >= int(uRes.x) || ip.y < 0 || ip.y >= int(uRes.y)) return;'#10;
+  Result := Result + ''#10;
+  Result := Result + '  // OCCLUSION: the eye-to-contact segment must clear the column tops,'#10;
+  Result := Result + '  // so a shadow behind a hill / wall never bleeds through'#10;
+  Result := Result + '  vec3 camVox = (uCamPos - gBoxMin) / VOX_SIZE;'#10;
+  Result := Result + '  vec3 seg = cpos - camVox;'#10;
+  Result := Result + '  for (int s = 1; s < 6; s++) {'#10;
+  Result := Result + '    vec3 sp = camVox + seg * (float(s) / 6.0);'#10;
+  Result := Result + '    int hx = clamp(int(sp.x), 0, uGridDim.x - 1);'#10;
+  Result := Result + '    int hz = clamp(int(sp.z), 0, uGridDim.z - 1);'#10;
+  Result := Result + '    float htop = float(imageLoad(uHeight, ivec2(hx, hz)).r);'#10;
+  Result := Result + '    if (htop >= sp.y + 0.6) return;'#10;
+  Result := Result + '  }'#10;
+  Result := Result + ''#10;
+  Result := Result + '  // soft dark ellipse in screen space (slightly flattened), sized'#10;
+  Result := Result + '  // from the footprint radius in voxels through the pixels-per-voxel'#10;
+  Result := Result + '  // scale at the contact depth'#10;
+  Result := Result + '  float ppxu = (uRes.x * 0.5 * VOX_SIZE.x) / max(dep * uTanFov.x, 1e-4);'#10;
+  Result := Result + '  float prx = clamp(R * ppxu, 2.0, 48.0);'#10;
+  Result := Result + '  float pry = prx * 0.82;'#10;
+  Result := Result + '  int ir = int(prx) + 1;'#10;
+  Result := Result + '  for (int yy = -ir; yy <= ir; yy++)'#10;
+  Result := Result + '    for (int xx = -ir; xx <= ir; xx++) {'#10;
+  Result := Result + '      ivec2 q = ip + ivec2(xx, yy);'#10;
+  Result := Result + '      if (q.x < 0 || q.x >= int(uRes.x) || q.y < 0 || q.y >= int(uRes.y)) continue;'#10;
+  Result := Result + '      float ex = float(xx) / max(prx, 1.0);'#10;
+  Result := Result + '      float ey = float(yy) / max(pry, 1.0);'#10;
+  Result := Result + '      float e = sqrt(ex * ex + ey * ey);'#10;
+  Result := Result + '      if (e > 1.0) continue;'#10;
+  Result := Result + '      // soft rim falloff of the contact shading'#10;
+  Result := Result + '      float fall = 1.0 - smoothstep(0.25, 1.0, e);'#10;
+  Result := Result + '      float a = alpha * fall;'#10;
+  Result := Result + '      vec4 dst = imageLoad(imgOut, q);'#10;
+  Result := Result + '      imageStore(imgOut, q, vec4(dst.rgb * (1.0 - a), dst.a));'#10;
+  Result := Result + '    }'#10;
   Result := Result + '}'#10;
 end;
 
