@@ -2,3 +2,8 @@
 Source: https://sketchfab.com/3d-models/toon-cat-free-b2bd1ee7858444bda366110a2d960386
 License: Creative Commons Attribution 4.0 International (CC BY 4.0) - https://creativecommons.org/licenses/by/4.0/
 Changes: None (remove this line or describe edits if you modified the model)
+
+"Rat" by Poly by Google
+Source: https://poly.pizza/m/6hsesZHvcPI
+License: Creative Commons Attribution (CC BY) - https://creativecommons.org/licenses/by/4.0/
+Changes: Renamed file to Rat.glb
