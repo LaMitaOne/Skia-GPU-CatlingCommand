@@ -20,6 +20,7 @@ v0.4: https://youtu.be/YC0kA5TJYKI
 ### Destructible 3D Falling-Sand Battlefield
 * **Live GPU voxel physics**: Sand, salt, gunpowder, and collapsed rubble slide into natural 3D piles; liquids flow and displace each other; fire, lava, and acid react with wood, plants, and oil; explosions carve real craters into the terrain.
 * **Seeded arenas, biomes & dam breach**: Random terrain layouts with flat bases, sand-castle walls, dunes, hills, sealed lake basins, river trenches, sand fords, oasis trees seated on locally flat ground, a **Snow** biome (bright compacted surface crust over dark subsoil), and an optional curved destructible retaining dam holding back an elevated reservoir with a dry upper-bank terrace and connecting ramp.
+* **OpenRA map import**: Load and cycle maps from `OpenRAMaps\` via **Load OpenRA Map** in the HUD toolbar (with a **Download OpenRA** link to `https://openra.net` in **Settings**), mapping `DESERT`, `TEMPERAT`, and `SNOW` / `WINTER` tilesets, water, clear ground, road lanes, cliff plateaus, `mpspawn` base/silo sites, destructible voxel trees, low `mtWall` fences, and `mtNitro` / `mtOil` barrel clusters onto the active grid.
 * **Scalable world sizes**: 16 presets from `96x48x96` up to `2048x48x2048`—including tall cubic compact worlds (`96x96x96` and `128x128x128`)—with bottom-up `FGridY`-anchored terrain heights and a transparent, material-colored minimap.
 * **Level progression & sandbox mode**: Clearing all enemy ground units, helicopters, and structures triggers a `VICTORY` banner and advances to a fresh seeded arena; **Only Build** turns off enemy AI, spawns, and incoming fire so you can experiment freely.
 
@@ -27,16 +28,16 @@ v0.4: https://youtu.be/YC0kA5TJYKI
 
 
 ### Units & Direct Control
-* **Shared RTS roster**: Select, box-select, move, and attack with **Catlings**, **Tanks**, and **Helicopters** from one list, spawn more anytime with **Catling +**, **Tank +**, and **Heli +**, and fight enemy forces that include patrolling and reinforcing helicopters with 3D separation.
-* **Catlings**: Compact units with muted dark camo, animated legs, wagging tails, backpack laser emitters (two-stage beam glow and short afterglow), and health-dimmed eyes.
-* **Tanks**: Muted dark camo, chamfered side skirts, rear engine louvers, team-colored side shield plates, rotating turrets, rear spine health bars, terrain slope alignment (`pitch` and `roll`), dual track marks on sand, and a buried state—pile enough bulk material over a tank and it gets stuck until Catlings dig it free.
-* **Helicopters**: Fly straight over trenches, water, and sand piles without pathfinding detours, tilting forward in flight, casting angled searchlights at dusk and night, and showing damage on their rotor tint.
+* **Shared RTS roster**: Select, box-select, move, and attack with **Catlings**, **Tanks**, and **Helicopters** from one list, spawn more anytime with **Catling +**, **Tank +**, and **Heli +**, and fight enemy forces that include **Ratlings** plus patrolling and reinforcing helicopters with 3D separation.
+* **Catlings & Ratlings**: Loaded from `models\toon_cat_free.glb` and `models\Rat.glb` as solid shaded, depth-occluded splats with per-unit Catling coat colours (ginger, brown, slate grey, warm cream), tabby stripes, front eyes, procedural diagonal leg stride, subtle body bob, speed-scaled tail wag, diegetic glowing tail HP bars driven by `hpRamp(hpf)`, **Tactical Zoomies** speed bursts, and combat **Acid Hairballs**.
+* **Tanks**: Muted dark camo, chamfered side skirts, rear engine louvers, team-colored side shield plates, rotating turrets, rear spine health bars, terrain slope alignment (`pitch` and `roll`), dual track marks on sand, and a buried state—pile enough bulk material over a tank and it gets stuck until Catlings dig it free and tow it back onto level ground.
+* **Helicopters**: Fly straight over trenches, water, and sand piles without pathfinding detours, tilting forward in flight, casting angled searchlights at dusk and night, spinning a side-mounted vertical tail rotor, and showing damage on their rotor tint.
 * **Direct unit takeover**: Press **F** (or click **Control**) to steer the selected Catling, Tank, or Helicopter directly with `WASD` and 3D mouse aiming (tracked by unit serial so losing a unit never hands control to an enemy); press **F** or **Esc** to hand it right back to RTS command.
 * **Team debris**: Destroyed units scatter loose team-colored armor cubes that fall and settle on the sand.
 
 ### Digging, Rocket Silos & Mortars
-* **Dig tool**: Short-click or dig close to a buried tank to send Catlings to excavate a rounded bowl pit and free trapped vehicles without piling spoil mounds behind them; click and drag to carve a tunnel lined with destructible `mtWall` ceiling and side shoring so passages hold under hills until blasted open.
-* **Destructible rocket silos**: Each base has a rocket silo anchor on the ground. While your silo stands, **Mortar** launches sky-clamped parabolic arcs of **Blast**, **Sand**, **Water**, **Oil**, **Lava**, or **Nitro** with volumetric fire-and-smoke trails across the map at your crosshair; lose the silo and mortar fire locks (`SILO LOST`) until reset.
+* **Dig & 3x3 sloped tunnels**: Short-click or dig close to a buried tank to send Catlings to excavate a rounded bowl pit, free trapped vehicles, and tow them onto open dry ground; click and drag to carve a clean `3x3` sloped bore (`TargetDepth = 5.0` voxels with smooth entry/exit ramps) so Catlings and Tanks travel along the tunnel floor beneath intact overhead roofs.
+* **Destructible rocket silos**: Each base has a rocket silo anchor on the ground rendered cleanly from oblique to overhead views. While your silo stands, **Mortar** launches sky-clamped parabolic arcs of **Blast**, **Sand**, **Water**, **Oil**, **Lava**, or **Nitro** with volumetric fire-and-smoke trails across the map at your crosshair; lose the silo and mortar fire locks (`SILO LOST`) until reset.
 
 <img height="300" alt="Unbenannt" src="https://github.com/user-attachments/assets/2ac5bad0-303e-4be8-ba61-64262c5c1515" />
 
@@ -45,7 +46,7 @@ v0.4: https://youtu.be/YC0kA5TJYKI
 * **Clouds, weather & Fog of War**: Multi-altitude drifting cloud decks visible from both top-down and upward views, `WeatherMode` (`Auto`, `Clear`, `Rain`, `Snow`), and Fog of War with dark mist banks that hide enemy overlays and minimap dots outside active sight.
 * **Sound effects & ambience**: Randomized explosion and payload-specific mortar impact sounds (`sfx\impact\`), looping unit movement sounds (`sfx\move\`) that stop on arrival or destruction, optional `rain.wav` and `farm.wav` ambience loops (`sfx\ambience\`), and match outcome cues (`sfx\menu\`).
 * **Selectable render styles**: Switch live between **Voxel** (crisp edges with rock strata on steep cliffs and softer neighborhood normals on natural ground), **Brick** (top-face studs and subtle plastic specular), and **Toon** (three-band cel shading with ink outlines).
-* **Ground feedback & tabbed sidebar**: Flat ground selection rings tinted by unit health (green to amber to red), hull wear and cracks, fading track marks and dust puffs, a compact semi-transparent HP stack for selected player units opposite the dockable sidebar, and **Play** / **Settings** tabs whose options persist across resets and new seeds (with the info/FPS overlay toggleable in **Settings**).
+* **Context command bar, ground feedback & tabbed sidebar**: A semi-transparent dark rounded bottom-center command bar appears whenever friendly units are selected (with shared `Move`, `Stop`, `Control`, `Clear` plus unit-specific `Dig`, `Tunnel`, `Acid`, `Mortar`, `Hold`, `Attack`, and `Hover` buttons), alongside flat ground selection rings tinted by unit health (green to amber to red), hull wear and cracks, fading track marks and dust puffs, a compact semi-transparent HP stack for selected player units opposite the dockable sidebar, and **Play** / **Settings** tabs whose options persist across resets and new seeds (with the info/FPS overlay toggleable in **Settings**).
 
 <img height="300" alt="1" src="https://github.com/user-attachments/assets/31119409-ef60-4ee8-b413-42f2464ad4bf" />
 
@@ -59,10 +60,9 @@ v0.4: https://youtu.be/YC0kA5TJYKI
 * **WASD / Arrow keys**: Pan camera, or steer the controlled unit.
 * **G**: Dig ahead while in direct control.
 * **Q / E**: Adjust camera height, helicopter altitude, or catling actions in direct control.
-* **F / Esc**: Enter or exit direct control on the selected unit.
+* **F / Esc**: Enter or exit direct control on the selected unit (or cancel an active pick mode).
 * **F1 – F4**: Build/RTS, Mortar, Heli, and Only Build modes.
 * **Home**: Reset camera view.
-
 
 ## Running
 
