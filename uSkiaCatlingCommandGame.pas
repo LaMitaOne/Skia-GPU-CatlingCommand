@@ -430,7 +430,6 @@ type
     FireCd, Respawn: Single;
     RocketSide: Integer;
   end;
-
   { Heli input state, filled by the host from the keyboard (worker thread);
     drives the FHeli respawn mirror (the unified direct control uses
     TSbxControlInput below). }
@@ -706,7 +705,6 @@ type
     FTankMoveSnd: Pointer;
     FHeliMoveSnd: Pointer;
     FCatMoveSnd: Pointer;
-
 
     { sandbox flow }
     FOnlyBuild: Boolean;      // AI / enemy spawns / enemy fire disabled
@@ -1217,7 +1215,6 @@ begin
   SBXSeed := SBXSeed * 1664525 + 1013904223;
   Result := (SBXSeed shr 8) and $FFFFFF / 16777216.0;
 end;
-
 { =============================================================================
   TSbxUnit
 ============================================================================= }
@@ -1931,7 +1928,6 @@ procedure TSandboxGame.SetWeather(AWeather: Integer);
 begin
   FWeather := EnsureRange(AWeather, 0, 2);
 end;
-
 
 { SPARSE PRECIPITATION. Rain (FWeather = 1) seeds 1 to 2 random open-sky
   cells per tick with water, snow (FWeather = 2) with SBX_MAT_SNOW, both near
@@ -2647,7 +2643,6 @@ begin
  // if Assigned(FAudio) then
  //   FAudio.PlayLiveNote(36, 0.9);
 end;
-
 { Applies the blast damage of one projectile to every unit around the
   centre: each unit takes EXACTLY ONE hit per blast, its size scaled by
   the radial falloff between the blast centre and the unit centre (no
@@ -3442,7 +3437,6 @@ begin
   end;
   Result := True;
 end;
-
 { TERRAIN LINE OF SIGHT for direct-fire weapons. The segment runs from the
   shooter muzzle to the target centre in 1.0-voxel steps; the first and
   last 1.5 voxels around both combatants are skipped (a muzzle inside a
@@ -3486,7 +3480,6 @@ begin
   end;
   Result := True;
 end;
-
 { True while an intact solid roof stands above the unit: the heightmap
   (topmost solid voxel of its column, armour and gases excluded) rises
   more than 3 voxels over the unit's standing level. Units inside a
@@ -3498,7 +3491,6 @@ begin
     Exit;
   Result := HeightAt(Round(U.CX), Round(U.CZ)) > U.PosY + 3.0;
 end;
-
 { Face-to-face portal sight: the observer stands within 3.5 voxels and
   2.5 height of the target, and the three midpoint samples between the
   two (at Target.PosY + 1.0, i.e. eye height inside the bore) pass
@@ -3539,7 +3531,6 @@ begin
   end;
   Result := True;
 end;
-
 { Can ViewerSide see Target? Own-side units are always fully visible,
   selectable and commandable (tunnels never hide a unit from its owner).
   A target on the open surface is always visible. A unit inside a covered
@@ -3569,7 +3560,6 @@ begin
       Exit(True);
   end;
 end;
-
 { Quietly retires a unit of the enemy army (Only Build switch). Living
   units stamp NO armor voxels into the grid, so there is no footprint left
   to clear - the unit simply disappears from the list. }
@@ -4754,7 +4744,6 @@ begin
       StampUnit(U);
   end;
 end;
-
 { =============================================================================
   BURIED TANKS
 ============================================================================= }
@@ -4964,7 +4953,6 @@ begin
     end;
   end;
 end;
-
 
 { =============================================================================
   CATLING 1:1 DIG
@@ -5378,7 +5366,6 @@ var
   BX, BZ, Q, QMin, QMax, CYi, SY, YTop: Integer;
   Blocked: Boolean;
   Dug: TSBXDugCell;
-
   { Bore centre height at parameter T: ramp down from the start surface,
     hold the floor, ramp back up to the end surface. }
 
@@ -6059,7 +6046,6 @@ begin
       U.AcidCooldown := 3.0;   // nothing to spit at - retry shortly
   end;
 end;
-
 { Spits one acid hairball: a short-range pkShell arc carrying the
   SBX_MAT_ACID_ID payload from the catling's mouth to the target cell
   (0.55 s flight, gravity solved backwards so it lands exactly there). }
@@ -6090,7 +6076,6 @@ begin
   { a brief green cough flash at the mouth }
   SpawnFlash(OX, OY, OZ, 1.0, 0.35, 0.85, 0.30, 0.5);
 end;
-
 { Impact of an acid hairball: stamps a compact MAT_ACID blob at the impact
   cell, deals 18.0 splash damage inside radius 2.2 with the usual radial
   falloff and flashes a green acid burst. }
@@ -6162,7 +6147,6 @@ begin
   while FSteamPuffs.Count > 16 do
     FSteamPuffs.Delete(0);
 end;
-
 { Lateral breath strength a catling feels at (X, Z): the closest live puff
   contributes up to SBX_STEAM_CATLING_NUDGE (<= 0.05 voxels / tick), falling
   off quadratically over the 2-voxel puff radius. 0.0 = no puff in reach -
@@ -6417,7 +6401,6 @@ begin
   if Climb > 0.05 then
     SpeedFactor := 1.0 - (EnsureRange(ArcTan(Climb), 0.0, SBX_SLOPE_MAX_ANG) / SBX_SLOPE_MAX_ANG) * (1.0 - SBX_SLOPE_SPEED_MIN);
 end;
-
 { =============================================================================
   HYBRID SDF TREE ANCHORS
 ============================================================================= }
@@ -6830,7 +6813,6 @@ begin
     OrderUnit(U, TX, TZ);
   end;
 end;
-
 { Full stop of the selection: every unit drops its path, flight target,
   attack target and dig order and releases its cover; a running zoomie
   burst of a catling ends with it. }
@@ -6866,7 +6848,6 @@ begin
     end;
   end;
 end;
-
 { Hold position of the tanks: the hulls stop driving (path and flight
   target cleared) while the explicit attack target and the auto-acquired
   fire stay armed - a dug-in tank keeps shooting. }
@@ -6888,7 +6869,6 @@ begin
     U.AtkZ := -1;
   end;
 end;
-
 { Hover in place of the helis: the flight target clears so the machines
   hold their current spot in the air. }
 procedure TSandboxGame.OrderSelectedHover;
@@ -6907,7 +6887,6 @@ begin
     U.VelZ := 0;
   end;
 end;
-
 { Combat acid hairball at a point: every selected catling whose acid
   cooldown has expired spits one arc at the target cell; not-ready
   catlings simply skip (their own cooldown keeps ticking). }
@@ -6927,7 +6906,6 @@ begin
     SpitAcidHairball(U, TX, TY, TZ);
   end;
 end;
-
 { Kind bitmask of the current selection (bit 0 catling, bit 1 tank,
   bit 2 heli) - the host derives the command bar button set from it and
   the bar hides completely at zero. }
@@ -7522,7 +7500,6 @@ begin
         U.CatchCooldown := Max(0.0, U.CatchCooldown - Dt);
     end;
 
-
   // "Only Build" just switched on: remove the enemy army now - after the
   // list reset above, so its armor clears survive into this tick's upload.
   if FOnlyBuildCleanup then
@@ -7649,7 +7626,6 @@ begin
       FControlledUnitIdx := -1;
   end;
 end;
-
 //----------------------------------------AUDIO
 
 function TSandboxGame.ResolveSfxPath(const SubDir, FileName: string): string;
@@ -7658,7 +7634,6 @@ begin
   if not FileExists(Result) then
     Result := '';
 end;
-
 { Audio listener mirror of the render camera (voxel coordinates + the
   normalized horizontal right vector). The host refreshes it every frame;
   CalcSpatialMix reads it for every spatialized sound. }
@@ -7682,7 +7657,6 @@ begin
     FAudio.SetMasterVolume(Value);
 end;
 
-
 { Camera-relative stereo mix of a voxel-space sound position: the gain
   falls linearly from full at 18 voxels listener distance to 0.08 at 113
   voxels; the pan is the horizontal offset projected onto the listener's
@@ -7696,7 +7670,6 @@ begin
   Gain := EnsureRange(1.0 - (D - 18.0) / 95.0, 0.08, 1.0);
   Pan := EnsureRange((WX - FAudioCamX) * FAudioRightX + (WZ - FAudioCamZ) * FAudioRightZ, -0.85, 0.85);
 end;
-
 { One-shot sound at a voxel position: distance gain + stereo pan follow
   the camera listener. Assumes the audio engine takes the pan as a third
   argument of PlaySoundEffect (mono / centered callers keep the plain
@@ -7942,8 +7915,6 @@ begin
   if FAudioMuted then
     StopAllMovementSfx;
 end;
-
-
 
 //----------------------------------------
 

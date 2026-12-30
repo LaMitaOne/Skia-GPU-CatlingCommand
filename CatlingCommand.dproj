@@ -147,6 +147,7 @@
         <DCCReference Include="uOpenRAMapLoader.pas"/>
         <DCCReference Include="Yutani.Audio.pas"/>
         <DCCReference Include="Yutani.MeshLoader.pas"/>
+        <DCCReference Include="Yutani.SkiaIntro.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>
         </BuildConfiguration>

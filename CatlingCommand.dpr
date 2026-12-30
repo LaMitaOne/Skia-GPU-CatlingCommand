@@ -10,7 +10,8 @@ uses
   uSkiaCatlingCommandGame in 'uSkiaCatlingCommandGame.pas',
   uOpenRAMapLoader in 'uOpenRAMapLoader.pas',
   Yutani.Audio in 'Yutani.Audio.pas',
-  Yutani.MeshLoader in 'Yutani.MeshLoader.pas';
+  Yutani.MeshLoader in 'Yutani.MeshLoader.pas',
+  Yutani.SkiaIntro in 'Yutani.SkiaIntro.pas';
 
 {$R *.res}
 

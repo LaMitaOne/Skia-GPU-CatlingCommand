@@ -5,7 +5,6 @@
   (uSkiaCatlingCommando3D.pas). Every shader is returned by a function
   (SRC_...: AnsiString) so the Delphi compiler never has to fold huge
   constant concatenations.
-
   Compute passes driven by the host:
     1. SRC_COMMANDS   CPU command list (brush strokes, clear, seeded terrain).
     2. SRC_UNITS      one-shot unit voxel stamps (team debris cubes, wreck
@@ -23,11 +22,9 @@
                       terrain through the heightmap image.
    10. SRC_SHADOWS    grounded contact shadows beneath the living units,
                       height-scaled and offset against the sun direction.
-
   NVIDIA GLSL compatibility:
     - No variable is named "packed" (reserved layout-qualifier keyword).
     - No dynamic vector/matrix component indexing.
-
   Author:  Lara Miriam Tamy Reschke
   License: MIT
 *******************************************************************************}
@@ -35,49 +32,38 @@
 unit uSkiaCatlingCommand3DShaders;
 
 interface
-
 // Applies the CPU command list (brush / clear / presets) to the current grid.
 
 function SRC_COMMANDS: AnsiString;
-
 // 3D explosion pass: applies queued blasts + queues fresh detonations.
 function SRC_DETONATE: AnsiString;
-
 // Movement intents + atomic destination claims.
 function SRC_PLAN: AnsiString;
-
 // Claim resolution into the ping-pong grid + receiver-side reactions.
 function SRC_PHYSICS: AnsiString;
-
 // Per-pixel 3D DDA raymarcher + mouse pick.
 function SRC_RENDER: AnsiString;
-
 // Point-splat pass of the optional local .glb soldier models: one thread
 // per model point / HP-strip segment, projected onto the render camera,
 // occluded by the voxel terrain through the heightmap image and blended
 // into the final image SRC_RENDER wrote.
 function SRC_MODELS: AnsiString;
-
 // Grounded contact shadows: one thread per living unit record, drawing a
 // soft dark ellipse onto the terrain surface under the unit (height-scaled
 // alpha and radius, offset against the sun direction, occlusion-checked
 // against the heightmap so tunnelled units never betray themselves).
 function SRC_SHADOWS: AnsiString;
-
 // One thread per (x,z) column: writes the topmost solid voxel (excluding
 // gases + unit armor) into an R8UI height texture, and the surface material
 // of that topmost voxel into a second R8UI texture (binding 3) - the minimap
 // colours itself with the REAL terrain materials instead of a flat ramp.
 function SRC_HEIGHTMAP: AnsiString;
-
 // One thread per 8x8x8 block: occupancy texture for the DDA empty-air skip.
 function SRC_OCCUPANCY: AnsiString;
-
 // Applies the CPU-side unit voxel stamps (clear phase + write phase).
 function SRC_UNITS: AnsiString;
 
 implementation
-
 {------------------------------------------------------------------------------
   Shared GLSL block: grid constants, material ids, voxel packing, helpers.
   Concatenated into every SRC_ shader below.
@@ -272,10 +258,8 @@ begin
   Result := Result + '}'#10;
   Result := Result + 'const uint DIR_STAY = 13u;'#10;
 end;
-
 {------------------------------------------------------------------------------
   SRC_COMMANDS: applies the CPU-side command list to the CURRENT grid.
-
   Command record = 8 uints:
     [0]    type: 1 = sphere, 2 = clear, 3 = box, 4 = hollow cylinder shell (Y axis)
                   5 = seeded rolling topography (soil body, biome crust,
@@ -643,10 +627,8 @@ begin
   Result := Result + '  vx[idx] = cur;'#10;
   Result := Result + '}'#10;
 end;
-
 {------------------------------------------------------------------------------
   SRC_DETONATE: 3D explosion pass.
-
   Blast queue layout (uint SSBO): [0] = count, then voxelIdx, radius*4, force
   triples starting at element 1. Two queues ping-pong: the read queue was
   filled last frame, the write queue is filled now and read next frame.
@@ -811,10 +793,8 @@ begin
   Result := Result + '}'#10;
 end;
 
-
 {------------------------------------------------------------------------------
   SRC_PLAN: movement intents + atomic destination claims.
-
   Every dynamic voxel picks exactly one target in its 27-neighbourhood
   (the 2D falling-sand rules lifted into 3D) and claims it with an
   atomicCompSwap on the claim SSBO. PHYSICS validates the claims afterwards,
@@ -1037,13 +1017,11 @@ begin
   Result := Result + '  pl[idx] = plan;'#10;
   Result := Result + '}'#10;
 end;
-
 {------------------------------------------------------------------------------
   SRC_PHYSICS: resolves the claims into the NEXT grid (ping-pong SSBO) and
   applies all cellular-automata reactions, expressed RECEIVER-SIDE (every
   voxel only ever writes its own next state, which keeps the pass race-free
   without atomics).
-
   Consistency protocol (identical predicate on both endpoints):
     Arrival  at i: cl[i] = m  AND (cl[m] free OR mutual swap pair)
     Departure of i: cl[t(i)] = i AND cl[i] free
@@ -1460,10 +1438,8 @@ begin
   Result := Result + '  if (res != cur) markBrick(p);   // reaction changed the cell: brick dirty'#10;
   Result := Result + '}'#10;
 end;
-
 {------------------------------------------------------------------------------
   SRC_RENDER: per-pixel 3D DDA voxel raymarcher with the CHAOS particle look.
-
   - Surface culling: the DDA stops at the first opaque voxel, hidden interior
     voxels are never shaded.
   - Translucency: liquids & gases are accumulated front-to-back with soft
@@ -3654,10 +3630,8 @@ begin
   Result := Result + '  }'#10;
   Result := Result + '}'#10;
 end;
-
 {------------------------------------------------------------------------------
   SRC_HEIGHTMAP: compact ground/collision map.
-
   One thread per (x,z) column scans from the top for the first non-empty,
   non-gas, non-armor voxel and stores its Y in an R8UI texture (read back by
   the CPU via ping-pong PBOs - see uSkiaCatlingCommando3D.pas). Used for A*
@@ -3721,10 +3695,8 @@ begin
   Result := Result + '  imageStore(imgBedY, xz, uvec4(uint(bed), 0u, 0u, 0u));'#10;
   Result := Result + '}'#10;
 end;
-
 {------------------------------------------------------------------------------
   SRC_OCCUPANCY: coarse 8x8x8 block occupancy for the RENDER raymarcher.
-
   A block counts as occupied as soon as ANY of its 512 voxels is non-empty.
   The DDA in SRC_RENDER skips whole empty blocks with one imageLoad, which
   removes the empty-air ray cost on the integrated GPU target.
@@ -3755,10 +3727,8 @@ begin
   Result := Result + '  imageStore(imgOcc, b, uvec4(uint(occ), 0u, 0u, 0u));'#10;
   Result := Result + '}'#10;
 end;
-
 {------------------------------------------------------------------------------
   SRC_UNITS: applies the CPU unit voxel stamps to the CURRENT grid page.
-
   LIVING UNITS STAMP NOTHING - they are rendered fluidly by their procedural
   3D SDFs (evalCatlingSDF / evalTankSDF / heli SDF). The armor records this
   pass receives are EXCLUSIVELY the loose team debris cubes a unit scatters
@@ -3767,14 +3737,11 @@ end;
   to rest on the sand - blue (player) / red (enemy) rubble that keeps the
   battlefield legible. Wreck debris (wood / gunpowder / team armor), mortar
   payload balls and the ID-tagged debris clears ride the same buffer.
-
   Buffer layout (uint SSBO, uploaded by the host): the FULL list is applied
   exactly once per simulation tick.
-
     stamps[0] = clear count, stamps[1] = write count,
     then records of 4 uints:  x, y, z, sfield
     (clear records first, then write records).
-
   sfield bit layout (deliberately mirrors packVox where possible):
     [0..4]   material id (clear records: 0 = plain armor clear)
     [13..19] optional knockback velocity (payload balls / wreck debris)
@@ -3782,7 +3749,6 @@ end;
     [21..25] wreck cluster id 1..31 - armor and wreck debris voxels carry
              this lineage id inside their (otherwise unused) spawn bits
     [26]     clear mode flag - remove ID-tagged wreck debris at this cell
-
   Two phases (separate dispatches over the same buffer):
     phase 0 - clear: removes ONLY unit armor voxels (never terrain), or -
               with bit 26 set - wreck debris (wood / gunpowder / team
@@ -3895,7 +3861,6 @@ begin
   Result := Result + '  }'#10;
   Result := Result + '}'#10;
 end;
-
 {------------------------------------------------------------------------------
   SRC_MODELS - point-splat pass of the optional local .glb soldier models.
   The host loads the per-side point sets (toon cat / rat) once at startup,
@@ -4168,7 +4133,6 @@ begin
   Result := Result + '    }'#10;
   Result := Result + '}'#10;
 end;
-
 {------------------------------------------------------------------------------
   SRC_SHADOWS - grounded contact shadows beneath the living units.
   The host uploads one record per living unit (binding 18, 8 floats:

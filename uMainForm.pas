@@ -46,7 +46,7 @@ begin
   FYutaniIntro.LogoPath := ExtractFilePath(ParamStr(0)) + 'cat.png';
   FYutaniIntro.TextString := '';
   FYutaniIntro.Start;
-  Caption := 'Skia GPU Catling Command';
+  Caption := 'Catling Command';
   Width := 1280;
   Height := 760;
   FCatlingCommand := TSkiaCatlingCommando3D.Create(Self);

@@ -1,15 +1,12 @@
 {*******************************************************************************
   TSkiaCatlingCommand3D v0.71 (Skia4Delphi + OpenGL 4.3 Compute Shader Hybrid)
 ********************************************************************************
-
   Real-time 3D voxel falling-sand RTS ("Catling Command") rendered inside an
   FMX Skia4Delphi control (TSkiaCustomThreadedBase derivative), visually
   inspired by the glowing, soft-particle look of Yutani C.H.A.O.S.
-
   The whole simulation lives on the GPU. A dedicated offscreen OpenGL 4.3
   Core context is created inside the background render thread and drives
   the compute passes of the fixed 25 Hz tick:
-
     1. COMMANDS  - applies brush strokes, clear commands and seeded arena
                    generation (bases, silos, hills, lakes/fords, trees).
     2. UNITS     - applies one-shot voxel stamps (team debris cubes, wreck
@@ -28,12 +25,10 @@
                    splats, translucency with depth absorption, desert sun,
                    short shadows, edge AO, procedural 3D SDF units/silos,
                    two-stage laser beams, track marks and flat dust veils.
-
   The finished frame is wrapped zero-overhead via TSkImage.MakeFromRaster
   (GL_BGRA -> BGRA8888, async ping-pong PBO readback) and composited onto the
   Skia canvas together with a clickable, dockable sidebar (left or right),
   transparent material-coloured minimap and status overlay.
-
   World: twenty-three presets from 64x48x64 up to 2048x48x2048 (every
   axis a multiple of 8, two tall cubic compact sizes 96x96x96 /
   128x128x128, and a 16:9-like rectangular family up to 512x64x288) in a
@@ -43,7 +38,6 @@
   NativeInt sizes with glGetError OOM fallback), uGridDim passes the active
   bounds, and the ground line stays low (Y = 18..22 at Y = 48 / Y = 24..28
   at Y = 64).
-
   RTS features: full unit list (sukTank, sukSoldier / Catling, sukHeli)
   with unified direct control via FControlledUnitIdx (F / Control button
   cycles the camera exterior -> interior -> off, Esc returns to RTS),
@@ -54,7 +48,6 @@
   dig tool (hide hole / tunnel), the FX SSBO (binding 11) for track marks
   (96) and dust (32), drifting puff clouds and a coarse fog-of-war grid
   (binding 12).
-
   Controls:
     - Left mouse  : paint selected material (cursor sphere shown), fire
                     mortar in Mortar mode, fire rocket in Heli mode, box /
@@ -67,10 +60,8 @@
     - Q / E       : camera height (or heli altitude / catling special & dig).
     - F / Esc     : toggle direct control on selected unit / exit or deselect.
     - F1..F4      : Build/RTS, Mortar, Heli, Only Build. Home resets view.
-
   Author:  Lara Miriam Tamy Reschke
   License: MIT
-
 *******************************************************************************}
 
 unit uSkiaCatlingCommand3D;
@@ -81,6 +72,7 @@ interface
 
 uses
   System.SysUtils, System.Types, System.Classes, System.Math, System.UITypes,
+  System.IOUtils, System.Generics.Collections,
   System.SyncObjs, Winapi.Windows, Winapi.ShellAPI, FMX.Types, FMX.Controls,
   FMX.Skia, FMX.Dialogs, System.Skia, Yutani.MeshLoader, uSkiaCustomThreadedBase,
   uSkiaCatlingCommand3DShaders, uSkiaCatlingCommandGame, uOpenRAMapLoader;
@@ -133,7 +125,6 @@ const
   TICK_HZ = 25;
   TICK_INTERVAL = 1.0 / TICK_HZ;
   MAX_TICKS_PER_FRAME = 4;
-
   { Command buffer (8 uints per command, see SRC_COMMANDS). The seeded
     arena builds inside ~500 commands; an imported OpenRA map streams its
     terrain as run-length box commands, so 4096 slots keep a full import
@@ -152,7 +143,6 @@ const
   { Blast queue: [0] = count, then voxelIdx, radius*4, force triples }
   BLAST_QUEUE_MAX = 16;
   BLAST_QUEUE_UINTS = 64;
-
   { CPU blast queue of the game layer (mortar / rockets / shells) }
   MAX_CPU_BLASTS = 48;
   { Unit voxel stamps (clear + write records of 4 uints) }
@@ -167,7 +157,6 @@ const
     selection ring of SRC_RENDER). }
   MAX_SDF_UNITS = 144;
   SDF_UNIT_FLOATS = 15;
-
   { Active projectile trail buffer (binding 15) - one record of 8 floats
     per live projectile of the game layer: position xyz, velocity xyz
     (voxels/s), kind + team (0 mortar, 1 rocket, 2 shell +8 enemy), age
@@ -175,18 +164,15 @@ const
     soft volumetric fire trail from these records. }
   MAX_PROJ_TRAILS = 48;
   PROJ_TRAIL_FLOATS = 8;
-
   { Hybrid SDF tree canopy buffer (binding 13) - one record of 8 floats
     per tree anchor: X, Y, Z, crown radius, trunk height, sway phase,
     palm flag, spare (mirrors TSBXTree of the game layer). }
   MAX_TREES = 64;
   TREE_FLOATS = 8;
-
   { Brick occupancy (binding 14): one uint per 4x4x4-voxel brick. The
     PLAN / PHYSICS passes keep it awake around moving cells; SRC_RENDER
     skips empty air bricks in a single read during the DDA. }
   BRICK_OCC_BINDING = 14;
-
   { Optional local .glb soldier models (SRC_MODELS): the per-side point
     clouds (side 0 = models\toon_cat_free.glb, side 1 = models\Rat.glb)
     live in the ModelPts SSBO (binding 16, 8 floats per point: x, y, z,
@@ -200,7 +186,6 @@ const
   MODEL_XF_FLOATS = 16;
   MODEL_PT_BINDING = 16;
   MODEL_XF_BINDING = 17;
-
   { Grounded contact shadows (SRC_SHADOWS): one record of 8 floats per
     living unit (X, Z, ground-surface Y, AGL, footprint radius, kind,
     spare, spare) rides the ShadowBuf SSBO (binding 18); the pass blends
@@ -209,17 +194,14 @@ const
   MAX_SHADOW_RECS = 144;
   SHADOW_REC_FLOATS = 8;
   SHADOW_BINDING = 18;
-
   { Render scale while the camera moves: 0.75x per axis strictly during
     active orbit / pan / wheel zoom, returning to 1.0x at rest. }
   CAMERA_MOVE_SCALE = 0.75;
-
   { Dam-breach arena: roughly one in four random seeds builds the dam
     layout (deep lower valley + elevated reservoir behind a destructible
     retaining wall; DamWaterY = BaseH + 10). }
   DAM_CHANCE_MOD = 4;
   DAM_WATER_DY = 10;
-
   { FX render buffer (binding 11) - the track marks (96 records of 7
     floats: X, Z, DirX, DirZ, Width, Age, MaxAge) and the flat dust puffs
     (32 records of 7 floats: X, Y, Z, Radius, Age, MaxAge, pad) of the game
@@ -238,11 +220,9 @@ const
   SIGHT_TANK = 22;
   SIGHT_SOLDIER = 18;
   SIGHT_HELI = 30;
-
   { Pick result: 8 floats (mode, voxelIdx, hit xyz, normal xyz) }
   PICK_DATA_FLOATS = 8;
   PICK_DATA_BYTES = PICK_DATA_FLOATS * 4;
-
   { World-space box of the simulation (mirror of the shader constants) }
   BOX_MIN_X = -0.60;
   BOX_MIN_Y = -0.50;
@@ -251,10 +231,8 @@ const
   BOX_MAX_Y = 0.50;
   BOX_MAX_Z = 0.60;
   VOXEL_WORLD = 0.0125;
-
   { Camera }
   CAMERA_FOV_Y = 52 * PI / 180.0;
-
   { Toolbar button ids }
   BTN_BRUSH_MINUS = 100;
   BTN_BRUSH_PLUS = 101;
@@ -287,7 +265,10 @@ const
     sit above every other range so the shared ToolbarClicked switch stays
     unambiguous. }
   BTN_PAGE_PLAY = 150;            // PageControl tab 1 header "Play"
-  BTN_PAGE_SETTINGS = 151;        // PageControl tab 2 header "Settings"
+  BTN_PAGE_BUILD = 149;           // PageControl tab 2 header "Build"
+  BTN_PAGE_SETTINGS = 151;        // PageControl tab 3 header "Settings"
+  BTN_PROP_FIRST = 2000;          // visible rows of the Build prop browser
+  BUILD_VISIBLE_ROWS = 28;
   BTN_SET_INVX = 152;             // invert orbit drag X
   BTN_SET_INVY = 153;             // invert orbit drag Y
   BTN_SET_INVWHEEL = 154;         // invert wheel zoom
@@ -329,7 +310,6 @@ const
   BTN_SET_DOWNLOAD_OPENRA = 181;  // Settings: open https://resource.openra.net/maps/
   BTN_SET_LOAD_OPENRA = 182;      // Settings: cycle + import next map
   FPS_CAP_VALUES: array[0..5] of Integer = (30, 45, 60, 90, 120, 240);
-
   { BUTTON ID UNIQUENESS TABLE (verified - no duplicate ids anywhere):
       0..16        17 material buttons (ID = index into MATERIAL_BUTTONS)
       100 BTN_BRUSH_MINUS, 101 BTN_BRUSH_PLUS, 102 BTN_RESET
@@ -383,17 +363,14 @@ type
     row (F1..F4 keep their slots) and its ordinal sits BEHIND the four
     UI modes on purpose. }
   TSandboxMode = (sbmBuild, sbmMortar, sbmHeli, sbmOnlyBuild, sbmDig);
-
   { NOTE: TSbxUnitKind (sukTank / sukSoldier) is declared in uSkiaCatlingCommandoGame and used from there. }
 
   { 3D scene presets (also reachable from code via LoadPreset) - the Arena is the single battle field preset. }
   TPowder3DPreset = (pdArena);
-
   { Simple 3D vector used for the orbit camera }
   TVec3 = record
     X, Y, Z: Single;
   end;
-
   {$SCOPEDENUMS ON}
   TMaterialType = (mtEmpty, mtSand, mtWater, mtWall, mtWood, mtFire, mtPowder, mtNitro, mtTap, mtEraser, mtOil, mtLava, mtSteam, mtAcid, mtSalt, mtPlant, mtIce,
     { sandbox battle: unit armor clusters (player cyan / enemy red) }
@@ -403,7 +380,6 @@ type
     { slow-settling physical snow that melts into water on heat }
     mtSnow);
   {$SCOPEDENUMS OFF}
-
 
   { Toolbar button kinds for layout + hit-testing (used on both threads).
     bkDig = the compact shovel button next to Select; bkPage = a PageControl
@@ -432,19 +408,17 @@ type
     GroupRect: TRectF;
     { PageControl tab strip of the right-hand panel: two tabs ("Play" /
       "Settings"), ready for dedicated "Build" / "Sandbox" tabs later. }
-    TabPlay, TabSettings: TRectF;
-    { Active page (0 = Play, 1 = Settings); content below the strip. }
+    TabPlay, TabBuild, TabSettings: TRectF;
+    { Active page (0 = Play, 1 = Settings, 2 = Build); content below strip. }
     Page: Integer;
     ShowLabels: Boolean;
   end;
-
   { One button of the bottom-centre unit command bar. }
   TCmdBarButton = record
     ID: Integer;      // BTN_CMD_* id
     Caption: string;  // short label drawn centred in the rect
     Rect: TRectF;     // screen rect of the button inside the bar
   end;
-
   { Full layout of the command bar - a pure function of (W, H, selected
     kinds) so the drawing (worker thread) and the hit-testing (main thread)
     always agree on the exact rects. }
@@ -453,7 +427,6 @@ type
     Count: Integer;    // live buttons (0 = bar hidden, no selection)
     Buttons: array[0..CMD_BAR_BTN_MAX - 1] of TCmdBarButton;
   end;
-
   { Material toolbar entry (18 materials, same order as the buttons) }
   TMaterialButtonDef = record
     Mat: TMaterialType;
@@ -864,6 +837,15 @@ type
       guarded by FParamLock; the worker applies it live every frame. }
     FPage: Integer;
     FSettings: TCommandSettings;
+    { Build tab catalogue: flat list of teal category headers and sorted
+      .glb entries scanned once from Models\<folder>. }
+    FPropIsHeader: array of Boolean;
+    FPropLabel: array of string;
+    FPropPath: array of string;
+    FPropScroll: Integer;
+    FSelectedPropPath: string;
+    FSelectedPropPts: TArray<TMeshParticlePoint>;
+
     { Settings change notification for the worker (set by the main thread). }
     FSettingsDirty: Boolean;
     { True while the camera is actively moving (orbit drag / pan keys /
@@ -871,7 +853,6 @@ type
     FCameraMoving: Boolean;
     FCameraLastMove: Double;
     FWheelPlaneY: Single;
-
 
     { New compute programs + uniforms }
     FHeightProgram: Cardinal;
@@ -1071,8 +1052,11 @@ type
     { Right-hand PageControl: the shared tab strip plus the Play page (the
       existing controls) and the Settings page (toggles, camera speed and
       the time-of-day slider with the four preset buttons). }
+    procedure ScanBuildPropFolders;
     procedure DrawPageTabs(const ACanvas: ISkCanvas; ViewW, ViewH: Integer);
+    procedure DrawBuildPage(const ACanvas: ISkCanvas; ViewW, ViewH: Integer);
     procedure DrawSettingsPage(const ACanvas: ISkCanvas; ViewW, ViewH: Integer);
+
     procedure DrawCockpit(const ACanvas: ISkCanvas; const APlay: TRectF);
     { Compact control hints + HP of the directly controlled unit, drawn
       instead of the fixed cockpit while the chase camera runs. }
@@ -1167,7 +1151,6 @@ const
   WGL_CONTEXT_PROFILE_MASK_ARB = $9126;
   WGL_CONTEXT_CORE_PROFILE_BIT_ARB = $00000001;
   GL43_ATTRIBS: array[0..6] of Integer = (WGL_CONTEXT_MAJOR_VERSION_ARB, 4, WGL_CONTEXT_MINOR_VERSION_ARB, 3, WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, 0);
-
   { Material toolbar: 17 buttons (mtEmpty == "Air" clears dynamic cells,
     mtEraser removes even solids). Order matches the layout. }
   MATERIAL_BUTTONS: array[0..16] of TMaterialButtonDef = ((
@@ -1241,7 +1224,6 @@ const
   ));
   MATERIAL_BUTTON_COUNT = 17;
   MODE_CAPTIONS: array[0..3] of string = ('Build/RTS', 'Mortar', 'Heli', 'Only Build');
-
   { World size preset labels of the compact combo box (indices line up with
     WORLD_PRESETS; the flat families carry a low ground line, the appended
     rectangular family the compact / 16:9-like footprints). }
@@ -1261,7 +1243,6 @@ const
     'test 78.6M RTX', 'test 113.2M RTX', 'test 201.3M RTX');
   { Visible rows of the open dropdown list (scrollable beyond that). }
   WORLD_COMBO_ROWS = 8;
-
   { Mortar charge row: index 0 keeps the real powder explosion, the others
     land a ball of the material (index -> TMaterialType ordinal). }
   CHARGE_CAPTIONS: array[0..BTN_CHARGE_COUNT - 1] of string = ('Blast', 'Sand', 'Water', 'Oil', 'Lava', 'Nitro');
@@ -1361,7 +1342,6 @@ procedure glBindTexture(target: Cardinal; texture: Cardinal); stdcall; external 
 procedure glTexParameteri(target: Cardinal; pname: Cardinal; param: Integer); stdcall; external 'opengl32.dll';
 
 procedure glGetTexImage(target: Cardinal; level: Integer; format: Cardinal; type_: Cardinal; pixels: Pointer); stdcall; external 'opengl32.dll';
-
 // glActiveTexture (OpenGL 1.3): on some
 // Windows systems the static opengl32.dll import does NOT expose this entry
 // point at load time (the DLL forwards it via the ICD, which isn't present
@@ -1411,7 +1391,6 @@ var
   glBindImageTexture: PFNGLBINDIMAGETEXTUREPROC;
   glActiveTexture: PFNGLACTIVETEXTUREPROC;
   glGetInteger64v: PFNGLGETINTEGER64VPROC;
-
 { Small math helpers (kept local to avoid depending on System.Math.Vector) }
 
 function IsLightColor(C: TAlphaColor): Boolean;
@@ -1460,7 +1439,6 @@ begin
   else
     Result := Value;
 end;
-
 { Default orbit distance of a world size: roughly 0.72 of the longer
   horizontal axis (in world units), so compact maps open framed close to
   the action and huge maps pull back far enough to read the whole field. }
@@ -1468,7 +1446,6 @@ function DefaultOrbitDist(GridX, GridZ: Integer): Single;
 begin
   Result := 0.72 * Max(GridX, GridZ) * VOXEL_WORLD;
 end;
-
 { Deterministic arena RNG: the terrain variant of every arena rebuild
   comes from this worker-thread-owned LCG - System.Random is not thread-safe
   and the layout must be reproducible for a given seed. }
@@ -1552,7 +1529,6 @@ begin
     raise Exception.Create('Program Link Error: ' + string(Log));
   end;
 end;
-
 { TSkiaCatlingCommando3D }
 
 constructor TSkiaCatlingCommando3D.Create(AOwner: TComponent);
@@ -1678,7 +1654,11 @@ begin
   FShadowBuf := 0;
   FShadowCount := 0;
   LoadSideModels;
+  FPropScroll := 0;
+  FSelectedPropPath := '';
+  ScanBuildPropFolders;
   FMode := sbmBuild;
+
   FSharedSelCount := 0;
   FPendingGameMode := -1;
   // The first simulation tick applies the default world preset, which creates
@@ -2255,7 +2235,6 @@ begin
     end;
   end;
 end;
-
 { Allocates a zero-filled SSBO of SizeBytes and clears it on the GPU.
   OOM safety: after glBufferData the error flag is checked - when the driver
   reports GL_OUT_OF_MEMORY (VRAM exhausted) or GL_INVALID_VALUE (size
@@ -2427,7 +2406,6 @@ begin
   FPBOIndex := 0;
   FPBOHasData := False;
 end;
-
 { =============================================================================
   COMMAND LIST (worker thread only)
   Commands are 8 uints each - see SRC_COMMANDS for the encoding. The list is
@@ -2475,7 +2453,6 @@ procedure TSkiaCatlingCommando3D.AddTopoCmd(ABaseH, ASeed, AWaterLevel, ABiome: 
 begin
   AddCmd([CMD_TOPO, Cardinal(ABaseH), Cardinal(ASeed), Cardinal(AWaterLevel), Cardinal(ABiome), 0, 0, 0]);
 end;
-
 { Hard box carve: clears the region out of everything (solids included) -
   the dam-breach layout uses it to cut the lower valley into the generated
   topography. Same field layout as the box fill. }
@@ -2483,7 +2460,6 @@ procedure TSkiaCatlingCommando3D.AddCarveCmd(AX0, AX1, AY0, AY1, AZ0, AZ1: Integ
 begin
   AddCmd([CMD_CARVE, Cardinal(AX0), Cardinal(AX1), Cardinal(AY0), Cardinal(AY1), Cardinal(AZ0), Cardinal(AZ1), 0]);
 end;
-
 { =============================================================================
   OPENRA MAP IMPORT
   Builds the voxel world of a loaded TOpenRAMapData record. The playable
@@ -2553,7 +2529,6 @@ var
     { locally flat dry ground: clear or road class without a cliff skirt }
     Result := (((PK div 16) = 1) or ((PK div 16) = 2)) and ((PK mod 16) = 0);
   end;
-
   { Tree actor types: t## and tc## (digits after the optional 'c'). }
   function IsTreeType(const S: string): Boolean;
   var
@@ -2571,7 +2546,6 @@ var
         Exit;
     Result := True;
   end;
-
   { Final top-solid height of the imported terrain at a grid column (the
     band classification of its source cell); returns -1 for water columns
     and cells outside the writable field - callers treat both as "not
@@ -2597,7 +2571,6 @@ var
     else
       Result := BaseH - 1 + Skirt;  // clear / road (+ optional skirt)
   end;
-
   { Seats ONE side of the imported map at its mpspawn cell (MX, MZ):
     1. the anchor search scans radius 8 around the mpspawn cell for the
        dry column whose 5x5 neighbourhood (X-2..X+2, Z-2..Z+2) shows the
@@ -3117,7 +3090,6 @@ var
   TreeXs, TreeZs: array[0..35] of Integer;   // up to 36 trees + slack
   { Hybrid SDF canopy mirror of every planted tree (fed to the game layer). }
   TreeRec: TSBXTree;
-
   { Adds an exclusion rectangle (bases / modules / graded road bands, so
     trees never grow on the pads and roads). }
 
@@ -3132,7 +3104,6 @@ var
     Areas[N].Z0 := Z0;
     Areas[N].Z1 := Z1;
   end;
-
   { True when (X, Z) lies inside any exclusion rectangle (with Margin). }
   function InArea(X, Z, Margin: Integer): Boolean;
   var
@@ -3143,7 +3114,6 @@ var
       if (X >= Areas[K].X0 - Margin) and (X <= Areas[K].X1 + Margin) and (Z >= Areas[K].Z0 - Margin) and (Z <= Areas[K].Z1 + Margin) then
         Exit(True);
   end;
-
   { True when another tree already stands within 3 voxels of (X, Z). }
   function TreeTooClose(X, Z: Integer): Boolean;
   var
@@ -3154,7 +3124,6 @@ var
       if (Abs(TreeXs[K] - X) <= 3) and (Abs(TreeZs[K] - Z) <= 3) then
         Exit(True);
   end;
-
   { Height field around the baseH-anchored baseline - the CPU mirror of
     topoHeight in SRC_COMMANDS (the shader builds the very same columns):
     a broad gently undulating plain plus seeded single hills on a coarse
@@ -3196,7 +3165,6 @@ var
     D := PCGRnd01(SD + 303 + Cardinal(IX + 1) * 7919 + Cardinal(IZ + 1) * 104729);
     Result := (A + (B - A) * UX) * (1.0 - UZ) + (C + (D - C) * UX) * UZ;
   end;
-
   { GLSL smoothstep curve (edge0..edge1), identical on both terrain mirrors. }
   function TopoSmoothStep(E0, E1, V: Single): Single;
   var
@@ -3205,7 +3173,6 @@ var
     T := EnsureRange((V - E0) / (E1 - E0), 0.0, 1.0);
     Result := T * T * (3.0 - 2.0 * T);
   end;
-
   { Seeded single hills on a coarse 16-voxel cell lattice: every cell whose
     hash opens 1-of-5 grows one broad smoothstep cone. Corner and edge
     cells grow taller so ridges read along the map border; bases and
@@ -3246,7 +3213,6 @@ var
       end;
     Result := M;
   end;
-
   { Lake bowls on a coarse cell lattice: sparse seeded depressions whose
     smoothstep rim blends into the surrounding plain. Mirrors topoLakes
     of SRC_COMMANDS. }
@@ -3279,7 +3245,6 @@ var
       end;
     Result := F;
   end;
-
   { Gentle meandering river: the centre line drifts on two value-noise
     waves, the bed smoothsteps out into the banks. Mirrors topoRiver of
     SRC_COMMANDS. }
@@ -3343,7 +3308,6 @@ var
   begin
     Result := V / 4294967295.0;
   end;
-
   { Road segment control values - the CPU mirror of roadSeg in
     SRC_COMMANDS (seeded per segment: the x band spans the whole map so
     every segment forms one continuous lane that links both base pads,
@@ -3369,7 +3333,6 @@ var
       Slope := (RK - 0.75) * 0.22;
     end;
   end;
-
   { Centre line z of road segment RI at column X - mirrors roadCenterZ
     of SRC_COMMANDS. }
   function RoadCenterZ(X: Single; RI: Integer): Single;
@@ -3386,7 +3349,6 @@ var
     else
       Result := ZC + Slope * (X - X0);
   end;
-
   { Flattened surface of a column - the CPU mirror of topoFlatten in
     SRC_COMMANDS: the graded base pads, module pads and seeded road bands
     ease the natural height back toward the flat baseline. Trees must test
@@ -3451,7 +3413,6 @@ var
     end;
     Result := H;
   end;
-
   { Topmost solid cell of the generated column (the crust voxel), with the
     same clamps the shader applies: the valley floor dips at most to
     BaseH - FGridY/12 (never below Y = 3), the crest never rises past
@@ -3472,7 +3433,6 @@ var
       H := FGridY - 6;
     Result := H - 1;
   end;
-
   { True when (X, Z) lies on or near any seeded road segment (inside the
     graded band plus its shoulder blend) - trees only stand on natural
     ground. Mirrors roadDist of SRC_COMMANDS (wide core lane + 11-voxel
@@ -4052,7 +4012,6 @@ begin
     AddSphereCmd(CX, CY, CZ, BR, Mat, Scatter);
   end;
 end;
-
 { =============================================================================
   MOUSE PICK + ORBIT CAMERA
 ============================================================================= }
@@ -4160,7 +4119,6 @@ begin
   Right := VecNormalize(VecCross(Fwd, WORLD_UP));
   Up := VecCross(Right, Fwd);
 end;
-
 { =============================================================================
   GPU SIMULATION PIPELINE (worker thread, fixed 25 Hz tick)
   COMMANDS -> UNITS (one-shot stamp list) -> DETONATE -> PLAN -> PHYSICS
@@ -4803,7 +4761,6 @@ begin
   FPBOHasData := True;
   glUseProgram(0);
 end;
-
 { =============================================================================
   TOOLBAR LAYOUT + HIT-TESTING
   ComputeToolbar is a pure function of (W, H) so the main thread (mouse
@@ -4941,7 +4898,6 @@ begin
   end;
   Result.Count := N;
 end;
-
 { Button id of the command bar at (X, Y): -1 when the point lies on the
   bar background or outside the bar entirely. }
 function TSkiaCatlingCommando3D.HitTestCmdBar(const Layout: TCmdBarLayout; X, Y: Single): Integer;
@@ -4957,7 +4913,6 @@ begin
     if Layout.Buttons[I].Rect.Contains(PointF(X, Y)) then
       Exit(Layout.Buttons[I].ID);
 end;
-
 { Executes one command-bar button id against the game layer (worker side,
   called from the pending drain of ApplyPendingGameActions). Immediate
   buttons act at once; pick-mode buttons resolve the target cell from the
@@ -5159,7 +5114,9 @@ begin
   Result.BarRect := RectF(0, 0, 0, 0);
   Result.GroupRect := RectF(0, 0, 0, 0);
   Result.TabPlay := RectF(0, 0, 0, 0);
+  Result.TabBuild := RectF(0, 0, 0, 0);
   Result.TabSettings := RectF(0, 0, 0, 0);
+
   Result.Page := 0;
   if (W < 320) or (H < 200) then
     Exit;
@@ -5185,11 +5142,28 @@ begin
   // Two tabs share the strip (BTN_PAGE_PLAY / BTN_PAGE_SETTINGS); further
   // tabs ("Build", "Sandbox") can extend the row later - the content of
   // every page starts below TabH.
-  Result.TabPlay := RectF(ContentX, Y, ContentX + ContentW * 0.5 - 1, Y + TAB_H);
-  Result.TabSettings := RectF(ContentX + ContentW * 0.5 + 1, Y, ContentX + ContentW, Y + TAB_H);
+  Third := (ContentW - 4) / 3;
+  Result.TabPlay := RectF(ContentX, Y, ContentX + Third, Y + TAB_H);
+  Result.TabBuild := RectF(ContentX + Third + 2, Y, ContentX + 2 * Third + 2, Y + TAB_H);
+  Result.TabSettings := RectF(ContentX + 2 * Third + 4, Y, ContentX + ContentW, Y + TAB_H);
   AddButton(TPowderButtonKind.bkPage, BTN_PAGE_PLAY, Result.TabPlay);
+  AddButton(TPowderButtonKind.bkPage, BTN_PAGE_BUILD, Result.TabBuild);
   AddButton(TPowderButtonKind.bkPage, BTN_PAGE_SETTINGS, Result.TabSettings);
   Y := Y + TAB_H + 4;
+
+  if Result.Page = 2 then
+  begin
+    RowH := Max(16.0, (Result.BarRect.Bottom - INNER_PAD - Y) / BUILD_VISIBLE_ROWS - 1.0);
+    for I := 0 to BUILD_VISIBLE_ROWS - 1 do
+    begin
+      if Y + RowH > Result.BarRect.Bottom - INNER_PAD then
+        Break;
+      AddButton(TPowderButtonKind.bkSetting, BTN_PROP_FIRST + I, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+      Y := Y + RowH + 1.0;
+    end;
+    Exit;
+  end;
+
 
   if Result.Page = 1 then
   begin
@@ -5386,7 +5360,6 @@ begin
     if TB.Buttons[I].Rect.Contains(PointF(X, Y)) then
       Exit(TB.Buttons[I].ID);
 end;
-
 { Hit-tests the OPEN world size dropdown: rows of the scrollable list
   return 1000 + preset index; a click outside the list closes it again
   (handled in ToolbarClicked / MouseDown). The geometric layout mirrors
@@ -5583,12 +5556,32 @@ begin
     FPage := 0;
     FPainting := False;
   end
+  else if ID = BTN_PAGE_BUILD then
+  begin
+    // tab 2 "Build": sorted .glb prop folders
+    FPage := 2;
+    FPainting := False;
+  end
   else if ID = BTN_PAGE_SETTINGS then
   begin
-    // tab 2 "Settings": the live TCommandSettings page
+    // tab 3 "Settings": the live TCommandSettings page
     FPage := 1;
     FPainting := False;
   end
+  else if (ID >= BTN_PROP_FIRST) and (ID < BTN_PROP_FIRST + BUILD_VISIBLE_ROWS) then
+  begin
+    if (FPropScroll + (ID - BTN_PROP_FIRST) >= 0)
+      and (FPropScroll + (ID - BTN_PROP_FIRST) < Length(FPropPath))
+      and (not FPropIsHeader[FPropScroll + (ID - BTN_PROP_FIRST)]) then
+    begin
+      FSelectedPropPath := FPropPath[FPropScroll + (ID - BTN_PROP_FIRST)];
+      FSelectedPropPts := TYutaniMeshLoader.LoadFromFile(FSelectedPropPath, TMeshLoadOptions.Default).Points;
+      SetOpenRAStatus('prop: ' + FPropLabel[FPropScroll + (ID - BTN_PROP_FIRST)]
+        + format(' (%d pts)', [Length(FSelectedPropPts)]));
+    end;
+    FPainting := False;
+  end
+
   { ---- Settings tab controls (live-bound to TCommandSettings) ----------- }
   else if ID = BTN_SET_INVX then
     FSettings.InvertMouseX := not FSettings.InvertMouseX
@@ -5683,13 +5676,94 @@ begin
     FPainting := False;
   end;
 end;
-
 { =============================================================================
   PAGECONTROL (right-hand panel): Play / Settings tabs
   The tab strip hosts the existing Play controls on tab 1; the Settings tab
   binds the live TCommandSettings record. Further tabs ("Build", "Sandbox")
   extend the strip later without touching the page content below it.
 ============================================================================= }
+
+procedure TSkiaCatlingCommando3D.ScanBuildPropFolders;
+const
+  FOLDERS: array[0..3] of string = ('Buildings', 'streets', 'Nature', 'cave');
+var
+  BaseDir, FolderPath, F: string;
+  Files: TArray<string>;
+  N: Integer;
+begin
+  SetLength(FPropIsHeader, 0);
+  SetLength(FPropLabel, 0);
+  SetLength(FPropPath, 0);
+  BaseDir := ExtractFilePath(ParamStr(0)) + 'Models\';
+  for FolderPath in FOLDERS do
+  begin
+    N := Length(FPropLabel);
+    SetLength(FPropIsHeader, N + 1);
+    SetLength(FPropLabel, N + 1);
+    SetLength(FPropPath, N + 1);
+    FPropIsHeader[N] := True;
+    FPropLabel[N] := FolderPath;
+    FPropPath[N] := '';
+    if not TDirectory.Exists(BaseDir + FolderPath) then
+      Continue;
+    Files := TDirectory.GetFiles(BaseDir + FolderPath, '*.glb');
+    TArray.Sort<string>(Files);
+    for F in Files do
+    begin
+      N := Length(FPropLabel);
+      SetLength(FPropIsHeader, N + 1);
+      SetLength(FPropLabel, N + 1);
+      SetLength(FPropPath, N + 1);
+      FPropIsHeader[N] := False;
+      FPropLabel[N] := ChangeFileExt(ExtractFileName(F), '');
+      FPropPath[N] := F;
+    end;
+  end;
+end;
+
+procedure TSkiaCatlingCommando3D.DrawBuildPage(const ACanvas: ISkCanvas; ViewW, ViewH: Integer);
+var
+  TB: TPowderToolbar;
+  Paint: ISkPaint;
+  Font: ISkFont;
+  I, Idx: Integer;
+  Btn: TPowderButton;
+begin
+  TB := ComputeToolbar(ViewW, ViewH);
+  Paint := TSkPaint.Create(TSkPaintStyle.Fill);
+  Paint.AntiAlias := True;
+  Font := TSkFont.Create(TSkTypeface.MakeDefault, 9.5);
+  for I := 0 to TB.Count - 1 do
+  begin
+    Btn := TB.Buttons[I];
+    if Btn.Kind <> TPowderButtonKind.bkSetting then
+      Continue;
+    Idx := FPropScroll + (Btn.ID - BTN_PROP_FIRST);
+    if (Idx < 0) or (Idx >= Length(FPropLabel)) then
+      Continue;
+    if FPropIsHeader[Idx] then
+    begin
+      Paint.Style := TSkPaintStyle.Fill;
+      Paint.Color := $FF123B42;
+      ACanvas.DrawRoundRect(Btn.Rect, 3, 3, Paint);
+      Paint.Color := $FF5CE1E6;
+      ACanvas.DrawSimpleText(FPropLabel[Idx], Btn.Rect.Left + 6, Btn.Rect.Top + (Btn.Rect.Height + 8) * 0.5, Font, Paint);
+    end
+    else
+    begin
+      Paint.Style := TSkPaintStyle.Fill;
+      if FPropPath[Idx] = FSelectedPropPath then
+        Paint.Color := $FF26334A
+      else
+        Paint.Color := $FF18202E;
+      ACanvas.DrawRoundRect(Btn.Rect, 3, 3, Paint);
+      Paint.Color := $FFE6ECF5;
+      ACanvas.DrawSimpleText(FPropLabel[Idx], Btn.Rect.Left + 6, Btn.Rect.Top + (Btn.Rect.Height + 8) * 0.5, Font, Paint);
+    end;
+  end;
+end;
+
+
 
 { Draws the shared tab strip of the right-hand PageControl. The active tab
   is highlighted, the inactive one dims - both rects come from the toolbar
@@ -5719,7 +5793,7 @@ begin
     FParamLock.Release;
   end;
   HoverID := HitTestToolbar(MX, MY, ViewW, ViewH);
-  for I := 0 to 1 do
+  for I := 0 to 2 do
   begin
     if I = 0 then
     begin
@@ -5727,13 +5801,19 @@ begin
       ID := BTN_PAGE_PLAY;
       Txt := 'Play';
     end
+    else if I = 1 then
+    begin
+      R := TB.TabBuild;
+      ID := BTN_PAGE_BUILD;
+      Txt := 'Build';
+    end
     else
     begin
       R := TB.TabSettings;
       ID := BTN_PAGE_SETTINGS;
       Txt := 'Settings';
     end;
-    if FPage = I then
+    if ((I = 0) and (FPage = 0)) or ((I = 1) and (FPage = 2)) or ((I = 2) and (FPage = 1)) then
     begin
       Paint.Style := TSkPaintStyle.Fill;
       Paint.Color := $FF26334A;
@@ -5765,7 +5845,6 @@ begin
     ACanvas.DrawSimpleText(Txt, CX, R.Top + (R.Height + 9) * 0.5, Font, Paint);
   end;
 end;
-
 { Draws the Settings page rows: every button of kind bkSetting renders its
   caption plus the live value of the bound TCommandSettings field. }
 procedure TSkiaCatlingCommando3D.DrawSettingsPage(const ACanvas: ISkCanvas; ViewW, ViewH: Integer);
@@ -6195,11 +6274,17 @@ begin
     Play rows below are the existing controls; the Settings rows draw
     their own toggles / values. }
   DrawPageTabs(ACanvas, ViewW, ViewH);
+  if TB.Page = 2 then
+  begin
+    DrawBuildPage(ACanvas, ViewW, ViewH);
+    Exit;
+  end;
   if TB.Page = 1 then
   begin
     DrawSettingsPage(ACanvas, ViewW, ViewH);
     Exit;   // the Play controls stay hidden on the Settings page
   end;
+
   { The shared frame around the mortar button + the charge row marks them as
     ONE group; the frame takes the warm tone of the selected charge
     (slightly dimmed so the buttons stay dominant). }
@@ -6840,7 +6925,6 @@ begin
     end;
   end;
 end;
-
 { =============================================================================
   RENDER EFFECT (worker thread)
 ============================================================================= }
@@ -6983,7 +7067,6 @@ begin
   // Sandbox battle overlay: minimap, selection, units, cockpit + radar
   DrawGameOverlay(ACanvas, ViewW, ViewH);
 end;
-
 { =============================================================================
   MOUSE INPUT (main thread; shared state is guarded by FParamLock)
 ============================================================================= }
@@ -7350,6 +7433,17 @@ var
 begin
   FParamLock.Acquire;
   try
+    if FPage = 2 then
+    begin
+      if WheelDelta > 0 then
+        Dec(FPropScroll, 3)
+      else if WheelDelta < 0 then
+        Inc(FPropScroll, 3);
+      FPropScroll := ClampI(FPropScroll, 0, Max(0, Length(FPropLabel) - BUILD_VISIBLE_ROWS));
+      Handled := True;
+      Exit;
+    end;
+
     if FWorldComboOpen then
     begin
       if WheelDelta > 0 then
@@ -7363,6 +7457,7 @@ begin
       Handled := True;
       Exit;
     end;
+
 
     NowSec := Now * 86400.0;
     if (NowSec - FCameraLastMove) > 0.35 then
@@ -7428,10 +7523,8 @@ begin
   end;
   Handled := True;
 end;
-
 { -----------------------------------------------------------------------------
   KEYBOARD (main thread; state guarded by FParamLock)
-
   Build / Mortar mode: WASD / arrows pan the camera target, Q/E change the
   look-at height, Home resets the view. Heli mode: the same keys fly the
   helicopter directly (SkiaVoxelComanche controls: W/S thrust, A/D turn,
@@ -7679,7 +7772,6 @@ begin
     FParamLock.Release;
   end;
 end;
-
 { =============================================================================
   SANDBOX BATTLE (worker thread)
 ============================================================================= }
@@ -7747,7 +7839,6 @@ var
   { Command bar: immediate button action + pick-mode order drained from
     the pending flags and forwarded to the game layer. }
   CmdAction, CmdPick: Integer;
-
   { Resolves the current 3D pick into a unit order: clicking an enemy unit
     (or the enemy base zone) becomes an attack order, anything else is a
     plain A* move. Returns True when an order was issued. }
@@ -7789,7 +7880,6 @@ var
       Result := True;
     end;
   end;
-
   { Applies the single-click selection of a friendly unit: without Shift the
     previous selection is cleared and the clicked unit marked selected;
     with Shift held the clicked unit toggles in / out of the selection (all
@@ -8104,7 +8194,6 @@ begin
       SetOpenRAStatus('invalid map: ' + OpenRAErr);
   end;
 end;
-
 { Points the orbit camera onto the ground surface of the player base: the
   base column is PBX = Max(6, FGridX div 12), PBZ = FGridZ div 2, and the
   ground surface Y is the player side's base line (SideBaseH(0)) converted
@@ -8140,7 +8229,6 @@ begin
     FParamLock.Release;
   end;
 end;
-
 { -----------------------------------------------------------------------------
   World size switch: the voxel / plan / claim SSBOs are DELETED and recreated
   for the new active size (Int64/NativeInt byte sizes - a 2048x48x2048 preset
@@ -8348,7 +8436,6 @@ begin
     FParamLock.Release;
   end;
 end;
-
 { Appends the AI wall requests as box stamp commands. }
 procedure TSkiaCatlingCommando3D.BuildGameCommands;
 var
@@ -8410,7 +8497,6 @@ begin
       end;
   end;
 end;
-
 { Uploads the CPU blast queue + the unit voxel stamps into their SSBOs
   (full list, once per simulation tick).
   CpuBlast layout: [0] = count, then voxelIdx, radius*4, force triples.
@@ -8441,7 +8527,6 @@ begin
   // payload balls + debris clears (living units stamp no armor)
   UploadStamps(False, CCnt, WCnt);
 end;
-
 { Packs one stamp record into the uint the shader decodes (bit layout in
   SRC_UNITS: mat | vel << 13 | payload << 20 | cluster id << 21 |
   debris-clear << 26). }
@@ -8455,7 +8540,6 @@ begin
   if S.DebrisClear then
     Result := Result or Cardinal(1 shl 26);
 end;
-
 { Copies the game layer's stamp lists into the SSBO upload array and
   uploads them. Living units stamp no armor voxels, so the one remaining
   armor records are the one-shot debris cubes of KillUnit, applied exactly
@@ -8516,7 +8600,6 @@ begin
   glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt((2 + (ClearCnt + WriteCnt) * 4) * 4), @FStampData[0], GL_DYNAMIC_COPY);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 end;
-
 { Dispatches the UNITS compute pass (clear phase, then write phase) onto the
   CURRENT voxel page. The write phase also marks the 8x8x8 occupancy cells
   of every stamped voxel, so the DDA 8^3 skip in the raymarcher can never
@@ -8556,7 +8639,6 @@ begin
   end;
   glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT or GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
 end;
-
 { Held-key snapshot for the heli (SkiaVoxelComanche control scheme). }
 function TSkiaCatlingCommando3D.HeliInputFromKeys: TSbxHeliInput;
 begin
@@ -8576,7 +8658,6 @@ begin
     FParamLock.Release;
   end;
 end;
-
 { =============================================================================
   CAMERA + PROJECTION HELPERS (worker thread)
 ============================================================================= }
@@ -8626,7 +8707,6 @@ begin
   if (FGridX >= 1024) or (FGridZ >= 1024) then
     FTMax := 380.0;
 end;
-
 { Fills + uploads the SDF unit render buffer. CPU PREFILTER (frustum):
   a unit is dropped when
     - it sits behind the camera plane: dot(UnitPos - CamPos, CamFwd) < -4.0
@@ -8827,7 +8907,6 @@ begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
-
 { Uploads the TRACK MARKS (ring buffer, 96 records of X, Z, DirX, DirZ,
   Width, Age, MaxAge) and the FLAT DUST PUFFS (32 records of X, Y, Z,
   Radius, Age, MaxAge + pad) of the game layer into the FX SSBO
@@ -8876,7 +8955,6 @@ begin
   glBufferData(GL_SHADER_STORAGE_BUFFER, SizeOf(FFxData), @FFxData[0], GL_DYNAMIC_COPY);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 end;
-
 { Uploads the live point flashes of the game layer pool into the flash
   uniforms (vec4 arrays posAndRadius / colorAndIntensity, up to 8 slots). }
 procedure TSkiaCatlingCommando3D.UploadFlashes;
@@ -8891,7 +8969,6 @@ begin
     glUniform4fv(FLocR_FlashColInt, Cnt, @FFlashColInt[0]);
   end;
 end;
-
 { Copies the live flash slots into the shared staging arrays; returns the
   number of active slots (both the render upload and the physics snow melt
   read the same values). }
@@ -8917,7 +8994,6 @@ begin
   end;
   Result := Cnt;
 end;
-
 { Resolves the Settings weather mode to the shader value (0 clear, 1 rain,
   2 snow) - Auto derives the value from the active biome. }
 function TSkiaCatlingCommando3D.ResolveWeather: Integer;
@@ -8943,7 +9019,6 @@ begin
       Result := 2;
   end;
 end;
-
 { Publishes the brief OpenRA import status line: DrawHUD shows it for a
   few seconds (frame counter), both the click path and the worker load
   path report through the param lock. }
@@ -8957,7 +9032,6 @@ begin
     FParamLock.Release;
   end;
 end;
-
 { Copies the hybrid SDF tree anchors of the game layer into the tree SSBO
   (binding 13) - one 8-float record per tree. }
 procedure TSkiaCatlingCommando3D.UploadTrees;
@@ -8992,7 +9066,6 @@ begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
-
 { Fills the projectile trail SSBO (binding 15) with the ACTIVE projectiles
   of the game layer: position, velocity, kind + team (0 mortar, 1 rocket,
   2 shell, +8 while enemy), flight age and the mortar payload id. Enemy
@@ -9042,7 +9115,6 @@ begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
-
 { =============================================================================
   OPTIONAL LOCAL .GLB SOLDIER MODELS (SRC_MODELS)
   Side 0 reads models\toon_cat_free.glb (the friendly Catlings), side 1
@@ -9211,7 +9283,6 @@ begin
 
   Result := APtCount > 0;
 end;
-
 { Probes both side model files once during startup and resolves each side
   independently: a loaded set stores its point count, uniform scale, the
   normalized extents and the local Y of the diegetic HP collar strip
@@ -9260,7 +9331,6 @@ begin
     end;
   end;
 end;
-
 { Fills the per-frame transform records of every living sukSoldier of a
   modelled side (16 floats each, see SRC_MODELS) with the tick-interpolated
   position / heading, the team tint, the hp fraction, the state flags
@@ -9376,7 +9446,6 @@ begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
-
 { Dispatches the SRC_MODELS splat pass over the final image: binds the
   point / transform SSBOs, the fog grid and the heightmap image (the voxel
   terrain depth oracle), mirrors the SRC_RENDER camera uniforms, feeds
@@ -9417,7 +9486,6 @@ begin
   glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
   glUseProgram(0);
 end;
-
 { Fills one contact-shadow record per living unit the player side can
   currently see (soldiers, tanks and helis alike): the record carries the
   ground contact point (X, Z and the terrain surface Y under the unit),
@@ -9496,7 +9564,6 @@ begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
-
 { Dispatches the SRC_SHADOWS ellipse pass over the final image: binds the
   shadow record SSBO (binding 18) and the heightmap image (occlusion
   oracle), mirrors the render camera and feeds the time-of-day sun
@@ -9527,7 +9594,6 @@ begin
   glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
   glUseProgram(0);
 end;
-
 { Clears the brick occupancy mask on the GPU (one zero uint per brick). }
 procedure TSkiaCatlingCommando3D.ResetBrickOccupancy;
 var
@@ -9544,7 +9610,6 @@ begin
   glClearBufferData(GL_SHADER_STORAGE_BUFFER, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, @ZeroVal);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 end;
-
 
 { Refreshes the coarse fog-of-war grid (one FOG_CELL x FOG_CELL cell per
   entry): every friendly unit sights a circular area of per-kind radius;
@@ -9625,7 +9690,6 @@ begin
   glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(FW * FD * 4), @FFogUpload[0], GL_DYNAMIC_COPY);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 end;
-
 { Chase camera of the directly controlled unit. Returns False while
   FGame.ControlledUnitIdx < 0 (the RTS / heli camera takes over then). The
   camera trails Pos + Heading of the unit: it sits behind and above the
@@ -9709,7 +9773,6 @@ begin
   Right := VecNormalize(VecCross(Fwd, WORLD_UP));
   Up := VecCross(Right, Fwd);
 end;
-
 { Builds the unified per-tick control input of the directly controlled unit
   from the held keys and the pending fire/dig flags. The mouse-side intents
   (LMB fire, RMB / E / G dig, the aim point from the pick) are fed through
@@ -9794,7 +9857,6 @@ begin
   Result.AimZ := FZ;
   Result.TurretYaw := ArcTan2(FZ - U.CZ, FX - U.CX);
 end;
-
 { First-person cockpit camera of the helicopter (Heli mode only). }
 procedure TSkiaCatlingCommando3D.ComputeHeliCamera(out Eye, Fwd, Right, Up: TVec3);
 const
@@ -9845,7 +9907,6 @@ begin
   Result.Y := FBoxMinY + (Y + 0.5) * VOXEL_WORLD;
   Result.Z := FBoxMinZ + (Z + 0.5) * VOXEL_WORLD;
 end;
-
 { Projects a world point onto the view (uses the camera of the last rendered
   frame). Returns (-1, -1) when the point is behind the camera. }
 function TSkiaCatlingCommando3D.WorldToView(const P: TVec3): TPointF;
@@ -9866,7 +9927,6 @@ begin
   Sy := VecDot(D, FCamUp) / (F * FCamTanY);
   Result := PointF(FViewW * 0.5 + Sx * FViewW * 0.5, FViewH * 0.5 - Sy * FViewH * 0.5);
 end;
-
 { SINGLE-CLICK UNIT HIT TEST of the Select/Shoot tool. Runs on the worker
   thread with the camera of the last rendered frame: every alive FRIENDLY
   unit's world centre (U.CX, U.PosY + U.FH * 0.5, U.CZ) is projected to the
@@ -9954,7 +10014,6 @@ begin
   end;
   Result := Best;
 end;
-
 { =============================================================================
   MINIMAP (top right; Build/Mortar only - the Heli mode shows the radar)
 ============================================================================= }
@@ -9979,7 +10038,6 @@ begin
   else
     Result := RectF(W - MMW - 10, 10, W - 10, 10 + MMW);
 end;
-
 { Free play-field rectangle: the viewport WITHOUT the sidebar strip (the
   sidebar docks left or right and is SIDEBAR_WIDTH wide). Everything drawn
   by the cockpit / radar is aligned and clipped to this rect so the
@@ -10103,7 +10161,6 @@ begin
   FMinimapImage := TSkImage.MakeFromRaster(Info, Pointer(FMinimapBits), FGridX * 4);
   FMinimapDirty := False;
 end;
-
 { Fog of war hides enemy units outside actively sighted cells from every
   overlay marker and the minimap dots; with the fog off (or in the calm
   Only Build sandbox) every unit stays visible. }
@@ -10127,7 +10184,6 @@ begin
     Exit(False);
   Result := FFogCells[CX + FW * CZ] < 2;
 end;
-
 { Sight test of the fog cell under an enemy projectile tracer position. }
 function TSkiaCatlingCommando3D.EnemyProjHiddenByFog(const P: TSbxProjectile): Boolean;
 var
@@ -10227,10 +10283,8 @@ begin
     ACanvas.DrawCircle(Pt, 1.6, Paint);
   end;
 end;
-
 { =============================================================================
   WORLD SIZE COMBOBOX
-
   The closed row lives in the sidebar ([-] label [+], see ComputeToolbar);
   clicking the label (BTN_WORLD_COMBO) opens this dropdown list ON TOP of
   the sidebar strip below that row. The list shows WORLD_COMBO_ROWS of the
@@ -10480,7 +10534,6 @@ begin
 
   ACanvas.Restore; // end of the play-field clip
 end;
-
 { The chase-camera HUD of the directly controlled unit - a compact bottom
   strip with the unit name, its voxel HP and the control hints (WASD /
   mouse / LMB / RMB / F-Esc), clipped to the play field. }
@@ -10523,7 +10576,6 @@ begin
   Txt := format('%s  %d/%d  (F / Esc = RTS)', [TSbxUnit.KindName(U.Kind), Round(U.HP), Round(U.MaxHP)]);
   ACanvas.DrawSimpleText(Txt, APlay.Left + 132, BY - 30, Font, Paint);
 end;
-
 { =============================================================================
   GAME OVERLAY (worker thread, drawn after the HUD)
 ============================================================================= }
