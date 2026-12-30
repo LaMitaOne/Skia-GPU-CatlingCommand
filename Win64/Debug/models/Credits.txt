@@ -7,3 +7,25 @@ Changes: None (remove this line or describe edits if you modified the model)
 Source: https://poly.pizza/m/6hsesZHvcPI
 License: Creative Commons Attribution (CC BY) - https://creativecommons.org/licenses/by/4.0/
 Changes: Renamed file to Rat.glb
+
+Selected parts from Kenney 3D asset packs (attribution optional):
+
+"Modular Cave Kit" by Kenney
+Source: https://kenney.nl/assets/modular-cave-kit
+License: CC0 1.0 Universal (Public Domain)
+Changes: Selected subset of GLB models included
+
+"Nature Kit" by Kenney
+Source: https://kenney.nl/assets/nature-kit
+License: CC0 1.0 Universal (Public Domain)
+Changes: Selected subset of GLB models included
+
+"Retro Urban Kit" by Kenney
+Source: https://kenney.nl/assets/retro-urban-kit
+License: CC0 1.0 Universal (Public Domain)
+Changes: Selected subset of GLB models included
+
+"City Kit (Roads)" by Kenney
+Source: https://kenney.nl/assets/city-kit-roads
+License: CC0 1.0 Universal (Public Domain)
+Changes: Selected subset of GLB models included
