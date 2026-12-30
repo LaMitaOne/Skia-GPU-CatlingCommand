@@ -20,7 +20,7 @@ v0.4: https://youtu.be/YC0kA5TJYKI
 * **GPU cellular-automata & 3D DDA raymarching**: Falling sand, liquids, fire, lava, acid, explosions, and crater carving run directly in OpenGL 4.3 compute shaders using ping-pong `std430` SSBOs and race-free `atomicCompSwap` updates, rendered via real-time 3D DDA raymarching with async PBO readback.
 * **Depth-occluded point-splat pipeline**: Units, helicopters, rocket silos, and dynamically scanned `Models\` `.glb` props render from cached point clouds with per-unit animation, slope alignment, and pre-sized GPU buffers supporting up to `1000` units per side (`2000` total, default `256`).
 * **Decoupled background simulation**: Heavy GPU compute and physics stay off the UI thread behind explicit locks, keeping input, camera control, and the Skia HUD responsive even on integrated graphics (tested on a Ryzen 4500U).
-* **Lightweight audio & portable data**: SFX and optional ambience loops stream via `MiniAudio4Delphi`, while placed Build props serialize to compact UTF-8 JSON with relative `Models/` paths.
+* **Lightweight audio & portable data**: SFX and optional ambience loops stream via `MiniAudio4Delphi`, while placed Build props serialize to compact UTF-8 JSON with relative `Models/` paths. (work in progress)
 
 
 ## Features
@@ -30,7 +30,7 @@ v0.4: https://youtu.be/YC0kA5TJYKI
 * **Seeded arenas, biomes & dam breach**: Random terrain layouts with flat bases, sand-castle walls, dunes, hills, sealed lake basins, river trenches, sand fords, oasis trees seated on locally flat ground, a **Snow** biome (bright compacted surface crust over dark subsoil), and an optional curved destructible retaining dam holding back an elevated reservoir with a dry upper-bank terrace and connecting ramp.
 * **OpenRA map import**: Load and cycle maps from `OpenRAMaps\` via **Load OpenRA Map** in the HUD toolbar (with a **Download OpenRA** link) in **Settings**), mapping `DESERT`, `TEMPERAT`, and `SNOW` / `WINTER` tilesets, water, clear ground, road lanes, cliff plateaus, `mpspawn` base/silo sites, destructible voxel trees, low `mtWall` fences, and `mtNitro` / `mtOil` barrel clusters onto the active grid.
 * **Scalable world sizes**: Presets starting at `64`-wide compact worlds up to `2048x48x2048`—including tall cubic compact arenas (`96x96x96` and `128x128x128`)—with bottom-up `FGridY`-anchored terrain heights and a transparent, material-colored minimap.
-* **Build tab props & symmetric army caps**: Dynamic subfolder scanning under `Models\` with live 3D ghost preview, middle-click rotation (`15°` steps), left-click placement on `TerrainY`, multiselect with bottom-bar `Destroy` / blast damage, and portable JSON export/import; **Settings** exposes a symmetric `Units/Side` cap (`100`, `200`, `256`, `500`, `750`, `1000`, default `256`) shared equally by player and enemy.
+* **Build tab props & symmetric army caps**: Dynamic subfolder scanning under `Models\` with live 3D ghost preview, middle-click rotation (`15°` steps), left-click placement on `TerrainY`, multiselect with bottom-bar `Destroy` / blast damage, and portable JSON export/import; **Settings** exposes a symmetric `Units/Side` cap (`100`, `200`, `256`, `500`, `750`, `1000`, default `256`) shared equally by player and enemy. (work in progress)
 * **Level progression & sandbox mode**: Clearing all enemy ground units, helicopters, and structures triggers a `VICTORY` banner and advances to a fresh seeded arena; **Only Build** turns off enemy AI, spawns, and incoming fire so you can experiment freely.
 
 
