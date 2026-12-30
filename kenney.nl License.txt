@@ -2,3 +2,26 @@ Some audio files and 3D models in this repo are by Kenney (httpskenney.nl).
 License Creative Commons Zero v1.0 Universal (CC0 1.0)
 
 https://kenney.nl/
+
+
+Selected parts from Kenney 3D asset packs in models folders (attribution optional):
+
+"Modular Cave Kit" by Kenney
+Source: https://kenney.nl/assets/modular-cave-kit
+License: CC0 1.0 Universal (Public Domain)
+Changes: Selected subset of GLB models included
+
+"Nature Kit" by Kenney
+Source: https://kenney.nl/assets/nature-kit
+License: CC0 1.0 Universal (Public Domain)
+Changes: Selected subset of GLB models included
+
+"Retro Urban Kit" by Kenney
+Source: https://kenney.nl/assets/retro-urban-kit
+License: CC0 1.0 Universal (Public Domain)
+Changes: Selected subset of GLB models included
+
+"City Kit (Roads)" by Kenney
+Source: https://kenney.nl/assets/city-kit-roads
+License: CC0 1.0 Universal (Public Domain)
+Changes: Selected subset of GLB models included
