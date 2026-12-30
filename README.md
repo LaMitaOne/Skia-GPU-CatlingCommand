@@ -270,6 +270,7 @@ MIT
 
 Includes:
 - **Royalty free audios from** ( https://pavsmusic.com )
+- **3D Models by**  https://kenney.nl/  
 - **Some Audios from Sonniss #GameAudioGDC Bundle (2026)** ( https://sonniss.com ) — royalty-free game audio   
 - **[Skia CustomThreadedBase](https://github.com/LaMitaOne/SkiaCustomThreadedBase)**  
 - **[MiniAudio for Delphi (3D Spatial Audio, MP3/WAV/FLAC & DSP)](https://github.com/LaMitaOne/MiniAudio4Delphi)**       
