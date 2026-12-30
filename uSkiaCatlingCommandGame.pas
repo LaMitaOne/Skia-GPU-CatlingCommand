@@ -1,5 +1,5 @@
 {*******************************************************************************
-  uSkiaCatlingCommandGame v0.7 (Sandbox Battle Logic - pure simulation, no GL / Skia)
+  uSkiaCatlingCommandGame v0.71 (Sandbox Battle Logic - pure simulation, no GL / Skia)
 ********************************************************************************
   Gameplay layer for the uSkiaCatlingCommando3D voxel sandbox
   ("Catling Command"):
@@ -110,10 +110,10 @@ const
   SBX_TANK_SPEED = 6.0;
   SBX_SOLDIER_SPEED = 8.0;
   { Player army limit - catlings, tanks and helis can be spawned freely at
-    any time; the SDF render buffer of the host (MAX_SDF_UNITS = 96) covers
-    the maximum of 48 player + 8 enemy units. }
-  SBX_MAX_PLAYER_UNITS = 48;
-  SBX_MAX_ENEMY_UNITS = 8;
+    any time; the player may field up to SBX_MAX_PLAYER_UNITS units while
+    the enemy army never exceeds SBX_MAX_ENEMY_UNITS. }
+  SBX_MAX_PLAYER_UNITS = 112;
+  SBX_MAX_ENEMY_UNITS = 16;
   { Compact unit clusters: a tank is exactly 10 voxels (a FULL 2x3 bottom
     tub of 6 voxels + the 2x2 turret centred on top), a catling exactly
     2 voxels (a flat 2x1x1 silhouette lying lengthwise at ground level).
@@ -415,6 +415,8 @@ type
     { Mortar charge of the shot (0 = blast, else SBX_MAT_*): colours the
       tracer core and trail of the flight. }
     Payload: Integer;
+    { Ensures each falling mortar shell rolls once for catling interception. }
+    CatchRolled: Boolean;
   end;
   { heli record kept for the cockpit / minimap / respawn mirror. }
 
@@ -597,6 +599,7 @@ type
     ZoomieDirX, ZoomieDirZ: Single;
     AcidCooldown: Single;    // seconds until the next acid hairball
     HairballT: Single;       // > 0: wind-up before the acid spit
+    CatchCooldown: Single;   // seconds until the next mid-air mortar catch
     constructor Create(AKind: TSbxUnitKind; AIsEnemy: Boolean);
     destructor Destroy; override;
     procedure BuildShape;
@@ -667,7 +670,7 @@ type
 
     { Resolved weather of the Settings tab (0 clear, 1 rain, 2 snow) - the
       sparse precipitation seeding of Update reads it. Set by the host. }
-      FWeather: Integer;
+    FWeather: Integer;
 
     FHeli: TSbxHeli;
     { Heli record kept for the cockpit / minimap (respawn state and
@@ -753,6 +756,15 @@ type
     FAISpawnT, FAIAttackT, FAIFireT: Single;
     FAITankNext: Boolean;
 
+    { Defeat countdown: seconds left after losing the whole player force
+      (and the player silo) until the arena rebuild is requested. }
+    FLostTimer: Single;
+    { Cached stereo mix (gain + pan) of the last live tank / heli movement
+      loop sample - the hold tails keep playing at these values instead of
+      jumping back to a fixed centre mix. }
+    FLastTankGain, FLastTankPan: Single;
+    FLastHeliGain, FLastHeliPan: Single;
+
     //audio
     { Audio listener mirror of the active camera (VOXEL coordinates): every
       spatial mix of a one-shot / loop sound measures its distance and
@@ -771,7 +783,6 @@ type
     procedure PlayImpactSfx(WX, WY, WZ: Single; IsMortar: Boolean; Payload: Integer; Vol: Single = 1.0);
     procedure PlayMenuOutcomeSfx(Won: Boolean; Vol: Single = 1.0);
     procedure StopAllMovementSfx;
-
 
     function HeightAt(X, Z: Integer): Integer;
     { Depth of the water standing on a column: the distance between the
@@ -802,8 +813,10 @@ type
     procedure EmitBlast(VX, VY, VZ, Radius, Force: Integer);
     { Applies ONE radially faded share of the projectile's base damage to
       every unit near the blast - no per-cell multiplication spikes. The
-      kind picks the base damage (shells follow the target kind). }
-    procedure DamageAt(VX, VY, VZ, Radius, Force: Integer; AKind: TSbxProjKind);
+      kind picks the base damage (shells follow the target kind); DmgScale
+      multiplies the whole damage (material payload charges use it to weigh
+      their splash). }
+    procedure DamageAt(VX, VY, VZ, Radius, Force: Integer; AKind: TSbxProjKind; DmgScale: Single = 1.0; PlumeHeight: Single = 0.0);
     procedure FireShell(U: TSbxUnit; TX, TY, TZ: Single);
     procedure FireArc(OX, OY, OZ, TX, TY, TZ: Single; AKind: TSbxProjKind; Enemy: Boolean);
     procedure OrderUnit(U: TSbxUnit; TX, TZ: Integer);
@@ -1182,6 +1195,8 @@ type
       remaining banner seconds and the arena rebuild request flag. }
     property Level: Integer read FLevel;
     property VictoryTimer: Single read FVictoryTimer;
+    { Remaining defeat countdown seconds (0 = no loss pending). }
+    property LostTimer: Single read FLostTimer;
     property NextLevelPending: Boolean read FNextLevelPending;
   end;
 
@@ -1246,6 +1261,7 @@ begin
   AcidCooldown := 24.0 + SBXRnd * 12.0;
       // first hairball 14..22 s in
   HairballT := 0;
+  CatchCooldown := 0;
   { ---- sub-voxel position, heli flight, states ---- }
   PosY := 1;
   TurretYaw := 0;
@@ -1471,7 +1487,6 @@ begin
   FCatMoveSnd := nil;
   StopAllMovementSfx;
 
-
   FLastExplodeIdx := -1;
   FLastImpactSfxTime := -10.0;
   FAmbiencePath := '';
@@ -1493,13 +1508,18 @@ begin
   FLevel := 1;              // level counter starts at the first arena
   FVictoryTimer := 0;
   FNextLevelPending := False;
+  FLostTimer := 0;
+  FLastTankGain := 0;
+  FLastTankPan := 0;
+  FLastHeliGain := 0;
+  FLastHeliPan := 0;
   SetWorld(96, 64, 96);
 end;
 
 destructor TSandboxGame.Destroy;
 begin
-    StopAllMovementSfx;
- FTrees.Free;
+  StopAllMovementSfx;
+  FTrees.Free;
   FDust.Free;
   FTracks.Free;
   FDugCells.Free;
@@ -1544,6 +1564,11 @@ begin
   FLastPathLen := 0;
   FVictoryTimer := 0;       // a rebuilt arena starts without a banner
   FNextLevelPending := False;
+  FLostTimer := 0;          // ... and without a defeat countdown
+  FLastTankGain := 0;       // movement loop mixes start silent
+  FLastTankPan := 0;
+  FLastHeliGain := 0;
+  FLastHeliPan := 0;
   FUnits.Clear;
   FProjectiles.Clear;
   FBlasts.Clear;
@@ -1680,6 +1705,7 @@ end;
 { Custom base / silo site of a half (OpenRA import). AX <= 0 resets the
   half onto the default formula site; the silo anchor, module rows, start
   army, reinforcements and the enemy-base zone all read the override. }
+
 procedure TSandboxGame.SetSideBasePos(ASide, AX, AZ: Integer);
 begin
   if (ASide < 0) or (ASide > 1) then
@@ -1876,6 +1902,27 @@ begin
   FOnlyBuild := Value;
   if Value then
     FOnlyBuildCleanup := True; // executed at the top of the next Update
+  if not Value then
+  begin
+    { Leaving Only Build: drop every outcome state of the build session so
+      the resumed match can win or lose again. }
+    FVictoryTimer := 0;
+    FLostTimer := 0;
+    FNextLevelPending := False;
+    FOutcomeSfxPlayed := False;
+    { A running game whose enemy army was wiped (or never existed) gets a
+      fresh enemy garrison at the enemy base. }
+    if FGameStarted and (CountTeam(True) = 0) then
+    begin
+      SpawnStartUnit(sukTank, True, 0, -4);
+      SpawnStartUnit(sukTank, True, 0, 4);
+      SpawnStartUnit(sukSoldier, True, -3, 0);
+      SpawnStartUnit(sukSoldier, True, -3, -4);
+      SpawnStartUnit(sukSoldier, True, -3, 4);
+      SpawnUnit(sukHeli, True, EnemyBaseX, SideBaseZ(1) - 3);
+      FUnits[FUnits.Count - 1].PosY := EnsureRange(SideBaseH(1) + SBX_HELI_HOVER, 4, FGridH - 6);
+    end;
+  end;
 end;
 { Stores the resolved weather (0 clear, 1 rain, 2 snow) for the precipitation
   seeding of Update. }
@@ -2608,27 +2655,26 @@ end;
   kind - a shell reads the target kind - and only a fully drained pool
   (HP <= 0) destroys the unit. The GPU carves the very same voxels out of
   the grid (applyBlast of SRC_DETONATE), both sides stay in sync. }
-procedure TSandboxGame.DamageAt(VX, VY, VZ, Radius, Force: Integer; AKind: TSbxProjKind);
+procedure TSandboxGame.DamageAt(VX, VY, VZ, Radius, Force: Integer; AKind: TSbxProjKind; DmgScale: Single; PlumeHeight: Single);
 var
   I: Integer;
   U: TSbxUnit;
   T: TSBXTree;  // tree record of a trunk / crown blast
-  DX, DY, DZ: Single;
+  DX, DY, DZ, DXZ, PlumeT: Single;
   CenterDist, Falloff, Dmg, BaseDmg: Single;
+  TrunkY: Integer;   // trunk voxel row of the trunk-hit test
+  TrunkHit: Boolean;  // blast sphere reaches a trunk voxel
 begin
   for I := 0 to FUnits.Count - 1 do
   begin
     U := FUnits[I];
     if U.Dying or (U.LastOX < 0) then
       Continue;
-    // quick reject: unit centre far outside the blast sphere (the
-    // centre Y follows the sub-voxel PosY, so blasts hit flying helis too)
     DX := U.CX - VX;
     DY := U.PosY + U.FH * 0.5 - VY;
     DZ := U.CZ - VZ;
+    DXZ := Hypot(DX, DZ);
     CenterDist := Sqrt(Sqr(DX) + Sqr(DY) + Sqr(DZ));
-    if CenterDist > Radius + 5.5 then
-      Continue;
     { base damage of the projectile: shells follow the TARGET kind (tank
       armor soaks the full hit, a catling barely notices the tracer) }
     case AKind of
@@ -2648,10 +2694,26 @@ begin
           BaseDmg := SBX_DMG_SHELL_CAT;
       end;
     end;
-    { one smooth radial falloff per unit: full damage at the centre,
-      fading linearly to zero at the blast edge }
-    Falloff := EnsureRange(1.0 - CenterDist / (Radius + 1.5), 0.0, 1.0);
-    Dmg := BaseDmg * Falloff;
+    if (U.Kind = sukHeli) and (PlumeHeight > 0.0) and (DXZ <= Radius + 2.0) and (U.PosY >= VY - 1.0) and (U.PosY <= VY + PlumeHeight) then
+    begin
+      // rising flame column reaches low-hovering helicopters above the blast
+      PlumeT := EnsureRange((U.PosY - VY) / PlumeHeight, 0.0, 1.0);
+      if PlumeHeight >= 12.0 then
+        Falloff := 0.85 - 0.60 * PlumeT
+      else
+        Falloff := 0.45 - 0.30 * PlumeT;
+      Dmg := BaseDmg * Falloff;
+    end
+    else
+    begin
+      if CenterDist > Radius + 5.5 then
+        Continue;
+      { one smooth radial falloff per unit: full damage at the centre,
+        fading linearly to zero at the blast edge, scaled by DmgScale }
+      Falloff := EnsureRange(1.0 - CenterDist / (Radius + 1.5), 0.0, 1.0);
+      Dmg := BaseDmg * Falloff * DmgScale;
+    end;
+
     if Dmg <= 0.01 then
       Continue;
     U.HP := U.HP - Dmg;
@@ -2662,8 +2724,7 @@ begin
     { Taking a hit winds up the combat acid hairball of a player catling
       (the spit fires once the wind-up expires - see UpdateCatlingHairballs;
       the cooldown keeps the rate at one hairball per 14..22 s). }
-    if (U.Kind = sukSoldier) and (not U.IsEnemy) and (U.HP > 0.0)
-      and (U.AcidCooldown <= 0.0) and (U.HairballT <= 0.0) then
+    if (U.Kind = sukSoldier) and (not U.IsEnemy) and (U.HP > 0.0) and (U.AcidCooldown <= 0.0) and (U.HairballT <= 0.0) then
       U.HairballT := 0.35;
     if (U.HP <= 0.0) and (not U.Dying) then
       KillUnit(U, Force);
@@ -2678,17 +2739,28 @@ begin
   for I := FTrees.Count - 1 downto 0 do
   begin
     T := FTrees[I];
-    if (HeightAt(Round(T.X), Round(T.Z)) < Round(T.Y) - 1)
-      or (FSurfaceValid and (FSurface[Round(T.X) + FGridW * Round(T.Z)] <> SBX_MAT_PLANT)
-        and (FSurface[Round(T.X) + FGridW * Round(T.Z)] <> SBX_MAT_WOOD)) then
+    if (HeightAt(Round(T.X), Round(T.Z)) < Round(T.Y) - 1) or (FSurfaceValid and (FSurface[Round(T.X) + FGridW * Round(T.Z)] <> SBX_MAT_PLANT) and (FSurface[Round(T.X) + FGridW * Round(T.Z)] <> SBX_MAT_WOOD)) then
     begin
       FTrees.Delete(I);
       Continue;
     end;
-    if Sqr(T.X - VX) + Sqr(T.Z - VZ) > Sqr(Radius + 2.5) then
-      Continue;
-    if (VY < T.Y - 2.0 - Radius) or (VY > T.Y + T.TrunkH + T.CrownR + 2.0 + Radius) then
-      Continue;   // blast far below the roots or above the crown
+    { Trunk-hit test: a blast sphere reaching any trunk voxel severs the
+      trunk, so the whole record drops and the crown never keeps floating
+      over the destroyed lower wood cells. }
+    TrunkHit := False;
+    for TrunkY := Round(T.Y) to Round(T.Y + T.TrunkH - 1) do
+      if Sqr(T.X - VX) + Sqr(TrunkY - VY) + Sqr(T.Z - VZ) <= Sqr(Radius + 1.5) then
+      begin
+        TrunkHit := True;
+        Break;
+      end;
+    if not TrunkHit then
+    begin
+      if Sqr(T.X - VX) + Sqr(T.Z - VZ) > Sqr(Radius + 2.5) then
+        Continue;
+      if (VY < T.Y - 2.0 - Radius) or (VY > T.Y + T.TrunkH + T.CrownR + 2.0 + Radius) then
+        Continue;   // blast far below the roots or above the crown
+    end;
     FTrees.Delete(I);
     { a fire-hot blast ignites some neighbouring leaf cells }
     if Force >= 6 then
@@ -2777,6 +2849,7 @@ begin
     P.Payload := FMortarPayload
   else
     P.Payload := 0;
+  P.CatchRolled := False;
   FProjectiles.Add(P);
   { muzzle flash at the launch: short bright pop tinted after the payload }
   case P.Payload of
@@ -3329,6 +3402,7 @@ end;
   standing in a trench or the target behind a crest lip both count as
   blocked terrain). Trees / walls ride the heightmap, so shots into a
   forest edge hold as well. }
+
 function TSandboxGame.LineOfSightClear(SX, SY, SZ, TX, TY, TZ: Single): Boolean;
 var
   DX, DY, DZ: Single;
@@ -3699,9 +3773,7 @@ begin
             at until the terrain clears the ray. Tunnel stealth applies
             too - a hidden target is chased but never fired at until one
             of the shooter's units sees it at a portal. }
-          if IsUnitSpottedBySide(T, U.Side)
-            and HasTerrainLineOfSight(U.CX, U.PosY + U.FH * 0.75, U.CZ,
-              T.CX, T.PosY + T.FH * 0.5, T.CZ) then
+          if IsUnitSpottedBySide(T, U.Side) and HasTerrainLineOfSight(U.CX, U.PosY + U.FH * 0.75, U.CZ, T.CX, T.PosY + T.FH * 0.5, T.CZ) then
             Best := T;
           BestD := D;
         end
@@ -3735,8 +3807,7 @@ begin
             auto-acquired; tunnelled ones now follow the same rule. }
           if not IsUnitSpottedBySide(E, U.Side) then
             Continue;
-          if HasTerrainLineOfSight(U.CX, U.PosY + U.FH * 0.75, U.CZ,
-            E.CX, E.PosY + E.FH * 0.5, E.CZ) then
+          if HasTerrainLineOfSight(U.CX, U.PosY + U.FH * 0.75, U.CZ, E.CX, E.PosY + E.FH * 0.5, E.CZ) then
           begin
             Best := E;
             BestD := D;
@@ -3850,8 +3921,7 @@ begin
     // buried check below are skipped for sukHeli.
     // A catling in the acid-hairball WIND-UP holds still for the pose (the
     // 0.35 s pause of UpdateCatlingHairballs) before it spits.
-    if (U.Kind <> sukHeli) and (not U.Buried) and (U.PathIdx < U.Path.Count)
-      and not ((U.Kind = sukSoldier) and (U.HairballT > 0)) then
+    if (U.Kind <> sukHeli) and (not U.Buried) and (U.PathIdx < U.Path.Count) and not ((U.Kind = sukSoldier) and (U.HairballT > 0)) then
     begin
       WP := U.Path[U.PathIdx];
       DX := WP.X + 0.5 - U.CX;
@@ -3879,6 +3949,9 @@ begin
           E := FUnits[J];
           if (E = U) or E.Dying or (E.Kind = sukHeli) then
             Continue;
+          // lighter units never steer a tank off its position
+          if (U.Kind = sukTank) and (E.Kind <> sukTank) then
+            Continue;
           Sep := Max(SeparationOf(U), SeparationOf(E));
           if Sep <= 0.01 then
             Continue;
@@ -3898,6 +3971,7 @@ begin
             AZ := AZ + (U.CZ - E.CZ) / D * (1.0 - D / Sep);
           end;
         end;
+
         // desired step = path direction + avoidance, then move
         MVX := DX / Len + AX * 0.9;
         MVZ := DZ / Len + AZ * 0.9;
@@ -4116,12 +4190,13 @@ end;
 procedure TSandboxGame.UpdateProjectiles(Dt: Single);
 var
   I, J, K, GY: Integer;
+  GX, GZ: Integer;  // footprint column scan of the ground sample
   P: TSbxProjectile;
   U: TSbxUnit;
   T: TSBXTree;   // tree record of a trunk / crown collision
   Step, Grav: Single;
-  Hit: Boolean;
-  VLen: Single;    // absolute velocity of this shell this tick
+  Hit, Caught: Boolean;
+  VLen, SelfDmg: Single;
   SubN: Integer;   // substep sample count of the sweep
 
   procedure Detonate;
@@ -4163,13 +4238,37 @@ var
     if P.Payload = SBX_MAT_ACID_ID then
       AcidSplashDamage(VX, VY, VZ)
     else if (P.Kind = pkMortar) and (P.Payload <> 0) then
-      SpawnMaterialBall(P.X, P.Y, P.Z, P.VX, P.VZ, P.Payload)
+    begin
+      { A material charge lands as its compact ball plus a payload-scaled
+        share of the base mortar damage; nitro also keeps the real powder
+        explosion. }
+      SpawnMaterialBall(P.X, P.Y, P.Z, P.VX, P.VZ, P.Payload);
+      case P.Payload of
+        SBX_MAT_NITRO:
+          begin
+            EmitBlast(VX, VY, VZ, R, F);
+            DamageAt(VX, VY, VZ, R, F, pkMortar, 1.0, 14.0);
+          end;
+        SBX_MAT_LAVA:
+          DamageAt(VX, VY, VZ, R, F, pkMortar, 0.65, 7.0);
+        SBX_MAT_OIL:
+          DamageAt(VX, VY, VZ, R, F, pkMortar, 0.35);
+        SBX_MAT_SAND:
+          DamageAt(VX, VY, VZ, R, F, pkMortar, 0.20);
+        SBX_MAT_WATER:
+          DamageAt(VX, VY, VZ, R, F, pkMortar, 0.10);
+      end;
+    end
     else
     begin
       EmitBlast(VX, VY, VZ, R, F);
-      DamageAt(VX, VY, VZ, R, F, P.Kind);
+      if P.Kind = pkMortar then
+        DamageAt(VX, VY, VZ, R, F, P.Kind, 1.0, 7.0)
+      else
+        DamageAt(VX, VY, VZ, R, F, P.Kind);
     end;
- PlayImpactSfx(P.X, P.Y, P.Z, P.Kind = pkMortar, P.Payload, 1.0);
+
+    PlayImpactSfx(P.X, P.Y, P.Z, P.Kind = pkMortar, P.Payload, 1.0);
     { A flat dust veil at every projectile impact point (visual only - never
       touches the heightmap or any unit weight). }
     DropDustPuff(P.X, VY + 0.5, P.Z, 2.0 + SBXRnd * 0.8, 1.0 + SBXRnd * 0.5);
@@ -4195,6 +4294,7 @@ begin
       Grav := SBX_GRAV_MORTAR;
     end;
     Hit := False;
+    Caught := False;
     { SUBSTEP SAMPLING: the fast shells integrate at most
       SBX_PROJ_SAMPLE_DIST voxels per sample (the substep count derives
       from the real velocity, hard-capped at SBX_PROJ_MAX_SUBSTEPS), so a
@@ -4234,7 +4334,15 @@ begin
         FProjectiles[I] := P;
         Continue;
       end;
-      GY := HeightAt(Round(P.X), Round(P.Z));
+      { Ground sample: the tallest column of the Floor..Ceil footprint in
+        X and Z (clamped to the grid), so an arcing mortar shell hits the
+        TOP of a narrow dam wall instead of sinking inside it through the
+        low column beside the crest. }
+      GY := 0;
+      for GX := Max(0, Floor(P.X)) to Min(FGridW - 1, Ceil(P.X)) do
+        for GZ := Max(0, Floor(P.Z)) to Min(FGridZ - 1, Ceil(P.Z)) do
+          if HeightAt(GX, GZ) > GY then
+            GY := HeightAt(GX, GZ);
       { DIRECT-FIRE RIDGE DETONATION: a straight-flying shell or rocket
         (pkShell / pkRocket) detonates the moment its flight line meets a
         terrain ridge (HeightAt >= P.Y) - no launch grace, the muzzle sits
@@ -4263,6 +4371,55 @@ begin
         gates it (hidden units are hit just the same). The Y band follows
         the sub-voxel PosY, so a high-flying heli is only hit by shells
         that actually reach its altitude. }
+      // direct mid-air mortar flak hit on any helicopter hull
+      if P.Kind = pkMortar then
+        for K := 0 to FUnits.Count - 1 do
+        begin
+          U := FUnits[K];
+          if U.Dying or (U.Kind <> sukHeli) then
+            Continue;
+          if (Hypot(U.CX - P.X, U.CZ - P.Z) <= 2.4) and (Abs(P.Y - (U.PosY + U.FH * 0.5)) <= 1.8) then
+          begin
+            Hit := True;
+            Break;
+          end;
+        end;
+      if Hit then
+        Break;
+      // descending mortar shells give nearby catlings a single jump-catch roll
+      if (P.Kind = pkMortar) and (P.VY < 0) and (not P.CatchRolled) then
+        for K := 0 to FUnits.Count - 1 do
+        begin
+          U := FUnits[K];
+          if U.Dying or (U.Kind <> sukSoldier) or U.Buried or (U.CatchCooldown > 0) then
+            Continue;
+          if (Hypot(U.CX - P.X, U.CZ - P.Z) <= 3.2) and (P.Y - U.PosY >= 1.0) and (P.Y - U.PosY <= 5.5) then
+          begin
+            P.CatchRolled := True;
+            if SBXRnd < 0.22 then
+            begin
+              U.CatchCooldown := 4.5;
+              U.PosY := U.PosY + 1.1;
+              U.CatState := Ord(csFreakOut);
+              U.CatT := 0.35;
+              if P.Payload = SBX_MAT_NITRO then
+                SelfDmg := SBX_DMG_MORTAR * 0.35
+              else if P.Payload = SBX_MAT_LAVA then
+                SelfDmg := SBX_DMG_MORTAR * 0.25
+              else
+                SelfDmg := SBX_DMG_MORTAR * 0.12;
+              U.HP := Max(0.0, U.HP - SelfDmg);
+              SyncAliveFromHP(U);
+              if (U.HP <= 0.0) and (not U.Dying) then
+                KillUnit(U, 3);
+              DropDustPuff(P.X, P.Y, P.Z, 1.5, 0.9);
+              Caught := True;
+            end;
+            Break;
+          end;
+        end;
+      if Caught then
+        Break;
       for K := 0 to FUnits.Count - 1 do
       begin
         U := FUnits[K];
@@ -4276,6 +4433,7 @@ begin
       end;
       if Hit then
         Break;
+
     end;
     if not Hit then
     begin
@@ -4292,13 +4450,16 @@ begin
         end;
       end;
     end;
-    if Hit then
+    if Caught then
+      FProjectiles.Delete(I)
+    else if Hit then
     begin
       Detonate;
       FProjectiles.Delete(I);
     end
     else
       FProjectiles[I] := P;
+
   end;
 end;
 { =============================================================================
@@ -4593,6 +4754,7 @@ begin
       StampUnit(U);
   end;
 end;
+
 { =============================================================================
   BURIED TANKS
 ============================================================================= }
@@ -4729,15 +4891,35 @@ procedure TSandboxGame.UpdateUnitSeparation;
 const
   SEPARATION_SPEED = 1.2;   // voxels/s push per overlapping neighbour
 var
-  I, J: Integer;
-  U, E: TSbxUnit;
-  Sep, D, PushX, PushZ, Len: Single;
+  I, J, K: Integer;
+  U, E, DigU: TSbxUnit;
+  Sep, D, PushX, PushZ, Len, Weight: Single;
+  DigLocked: Boolean;
 begin
   for I := 0 to FUnits.Count - 1 do
   begin
     U := FUnits[I];
     if U.Dying or (U.Kind = sukHeli) or (I = FControlledUnitIdx) then
       Continue;   // flyers hold no lateral box; WASD outranks the push
+    if (U.Kind = sukTank) and U.Buried then
+      Continue;   // buried tanks stay anchored in place
+    if U.Kind = sukTank then
+    begin
+      DigLocked := False;
+      for K := 0 to FUnits.Count - 1 do
+      begin
+        DigU := FUnits[K];
+        if DigU.Dying or (DigU.Kind <> sukSoldier) then
+          Continue;
+        if (DigU.DigOrder or (DigU.CatState = Ord(csDig))) and (Hypot(DigU.CX - U.CX, DigU.CZ - U.CZ) <= 8.0) then
+        begin
+          DigLocked := True;
+          Break;
+        end;
+      end;
+      if DigLocked then
+        Continue;   // keep tank pinned while a catling approaches or digs it free
+    end;
     PushX := 0;
     PushZ := 0;
     for J := 0 to FUnits.Count - 1 do
@@ -4747,22 +4929,30 @@ begin
       E := FUnits[J];
       if E.Dying or (E.Kind = sukHeli) then
         Continue;
+      // lighter units never shove a tank
+      if (U.Kind = sukTank) and (E.Kind <> sukTank) then
+        Continue;
       Sep := Max(SeparationOf(U), SeparationOf(E));
       if Sep <= 0.01 then
         Continue;
       D := Hypot(E.CX - U.CX, E.CZ - U.CZ);
       if D >= Sep then
         Continue;
+      // lighter units absorb the full push when overlapping a tank
+      if (U.Kind <> sukTank) and (E.Kind = sukTank) then
+        Weight := 2.0
+      else
+        Weight := 1.0;
       if D < 0.001 then
       begin
         // exactly on top of each other: deterministic split direction
-        PushX := PushX + 0.7;
-        PushZ := PushZ + 0.5;
+        PushX := PushX + 0.7 * Weight;
+        PushZ := PushZ + 0.5 * Weight;
       end
       else
       begin
-        PushX := PushX + (U.CX - E.CX) / D * (1.0 - D / Sep);
-        PushZ := PushZ + (U.CZ - E.CZ) / D * (1.0 - D / Sep);
+        PushX := PushX + (U.CX - E.CX) / D * (1.0 - D / Sep) * Weight;
+        PushZ := PushZ + (U.CZ - E.CZ) / D * (1.0 - D / Sep) * Weight;
       end;
     end;
     Len := Hypot(PushX, PushZ);
@@ -4774,6 +4964,8 @@ begin
     end;
   end;
 end;
+
+
 { =============================================================================
   CATLING 1:1 DIG
 ============================================================================= }
@@ -4874,13 +5066,15 @@ begin
     end;
     if BestMat <> 0 then
     begin
-      { Free up to THREE covering cells of the picked column in one step -
+      { Free up to SIX covering cells of the picked column in one step -
         from the column top down towards the hull - so a buried tank
         uncovers reliably and fast instead of one voxel per burst. The
-        host erases the voxels outright, no spoil is deposited anywhere. }
+        dig stops above the tank's floor cell, so the ground under the
+        hull is never lowered. The host erases the voxels outright, no
+        spoil is deposited anywhere. }
       Cleared := 0;
       YY := BestY;
-      while (Cleared < 3) and (YY >= BT.BaseY) do
+      while (Cleared < 6) and (YY > BT.BaseY) do
       begin
         Dug.X := LX;
         Dug.Y := YY;
@@ -5187,6 +5381,7 @@ var
 
   { Bore centre height at parameter T: ramp down from the start surface,
     hold the floor, ramp back up to the end surface. }
+
   function BoreCenterY(AT: Single): Single;
   begin
     if AT < RampFrac then
@@ -5218,8 +5413,7 @@ begin
   U.DesiredAngle := ArcTan2(DZ, DX);
   { current line parameter: the projection of the catling onto the drag
     line, clamped to 0..1 }
-  T := EnsureRange(((U.CX - U.DigStartX) * DX + (U.CZ - U.DigStartZ) * DZ)
-    / (Len * Len), 0.0, 1.0);
+  T := EnsureRange(((U.CX - U.DigStartX) * DX + (U.CZ - U.DigStartZ) * DZ) / (Len * Len), 0.0, 1.0);
   // reached the line end -> the tunnel order ends ON ITS OWN
   if T >= 1.0 - AdvT * 0.5 then
   begin
@@ -5270,8 +5464,7 @@ begin
         { undiggable wall crossing the bore band ends the order (the
           covered middle section reads the surface far above the band and
           never triggers this - only the open ramp can hit a wall) }
-        if (FSurface[BX + FGridW * BZ] = SBX_MAT_WALL)
-          and (HeightAt(BX, BZ) >= CYi) and (HeightAt(BX, BZ) <= YTop) then
+        if (FSurface[BX + FGridW * BZ] = SBX_MAT_WALL) and (HeightAt(BX, BZ) >= CYi) and (HeightAt(BX, BZ) <= YTop) then
         begin
           Blocked := True;
           Break;
@@ -5339,6 +5532,10 @@ var
   Cliff3: Boolean;   // cliff flag of the controlled tank
   HK, HL: Integer;   // heli footprint ground sampling indices
   LocalG: Single;    // tallest ground column under the heli footprint
+  HS: Integer;       // heli cliff sweep sample index (0..3)
+  SampleG: Single;   // 3x3 footprint ground maximum of one sweep sample
+  TestX, TestZ: Single;      // position of the current sweep sample
+  LastX, LastZ: Single;     // last sweep sample that was still clear
 begin
   if (FControlledSerial = 0) then
     Exit;
@@ -5539,31 +5736,41 @@ begin
     if Input.Down then
       NewY := NewY - SBX_HELI_VERT * Dt;
     NewY := EnsureRange(NewY, 2.0, FGridH - 3.0);
-    { TERRAIN CLEARANCE GATE: sample the tallest ground column under the
-      3x3 footprint of the CANDIDATE position. A low bump simply lifts the
-      hard minimum altitude LocalG + SBX_HELI_MIN_TERRAIN; a vertical cliff
-      face taller than the current altitude plus one voxel cannot be
-      entered horizontally at all - the move is rejected and the heli keeps
-      its old column (climbing with Q stays free, so the player lifts over
-      the ridge instead of flying THROUGH the mountain). }
+    { TERRAIN CLEARANCE GATE: the move from the old column to the candidate
+      sweeps four intermediate samples (t = 0.25, 0.5, 0.75, 1.0). Every
+      sample checks the tallest ground column of its 3x3 footprint: a
+      column higher than the current altitude plus one voxel is a cliff
+      wall the heli can never enter horizontally, and the move clamps to
+      the last clear sample before it - so the machine still slides up to
+      the wall foot instead of tunnelling through a thin ridge between
+      two ticks (climbing with Q stays free, the player lifts over the
+      ridge instead of flying THROUGH the mountain). The furthest clear
+      sample also sets the hard minimum altitude LocalG +
+      SBX_HELI_MIN_TERRAIN, so a low bump simply lifts the heli. }
+    LastX := U.CX;
+    LastZ := U.CZ;
     LocalG := 0.0;
-    for HK := -1 to 1 do
-      for HL := -1 to 1 do
-      begin
-        if HeightAt(Round(NewX) + HK, Round(NewZ) + HL) > LocalG then
-          LocalG := HeightAt(Round(NewX) + HK, Round(NewZ) + HL);
-      end;
-    if LocalG + SBX_HELI_MIN_TERRAIN > NewY then
+    for HS := 0 to 3 do
     begin
-      if LocalG > U.PosY + 1.0 then
-      begin
-        // vertical cliff face: refuse the horizontal entry, hold the spot
-        NewX := U.CX;
-        NewZ := U.CZ;
-      end
-      else
-        NewY := LocalG + SBX_HELI_MIN_TERRAIN;   // gentle rise: lift over it
+      TestX := U.CX + (NewX - U.CX) * 0.25 * (HS + 1);
+      TestZ := U.CZ + (NewZ - U.CZ) * 0.25 * (HS + 1);
+      SampleG := 0.0;
+      for HK := -1 to 1 do
+        for HL := -1 to 1 do
+        begin
+          if HeightAt(Round(TestX) + HK, Round(TestZ) + HL) > SampleG then
+            SampleG := HeightAt(Round(TestX) + HK, Round(TestZ) + HL);
+        end;
+      if SampleG > U.PosY + 1.0 then
+        Break;   // cliff wall at this sample: the move ends at the last clear one
+      LastX := TestX;
+      LastZ := TestZ;
+      LocalG := SampleG;
     end;
+    NewX := LastX;
+    NewZ := LastZ;
+    if LocalG + SBX_HELI_MIN_TERRAIN > NewY then
+      NewY := LocalG + SBX_HELI_MIN_TERRAIN;   // gentle rise: lift over it
     U.PosY := NewY;
     U.CX := NewX;
     U.CZ := NewZ;
@@ -5679,8 +5886,7 @@ begin
         U.ZoomieCooldown := U.ZoomieCooldown - Dt;
         Continue;
       end;
-      if (U.PathIdx < U.Path.Count) or U.DigOrder or U.InCover
-        or IsUnitUnderTunnelRoof(U) or (not FHeightValid) then
+      if (U.PathIdx < U.Path.Count) or U.DigOrder or U.InCover or IsUnitUnderTunnelRoof(U) or (not FHeightValid) then
       begin
         { not eligible right now - retry in a few seconds }
         U.ZoomieCooldown := 3.0 + SBXRnd * 4.0;
@@ -5714,8 +5920,7 @@ begin
         dash sideways instead of running into it (FloorAt keeps the tracked
         floor of a dug bore in mind) }
       NY := FloorAt(Round(NX), Round(NZ), U.BaseY);
-      if (WaterDepth(Round(NX), Round(NZ)) > 0)
-        or (NY < U.BaseY - SBX_MAX_STEP - 1) then
+      if (WaterDepth(Round(NX), Round(NZ)) > 0) or (NY < U.BaseY - SBX_MAX_STEP - 1) then
       begin
         { bend the dash: rotate the direction by a random 60-ish degree turn }
         if SBXRnd < 0.5 then
@@ -5741,8 +5946,7 @@ begin
       U.CatT := 0.45;
       { dust puffs behind the sprinting paws - pure render markers }
       if SBXRnd < 0.4 then
-        DropDustPuff(U.CX - U.ZoomieDirX * 0.8, U.PosY + 0.4,
-          U.CZ - U.ZoomieDirZ * 0.8, 0.9 + SBXRnd * 0.5, 0.6 + SBXRnd * 0.3);
+        DropDustPuff(U.CX - U.ZoomieDirX * 0.8, U.PosY + 0.4, U.CZ - U.ZoomieDirZ * 0.8, 0.9 + SBXRnd * 0.5, 0.6 + SBXRnd * 0.3);
       if U.ZoomieTimer <= 0 then
       begin
         U.ZoomieTimer := -1.0;   // sprint over - walk home next
@@ -5881,6 +6085,7 @@ begin
   P.Life := T + 0.4;
   P.Age := 0;
   P.Payload := SBX_MAT_ACID_ID;   // Detonate routes this to AcidSplashDamage
+  P.CatchRolled := False;
   FProjectiles.Add(P);
   { a brief green cough flash at the mouth }
   SpawnFlash(OX, OY, OZ, 1.0, 0.35, 0.85, 0.30, 0.5);
@@ -6444,6 +6649,19 @@ begin
     end;
     Exit;
   end;
+  { Defeat countdown: after losing the whole player force plus the player
+    silo, the same three seconds pass and the rebuild request fires - but
+    WITHOUT advancing the level counter. }
+  if FLostTimer > 0 then
+  begin
+    FLostTimer := FLostTimer - Dt;
+    if FLostTimer <= 0 then
+    begin
+      FLostTimer := 0;
+      FNextLevelPending := True;
+    end;
+    Exit;
+  end;
   if FNextLevelPending then
     Exit;   // the host rebuilds the arena and resets the flag
   // any live enemy unit still stands?
@@ -6464,8 +6682,14 @@ begin
   begin
     FVictoryTimer := 3.0;
     PlayMenuOutcomeSfx(True, 1.0);
-  end  else if (CountTeam(False) = 0) and (not SiloIntact(0)) and FGameStarted then
+  end
+  else if (CountTeam(False) = 0) and (not SiloIntact(0)) and FGameStarted then
+  begin
+    { Defeat: no player unit and no player silo left - run the three
+      second countdown, then request the arena rebuild. }
+    FLostTimer := 3.0;
     PlayMenuOutcomeSfx(False, 1.0);
+  end;
 
 end;
 { Plain A* move order: clears any attack target first, and also a
@@ -6581,6 +6805,7 @@ end;
 
 { Plain dig order: identical to the hide-hole order except DigJob = 0 -
   the catlings shovel a shallow pit at the point without the cover rest. }
+
 procedure TSandboxGame.OrderSelectedDigPlain(TX, TY, TZ: Integer);
 var
   I: Integer;
@@ -7293,7 +7518,10 @@ begin
       U.LastCZ := U.CZ;
       if U.LaserVisTimer > 0 then
         U.LaserVisTimer := U.LaserVisTimer - Dt;
+      if U.CatchCooldown > 0 then
+        U.CatchCooldown := Max(0.0, U.CatchCooldown - Dt);
     end;
+
 
   // "Only Build" just switched on: remove the enemy army now - after the
   // list reset above, so its armor clears survive into this tick's upload.
@@ -7337,9 +7565,7 @@ begin
     begin
       TX := Round(FTrees[I].X);
       TZ := Round(FTrees[I].Z);
-      if (HeightAt(TX, TZ) < Round(FTrees[I].Y) + (Round(FTrees[I].TrunkH) div 2) - 1)
-        or (FSurfaceValid and (FSurface[TX + FGridW * TZ] <> SBX_MAT_PLANT)
-          and (FSurface[TX + FGridW * TZ] <> SBX_MAT_WOOD)) then
+      if (HeightAt(TX, TZ) < Round(FTrees[I].Y) + (Round(FTrees[I].TrunkH) div 2) - 1) or (FSurfaceValid and (FSurface[TX + FGridW * TZ] <> SBX_MAT_PLANT) and (FSurface[TX + FGridW * TZ] <> SBX_MAT_WOOD)) or ((HeightAt(TX - 1, TZ) < Round(FTrees[I].Y) - 1) and (HeightAt(TX + 1, TZ) < Round(FTrees[I].Y) - 1) and (HeightAt(TX, TZ - 1) < Round(FTrees[I].Y) - 1) and (HeightAt(TX, TZ + 1) < Round(FTrees[I].Y) - 1)) then
         FTrees.Delete(I);
     end;
     UpdateSteamPuffs(Dt);   // age out the catling-breath puff markers
@@ -7426,7 +7652,6 @@ end;
 
 //----------------------------------------AUDIO
 
-
 function TSandboxGame.ResolveSfxPath(const SubDir, FileName: string): string;
 begin
   Result := ExtractFilePath(ParamStr(0)) + 'sfx\' + SubDir + '\' + FileName;
@@ -7469,8 +7694,7 @@ var
 begin
   D := Sqrt(Sqr(WX - FAudioCamX) + Sqr(WY - FAudioCamY) + Sqr(WZ - FAudioCamZ));
   Gain := EnsureRange(1.0 - (D - 18.0) / 95.0, 0.08, 1.0);
-  Pan := EnsureRange((WX - FAudioCamX) * FAudioRightX + (WZ - FAudioCamZ) * FAudioRightZ,
-    -0.85, 0.85);
+  Pan := EnsureRange((WX - FAudioCamX) * FAudioRightX + (WZ - FAudioCamZ) * FAudioRightZ, -0.85, 0.85);
 end;
 
 { One-shot sound at a voxel position: distance gain + stereo pan follow
@@ -7530,7 +7754,6 @@ begin
     PlaySfx3D(Path, WX, WY, WZ, Vol);
   end;
 end;
-
 
 procedure TSandboxGame.PlayMenuOutcomeSfx(Won: Boolean; Vol: Single);
 var
@@ -7610,38 +7833,37 @@ begin
       sukHeli:
         begin
           HeliActive := True;
-          if (HeliNear = nil) or
-             (Sqr(U.CX - FAudioCamX) + Sqr(U.CZ - FAudioCamZ) <
-              Sqr(HeliNear.CX - FAudioCamX) + Sqr(HeliNear.CZ - FAudioCamZ)) then
+          if (HeliNear = nil) or (Sqr(U.CX - FAudioCamX) + Sqr(U.CZ - FAudioCamZ) < Sqr(HeliNear.CX - FAudioCamX) + Sqr(HeliNear.CZ - FAudioCamZ)) then
             HeliNear := U;
         end;
       sukTank:
-        if (DX * DX + DZ * DZ) > 0.0004 then
+        { Only a free tank that really drove counts: buried tanks stay
+          silent, and the squared tick displacement must clear the range of
+          the soft unit-separation nudges, so those tiny pushes never
+          trigger the engine loop. }
+        if (not U.Buried) and ((DX * DX + DZ * DZ) > 0.0225) then
         begin
           TankMoving := True;
-          if (TankNear = nil) or
-             (Sqr(U.CX - FAudioCamX) + Sqr(U.CZ - FAudioCamZ) <
-              Sqr(TankNear.CX - FAudioCamX) + Sqr(TankNear.CZ - FAudioCamZ)) then
+          if (TankNear = nil) or (Sqr(U.CX - FAudioCamX) + Sqr(U.CZ - FAudioCamZ) < Sqr(TankNear.CX - FAudioCamX) + Sqr(TankNear.CZ - FAudioCamZ)) then
             TankNear := U;
         end;
       sukSoldier:
         if (DX * DX + DZ * DZ) > 0.0004 then
         begin
           CatMoving := True;
-          if (CatNear = nil) or
-             (Sqr(U.CX - FAudioCamX) + Sqr(U.CZ - FAudioCamZ) <
-              Sqr(CatNear.CX - FAudioCamX) + Sqr(CatNear.CZ - FAudioCamZ)) then
+          if (CatNear = nil) or (Sqr(U.CX - FAudioCamX) + Sqr(U.CZ - FAudioCamZ) < Sqr(CatNear.CX - FAudioCamX) + Sqr(CatNear.CZ - FAudioCamZ)) then
             CatNear := U;
         end;
     end;
   end;
 
-  { Hold tails: every movement loop stays alive for 0.30 s after the last
-    real move of its kind, so brief path pauses and slow turn ticks do not
-    chop the sound off. The heli tail follows HeliActive (a living heli
-    keeps rotoring), the catling tail CatMoving. }
+  { Hold tails: every movement loop stays alive for a moment after the
+    last real move of its kind (tank 0.22 s, heli and catling 0.30 s), so
+    brief path pauses and slow turn ticks do not chop the sound off. The
+    heli tail follows HeliActive (a living heli keeps rotoring), the
+    catling tail CatMoving. }
   if TankMoving then
-    FTankMoveHold := 0.30
+    FTankMoveHold := 0.22
   else if FTankMoveHold > 0 then
     FTankMoveHold := FTankMoveHold - Dt;
   if HeliActive then
@@ -7660,21 +7882,23 @@ begin
   if (TankNear <> nil) and (FTankMoveHold > 0) then
   begin
     CalcSpatialMix(TankNear.CX, TankNear.PosY + TankNear.FH * 0.5, TankNear.CZ, TG, TP);
-    FAudio.SetLoopSound(FTankMoveSnd, True,
-      ResolveSfxPath('move', 'tank.wav'), 0.35 * TG, TP);
+    FLastTankGain := 0.35 * TG;   // cache the live mix for the hold tail
+    FLastTankPan := TP;
+    FAudio.SetLoopSound(FTankMoveSnd, True, ResolveSfxPath('move', 'tank.wav'), FLastTankGain, FLastTankPan);
   end
   else
-    FAudio.SetLoopSound(FTankMoveSnd, FTankMoveHold > 0,
-      ResolveSfxPath('move', 'tank.wav'), 0.35, 0.0);
+    { Hold tail: the loop keeps the last live gain + pan instead of
+      resetting to a fixed centre mix. }
+    FAudio.SetLoopSound(FTankMoveSnd, FTankMoveHold > 0, ResolveSfxPath('move', 'tank.wav'), FLastTankGain, FLastTankPan);
   if (HeliNear <> nil) and (FHeliMoveHold > 0) then
   begin
     CalcSpatialMix(HeliNear.CX, HeliNear.PosY, HeliNear.CZ, TG, TP);
-    FAudio.SetLoopSound(FHeliMoveSnd, True,
-      ResolveSfxPath('move', 'heli.wav'), 0.30 * TG, TP);
+    FLastHeliGain := 0.30 * TG;   // cache the live mix for the hold tail
+    FLastHeliPan := TP;
+    FAudio.SetLoopSound(FHeliMoveSnd, True, ResolveSfxPath('move', 'heli.wav'), FLastHeliGain, FLastHeliPan);
   end
   else
-    FAudio.SetLoopSound(FHeliMoveSnd, FHeliMoveHold > 0,
-      ResolveSfxPath('move', 'heli.wav'), 0.30, 0.0);
+    FAudio.SetLoopSound(FHeliMoveSnd, FHeliMoveHold > 0, ResolveSfxPath('move', 'heli.wav'), FLastHeliGain, FLastHeliPan);
 
   // Release the catling handle only once the hold tail expired, so short
   // pauses keep the loop alive; the next fresh move picks a new random clip
@@ -7693,11 +7917,9 @@ begin
       CatFile := 'cat 1.wav'
     else
       CatFile := 'cat 2.wav';
-    FAudio.SetLoopSound(FCatMoveSnd, True,
-      ResolveSfxPath('move', CatFile), 0.22 * TG, CatPan);
+    FAudio.SetLoopSound(FCatMoveSnd, True, ResolveSfxPath('move', CatFile), 0.22 * TG, CatPan);
   end;
 end;
-
 
 procedure TSandboxGame.StopAllMovementSfx;
 begin
@@ -7724,7 +7946,6 @@ end;
 
 
 //----------------------------------------
-
 
 end.
 

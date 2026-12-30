@@ -11,6 +11,7 @@ object MainForm: TMainForm
   DesignerMasterStyle = 0
   object Timer1: TTimer
     Enabled = False
+    Interval = 40
     OnTimer = Timer1Timer
     Left = 32
     Top = 64

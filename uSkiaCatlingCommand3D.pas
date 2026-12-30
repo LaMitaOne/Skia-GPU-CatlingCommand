@@ -1,5 +1,5 @@
 {*******************************************************************************
-  TSkiaCatlingCommand3D v0.7 (Skia4Delphi + OpenGL 4.3 Compute Shader Hybrid)
+  TSkiaCatlingCommand3D v0.71 (Skia4Delphi + OpenGL 4.3 Compute Shader Hybrid)
 ********************************************************************************
 
   Real-time 3D voxel falling-sand RTS ("Catling Command") rendered inside an
@@ -34,8 +34,9 @@
   Skia canvas together with a clickable, dockable sidebar (left or right),
   transparent material-coloured minimap and status overlay.
 
-  World: sixteen presets from 96x48x96 up to 2048x48x2048 (every axis a
-  multiple of 8, two tall cubic compact sizes 96x96x96 / 128x128x128) in a
+  World: twenty-three presets from 64x48x64 up to 2048x48x2048 (every
+  axis a multiple of 8, two tall cubic compact sizes 96x96x96 /
+  128x128x128, and a 16:9-like rectangular family up to 512x64x288) in a
   ping-pong SSBO (one uint32 per voxel: material | life | velocity |
   tap-spawn | integrity), dispatched in 3D workgroups of
   local_size 4x4x4. Buffers are reallocated per active preset (Int64 /
@@ -44,8 +45,9 @@
   at Y = 64).
 
   RTS features: full unit list (sukTank, sukSoldier / Catling, sukHeli)
-  with unified direct control via FControlledUnitIdx (F / Control button,
-  F / Esc returns to RTS), destructible rocket silos, dynamic arena water
+  with unified direct control via FControlledUnitIdx (F / Control button
+  cycles the camera exterior -> interior -> off, Esc returns to RTS),
+  destructible rocket silos, dynamic arena water
   level (BaseH - 2), open sand-castle base walls, seeded rolling topography
   around a one-third-height baseline with biome crusts (desert / grassland
   / night), seed-driven winding roads, valley lakes, dry-ground trees, the
@@ -75,14 +77,12 @@ unit uSkiaCatlingCommand3D;
 {$Q-}
 {$R-}
 
-
 interface
 
 uses
   System.SysUtils, System.Types, System.Classes, System.Math, System.UITypes,
   System.SyncObjs, Winapi.Windows, Winapi.ShellAPI, FMX.Types, FMX.Controls,
-  FMX.Skia, FMX.Dialogs, System.Skia, Yutani.MeshLoader,
-  uSkiaCustomThreadedBase,
+  FMX.Skia, FMX.Dialogs, System.Skia, Yutani.MeshLoader, uSkiaCustomThreadedBase,
   uSkiaCatlingCommand3DShaders, uSkiaCatlingCommandGame, uOpenRAMapLoader;
 
 const
@@ -96,26 +96,37 @@ const
     groups is far above the 65535 limit ONLY in the Y dimension - X/Z are
     separate limits of 2^31-1, so even 2048-wide worlds dispatch fine).
     The flat (Y = 48) and normal (Y = 64) families keep the ground line low
-    (Y = 18..22 / Y = 24..28) so no unnecessarily thick sand block forms. }
-  WORLD_PRESETS: array[0..15, 0..2] of Integer = (
-    (96, 48, 96),        // 0: compact / integrated GPU
-    (96, 96, 96),        // 1: tall cubic compact
-    (128, 48, 128),     // 2: standard flat
-    (128, 96, 128),     // 3: tall standard
-    (128, 128, 128),   // 4: tall cubic standard
-    (192, 48, 192),     // 5: medium flat
-    (256, 64, 256),     // 6: large
-    (384, 48, 384),     // 7: very large flat
-    (512, 64, 512),     // 8: huge / RTX
-    (768, 48, 768),     // 9: ultra flat / RTX
-    (768, 64, 768),     // 10: ultra / RTX
-    (1024, 48, 1024),   // 11: max flat / RTX
-    (1024, 64, 1024),   // 12: max / RTX
-    (1280, 48, 1280),   // 13: test 78.6M / RTX
-    (1536, 48, 1536),   // 14: test 113.2M / RTX
-    (2048, 48, 2048));  // 15: test 201.3M / RTX
-  WORLD_PRESET_COUNT = 16;
-  DEFAULT_GRID_PRESET = 0;
+    (Y = 18..22 / Y = 24..28) so no unnecessarily thick sand block forms.
+    The appended rectangular family keeps a compact or 16:9-like footprint
+    (64x48x64 up to 512x64x288) for wide shallow battlefields. }
+  WORLD_PRESETS: array[0..22, 0..2] of Integer = (
+    (64, 48, 64),       // 0: tiny square / integrated GPU
+    (96, 48, 64),       // 1: compact 3:2 rectangle
+    (96, 48, 96),       // 2: compact / integrated GPU
+    (96, 96, 96),       // 3: tall cubic compact
+    (128, 48, 72),      // 4: 16:9 rectangle
+    (128, 48, 128),     // 5: standard flat
+    (128, 96, 128),     // 6: tall standard
+    (128, 128, 128),    // 7: tall cubic standard
+    (192, 48, 112),     // 8: 16:9 rectangle
+    (192, 48, 192),     // 9: medium flat
+    (256, 48, 144),     // 10: 16:9 rectangle
+    (256, 64, 256),     // 11: large
+    (384, 48, 216),     // 12: 16:9 rectangle
+    (384, 48, 384),     // 13: very large flat
+    (512, 64, 288),     // 14: 16:9 rectangle / RTX
+    (512, 64, 512),     // 15: huge / RTX
+    (768, 48, 768),     // 16: ultra flat / RTX
+    (768, 64, 768),     // 17: ultra / RTX
+    (1024, 48, 1024),   // 18: max flat / RTX
+    (1024, 64, 1024),   // 19: max / RTX
+    (1280, 48, 1280),   // 20: test 78.6M / RTX
+    (1536, 48, 1536),   // 21: test 113.2M / RTX
+    (2048, 48, 2048));  // 22: test 201.3M / RTX
+  WORLD_PRESET_COUNT = 23;
+  DEFAULT_GRID_PRESET = 2;
+
+
 
   { Fixed physics tick: the cell simulation runs decoupled from the render
     rate (25 Hz), camera and rendering stay free. }
@@ -154,7 +165,7 @@ const
     while they stand - uploaded every render frame after the CPU
     prefilter. kindflags bit 6 marks a SELECTED player unit (the ground
     selection ring of SRC_RENDER). }
-  MAX_SDF_UNITS = 96;
+  MAX_SDF_UNITS = 144;
   SDF_UNIT_FLOATS = 15;
 
   { Active projectile trail buffer (binding 15) - one record of 8 floats
@@ -183,9 +194,9 @@ const
     sukSoldier of a modelled side ride the ModelXf SSBO (binding 17,
     16 floats per record). The pass splats the points depth-tested
     against the voxel terrain after SRC_RENDER wrote the image. }
-  MAX_MODEL_PTS = 4000;         // point budget per side (decimated above)
+  MAX_MODEL_PTS = 2000;         // point budget per side (decimated above)
   MODEL_PT_FLOATS = 8;
-  MAX_MODEL_UNITS = 64;         // living modelled soldiers per frame
+  MAX_MODEL_UNITS = 128;        // living modelled soldiers per frame
   MODEL_XF_FLOATS = 16;
   MODEL_PT_BINDING = 16;
   MODEL_XF_BINDING = 17;
@@ -195,7 +206,7 @@ const
     spare, spare) rides the ShadowBuf SSBO (binding 18); the pass blends
     a soft dark ellipse onto the terrain surface under each unit before
     the model splats draw. }
-  MAX_SHADOW_RECS = 96;
+  MAX_SHADOW_RECS = 144;
   SHADOW_REC_FLOATS = 8;
   SHADOW_BINDING = 18;
 
@@ -323,7 +334,9 @@ const
       0..16        17 material buttons (ID = index into MATERIAL_BUTTONS)
       100 BTN_BRUSH_MINUS, 101 BTN_BRUSH_PLUS, 102 BTN_RESET
       107 BTN_DOCK_SWITCH
-      109..112     4 mode buttons (BTN_MODE_FIRST..+3)
+      109..112     mode buttons (BTN_MODE_FIRST..+3; the Heli slot 111 has
+                   no sidebar button - its cockpit view rides the Direct
+                   Control camera cycle, F3 still switches the mode)
       113 BTN_SPAWN_TANK, 114 BTN_SPAWN_SOLDIER
       115 BTN_SELECT_SHOOT, 132 BTN_MORTAR_GROUP, 135 BTN_CONTROL_UNIT
       116..129, 131 world presets (BTN_WORLD_FIRST..BTN_WORLD_LAST)
@@ -366,8 +379,8 @@ type
     physics testing (the player keeps every building tool). sbmDig is the
     DIG TOOL target mode - armed by the Dig button, it stays active (and
     the button stays highlighted) until a hide-hole / tunnel order was set
-    or Esc / a right click cancels it. It has no mode button in the 2x2
-    grid (F1..F4 keep their slots) and its ordinal sits BEHIND the four
+    or Esc / a right click cancels it. It has no mode button in the mode
+    row (F1..F4 keep their slots) and its ordinal sits BEHIND the four
     UI modes on purpose. }
   TSandboxMode = (sbmBuild, sbmMortar, sbmHeli, sbmOnlyBuild, sbmDig);
 
@@ -382,17 +395,13 @@ type
   end;
 
   {$SCOPEDENUMS ON}
-  TMaterialType = (
-    mtEmpty, mtSand, mtWater, mtWall, mtWood, mtFire,
-    mtPowder, mtNitro, mtTap, mtEraser, mtOil,
-    mtLava, mtSteam, mtAcid, mtSalt, mtPlant, mtIce,
+  TMaterialType = (mtEmpty, mtSand, mtWater, mtWall, mtWood, mtFire, mtPowder, mtNitro, mtTap, mtEraser, mtOil, mtLava, mtSteam, mtAcid, mtSalt, mtPlant, mtIce,
     { sandbox battle: unit armor clusters (player cyan / enemy red) }
     mtArmorP, mtArmorE,
     { cohesive subsoil of the generated terrain }
     mtSoil,
     { slow-settling physical snow that melts into water on heat }
-    mtSnow
-  );
+    mtSnow);
   {$SCOPEDENUMS OFF}
 
 
@@ -400,9 +409,8 @@ type
     bkDig = the compact shovel button next to Select; bkPage = a PageControl
     tab header; bkSetting = a Settings page row / toggle / preset;
     bkOpenRA = the OpenRA map import button of the Play toolbar. }
-    TPowderButtonKind = (bkMaterial, bkDock, bkBrushMinus, bkBrushPlus, bkReset,
-    bkWorld, bkMode, bkSpawn, bkSelect, bkDig, bkCharge, bkMortarGroup, bkControl,
-    bkUnitControl, bkPage, bkSetting, bkOpenRA);
+
+  TPowderButtonKind = (bkMaterial, bkDock, bkBrushMinus, bkBrushPlus, bkReset, bkWorld, bkMode, bkSpawn, bkSelect, bkDig, bkCharge, bkMortarGroup, bkControl, bkUnitControl, bkPage, bkSetting, bkOpenRA);
 
   TPowderButton = record
     Kind: TPowderButtonKind;
@@ -734,11 +742,21 @@ type
     FMortarCharge: Integer;              // 0..5 selected mortar charge
     FSelectX0, FSelectY0, FSelectX1, FSelectY1: Single; // screen rect
     FOrbitMoved: Single;                  // right-drag distance (click vs orbit)
-    { Unified direct control. True = the selected unit was taken over; the
-      worker translates it into FGame.ControlSelectedUnit / ReleaseControl
-      and feeds TSbxControlInput from the held keys. }
+    { Unified direct control. True = advance the camera cycle of the taken
+      over unit; the worker translates it into FGame.ControlSelectedUnit /
+      ReleaseControl and feeds TSbxControlInput from the held keys. }
     FPendingControlToggle: Boolean;
     FControlledActive: Boolean;           // worker-side mirror for the HUD
+    { Camera cycle of the active direct control: 0 = off, 1 = exterior
+      chase view, 2 = interior cockpit view of the controlled heli. Each
+      Direct Control click (button / F) advances the cycle; an external
+      end of the control (unit destroyed, Esc or cockpit right-click
+      exit, Only Build switch) resets it to 0. Worker side. }
+    FControlCam: Integer;
+    { Esc / cockpit right-click exit request drained by the worker. }
+    FPendingControlExit: Boolean;
+    { Published mirror of FControlCam for the main-thread mouse paths. }
+    FSharedControlCam: Integer;
     { one-shot LMB / RMB intents of the directly controlled unit }
     FPendingControlFire: Boolean;
     FPendingControlDig: Boolean;
@@ -779,6 +797,14 @@ type
       2 = night; FWaterLevel 0 = no waterline absorption). }
     FMapBiome: Integer;
     FWaterLevel: Integer;
+    { Dam-breach arena state (worker side): FDamMap marks a built dam
+      layout, FDamCX the wall centre column, FDamWaterY the reservoir
+      waterline and FDamResSide the half holding the reservoir (0 = player
+      half, 1 = AI half). BuildGameCommands samples the wall line against
+      the heightmap readback and refills the reservoir through the far
+      back edge once the wall drops below the waterline. }
+    FDamMap: Boolean;
+    FDamCX, FDamWaterY, FDamResSide: Integer;
 
     { ---- OpenRA map import ---------------------------------------------- }
     { Pending import request (guarded by FParamLock): the main thread file
@@ -951,9 +977,7 @@ type
     { Loader adapter of one side: fills the flat point array and returns
       the point count plus the normalized extents (max local height and
       length - see the marked block inside for the Yutani.MeshLoader call). }
-    function LoadSideModelPoints(const APath: string; ASide: Integer;
-      out APtCount: Integer; out AMaxLocalY: Single;
-      out AMaxLocalLen: Single): Boolean;
+    function LoadSideModelPoints(const APath: string; ASide: Integer; out APtCount: Integer; out AMaxLocalY: Single; out AMaxLocalLen: Single): Boolean;
     { Fills the per-frame transform records of every living sukSoldier of
       a modelled side (position / heading / scale / tint / hp / flags /
       serial seed / measured speed) into FModelXfData and computes the
@@ -961,8 +985,7 @@ type
     procedure UploadModels(const Eye, Fwd: TVec3; Alpha: Single);
     { Binds the model buffers + the render camera + the gait clock and
       dispatches the SRC_MODELS splat pass over the final image. }
-    procedure RunModelSplatPass(const Eye, Fwd, Right, Up: TVec3;
-      SimW, SimH: Integer; FogOn: Integer; ATime: Double);
+    procedure RunModelSplatPass(const Eye, Fwd, Right, Up: TVec3; SimW, SimH: Integer; FogOn: Integer; ATime: Double);
     { ---- grounded contact shadows (SRC_SHADOWS) ---------------------------- }
     { Fills one shadow record per living unit the player side can see
       (tunnelled / unspotted units get none - a roof above the head or a
@@ -971,8 +994,7 @@ type
     { Binds the shadow records + the render camera + the time-of-day sun
       direction and dispatches the SRC_SHADOWS ellipse pass over the
       final image (runs after SRC_RENDER and before the model splats). }
-    procedure RunShadowPass(const Eye, Fwd, Right, Up: TVec3;
-      SimW, SimH: Integer; TimeOfDay: Single);
+    procedure RunShadowPass(const Eye, Fwd, Right, Up: TVec3; SimW, SimH: Integer; TimeOfDay: Single);
     { Clears the brick occupancy mask (binding 14) on the GPU - the next
       PLAN / PHYSICS pass pair rebuilds it around the live simulation. }
     procedure ResetBrickOccupancy;
@@ -1082,7 +1104,7 @@ type
     procedure ResetSimulation;
 
     function GetMaterialName(MatType: TMaterialType): string;
-   procedure SetMasterVolume(Value: Single);
+    procedure SetMasterVolume(Value: Single);
 
     property RealFPS: Integer read GetRealFPS;
     property SelectedMaterial: TMaterialType read FSelectedMaterial write SetSelectedMaterial;
@@ -1135,8 +1157,6 @@ const
   GL_OUT_OF_MEMORY = $0505;
   { SSBO size limit queried via glGetInteger64v (GL_MAX_SHADER_STORAGE_BLOCK_SIZE) }
   GL_MAX_SHADER_STORAGE_BLOCK_SIZE = $90D0;
-
-
   CLAIM_NONE_VALUE = Cardinal($FFFFFFFF);
   SIDEBAR_WIDTH = 168.0;
   INFO_PANEL_MAX_W = 460.0;
@@ -1150,89 +1170,176 @@ const
 
   { Material toolbar: 17 buttons (mtEmpty == "Air" clears dynamic cells,
     mtEraser removes even solids). Order matches the layout. }
-  MATERIAL_BUTTONS: array[0..16] of TMaterialButtonDef = (
-    (Mat: TMaterialType.mtSand; Caption: 'Sand'; Swatch: $FFEDD583),
-    (Mat: TMaterialType.mtWater; Caption: 'Water'; Swatch: $FF4080FF),
-    (Mat: TMaterialType.mtOil; Caption: 'Oil'; Swatch: $FF7A5C2E),
-    (Mat: TMaterialType.mtLava; Caption: 'Lava'; Swatch: $FFFF3300),
-    (Mat: TMaterialType.mtAcid; Caption: 'Acid'; Swatch: $FFCCFF00),
-    (Mat: TMaterialType.mtNitro; Caption: 'Nitro'; Swatch: $FF00FF66),
-    (Mat: TMaterialType.mtSalt; Caption: 'Salt'; Swatch: $FFF2F5FF),
-    (Mat: TMaterialType.mtPowder; Caption: 'Powder'; Swatch: $FF6E6E74),
-    (Mat: TMaterialType.mtWall; Caption: 'Wall'; Swatch: $FF8C8C96),
-    (Mat: TMaterialType.mtWood; Caption: 'Wood'; Swatch: $FF9A6238),
-    (Mat: TMaterialType.mtPlant; Caption: 'Plant'; Swatch: $FF22B14C),
-    (Mat: TMaterialType.mtIce; Caption: 'Ice'; Swatch: $FF99DDFF),
-    (Mat: TMaterialType.mtFire; Caption: 'Fire'; Swatch: $FFFF6A22),
-    (Mat: TMaterialType.mtSteam; Caption: 'Steam'; Swatch: $FFD6DAE2),
-    (Mat: TMaterialType.mtTap; Caption: 'Tap'; Swatch: $FFFFF3B8),
-    (Mat: TMaterialType.mtEraser; Caption: 'Erase'; Swatch: $FF44444E),
-    (Mat: TMaterialType.mtEmpty; Caption: 'Air'; Swatch: $FF15151E));
+  MATERIAL_BUTTONS: array[0..16] of TMaterialButtonDef = ((
+    Mat: TMaterialType.mtSand;
+    Caption: 'Sand';
+    Swatch: $FFEDD583
+  ), (
+    Mat: TMaterialType.mtWater;
+    Caption: 'Water';
+    Swatch: $FF4080FF
+  ), (
+    Mat: TMaterialType.mtOil;
+    Caption: 'Oil';
+    Swatch: $FF7A5C2E
+  ), (
+    Mat: TMaterialType.mtLava;
+    Caption: 'Lava';
+    Swatch: $FFFF3300
+  ), (
+    Mat: TMaterialType.mtAcid;
+    Caption: 'Acid';
+    Swatch: $FFCCFF00
+  ), (
+    Mat: TMaterialType.mtNitro;
+    Caption: 'Nitro';
+    Swatch: $FF00FF66
+  ), (
+    Mat: TMaterialType.mtSalt;
+    Caption: 'Salt';
+    Swatch: $FFF2F5FF
+  ), (
+    Mat: TMaterialType.mtPowder;
+    Caption: 'Powder';
+    Swatch: $FF6E6E74
+  ), (
+    Mat: TMaterialType.mtWall;
+    Caption: 'Wall';
+    Swatch: $FF8C8C96
+  ), (
+    Mat: TMaterialType.mtWood;
+    Caption: 'Wood';
+    Swatch: $FF9A6238
+  ), (
+    Mat: TMaterialType.mtPlant;
+    Caption: 'Plant';
+    Swatch: $FF22B14C
+  ), (
+    Mat: TMaterialType.mtIce;
+    Caption: 'Ice';
+    Swatch: $FF99DDFF
+  ), (
+    Mat: TMaterialType.mtFire;
+    Caption: 'Fire';
+    Swatch: $FFFF6A22
+  ), (
+    Mat: TMaterialType.mtSteam;
+    Caption: 'Steam';
+    Swatch: $FFD6DAE2
+  ), (
+    Mat: TMaterialType.mtTap;
+    Caption: 'Tap';
+    Swatch: $FFFFF3B8
+  ), (
+    Mat: TMaterialType.mtEraser;
+    Caption: 'Erase';
+    Swatch: $FF44444E
+  ), (
+    Mat: TMaterialType.mtEmpty;
+    Caption: 'Air';
+    Swatch: $FF15151E
+  ));
   MATERIAL_BUTTON_COUNT = 17;
-
   MODE_CAPTIONS: array[0..3] of string = ('Build/RTS', 'Mortar', 'Heli', 'Only Build');
 
   { World size preset labels of the compact combo box (indices line up with
-    WORLD_PRESETS; the flat families carry a low ground line). }
-  WORLD_CAPTIONS: array[0..WORLD_PRESET_COUNT - 1] of string =
-    ('96x48x96', '96x96x96', '128x48x128', '128x96x128',
-     '128x128x128', '192x48x192', '256x64x256', '384x48x384',
-     '512x64x512', '768x48x768', '768x64x768', '1024x48x1024',
-     '1024x64x1024', '1280x48x1280', '1536x48x1536', '2048x48x2048');
-  WORLD_HINTS: array[0..WORLD_PRESET_COUNT - 1] of string =
-    ('compact iGPU', 'tall cubic compact', 'std flat', 'tall std',
-     'tall cubic std', 'medium flat', 'large', 'very large flat',
-     'huge RTX', 'ultra flat RTX', 'ultra RTX', 'max flat RTX',
-     'max RTX', 'test 78.6M RTX', 'test 113.2M RTX', 'test 201.3M RTX');
+    WORLD_PRESETS; the flat families carry a low ground line, the appended
+    rectangular family the compact / 16:9-like footprints). }
+  WORLD_CAPTIONS: array[0..WORLD_PRESET_COUNT - 1] of string = (
+    '64x48x64', '96x48x64', '96x48x96', '96x96x96',
+    '128x48x72', '128x48x128', '128x96x128', '128x128x128',
+    '192x48x112', '192x48x192', '256x48x144', '256x64x256',
+    '384x48x216', '384x48x384', '512x64x288', '512x64x512',
+    '768x48x768', '768x64x768', '1024x48x1024', '1024x64x1024',
+    '1280x48x1280', '1536x48x1536', '2048x48x2048');
+  WORLD_HINTS: array[0..WORLD_PRESET_COUNT - 1] of string = (
+    'tiny iGPU', 'compact wide', 'compact iGPU', 'tall cubic compact',
+    'std wide', 'std flat', 'tall std', 'tall cubic std',
+    'medium wide', 'medium flat', 'large wide', 'large',
+    'very large wide', 'very large flat', 'huge wide RTX', 'huge RTX',
+    'ultra flat RTX', 'ultra RTX', 'max flat RTX', 'max RTX',
+    'test 78.6M RTX', 'test 113.2M RTX', 'test 201.3M RTX');
   { Visible rows of the open dropdown list (scrollable beyond that). }
   WORLD_COMBO_ROWS = 8;
 
   { Mortar charge row: index 0 keeps the real powder explosion, the others
     land a ball of the material (index -> TMaterialType ordinal). }
-  CHARGE_CAPTIONS: array[0..BTN_CHARGE_COUNT - 1] of string =
-    ('Blast', 'Sand', 'Water', 'Oil', 'Lava', 'Nitro');
-  CHARGE_MATS: array[0..BTN_CHARGE_COUNT - 1] of Integer =
-    (0, Ord(TMaterialType.mtSand), Ord(TMaterialType.mtWater),
-     Ord(TMaterialType.mtOil), Ord(TMaterialType.mtLava),
-     Ord(TMaterialType.mtNitro));
+  CHARGE_CAPTIONS: array[0..BTN_CHARGE_COUNT - 1] of string = ('Blast', 'Sand', 'Water', 'Oil', 'Lava', 'Nitro');
+  CHARGE_MATS: array[0..BTN_CHARGE_COUNT - 1] of Integer = (0, Ord(TMaterialType.mtSand), Ord(TMaterialType.mtWater), Ord(TMaterialType.mtOil), Ord(TMaterialType.mtLava), Ord(TMaterialType.mtNitro));
 
 type
   PFNWGLCREATECONTEXTATTRIBSARBPROC = function(hDC: HDC; hShareContext: HGLRC; const attribList: PInteger): HGLRC; stdcall;
+
   PFNGLGETINTEGER64VPROC = procedure(pname: Cardinal; params: PInt64); stdcall;
+
   PFNGLCREATESHADERPROC = function(shaderType: Cardinal): Cardinal; stdcall;
+
   PFNGLSHADERSOURCEPROC = procedure(shader: Cardinal; count: Integer; str: PPAnsiChar; len: PInteger); stdcall;
+
   PFNGLCOMPILESHADERPROC = procedure(shader: Cardinal); stdcall;
+
   PFNGLDELETESHADERPROC = procedure(shader: Cardinal); stdcall;
+
   PFNGLGETSHADERIVPROC = procedure(shader: Cardinal; pname: Cardinal; params: PInteger); stdcall;
+
   PFNGLGETSHADERINFOLOGPROC = procedure(shader: Cardinal; bufSize: Integer; length: PInteger; infoLog: PAnsiChar); stdcall;
+
   PFNGLCREATEPROGRAMPROC = function: Cardinal; stdcall;
+
   PFNGLATTACHSHADERPROC = procedure(programObj: Cardinal; shader: Cardinal); stdcall;
+
   PFNGLLINKPROGRAMPROC = procedure(programObj: Cardinal); stdcall;
+
   PFNGLDELETEPROGRAMPROC = procedure(programObj: Cardinal); stdcall;
+
   PFNGLGETPROGRAMIVPROC = procedure(programObj: Cardinal; pname: Cardinal; params: PInteger); stdcall;
+
   PFNGLGETPROGRAMINFOLOGPROC = procedure(programObj: Cardinal; bufSize: Integer; length: PInteger; infoLog: PAnsiChar); stdcall;
+
   PFNGLUSEPROGRAMPROC = procedure(programObj: Cardinal); stdcall;
+
   PFNGLGETUNIFORMLOCATIONPROC = function(programObj: Cardinal; name: PAnsiChar): Integer; stdcall;
+
   PFNGLUNIFORM1FPROC = procedure(location: Integer; v: Single); stdcall;
+
   PFNGLUNIFORM2FPROC = procedure(location: Integer; x: Single; y: Single); stdcall;
+
   PFNGLUNIFORM3FPROC = procedure(location: Integer; x: Single; y: Single; z: Single); stdcall;
+
   PFNGLUNIFORM4FVPROC = procedure(location: Integer; count: Integer; v: PSingle); stdcall;
+
   PFNGLUNIFORM1IPROC = procedure(location: Integer; v: Integer); stdcall;
+
   PFNGLUNIFORM1UIPROC = procedure(location: Integer; v: Cardinal); stdcall;
+
   PFNGLCLEARBUFFERDATAPROC = procedure(target: Cardinal; internalformat: Cardinal; format: Cardinal; type_: Cardinal; data: Pointer); stdcall;
+
   PFNGLDISPATCHCOMPUTEPROC = procedure(num_groups_x, num_groups_y, num_groups_z: Cardinal); stdcall;
+
   PFNGLMEMORYBARRIERPROC = procedure(barriers: Cardinal); stdcall;
+
   PFNGLGENBUFFERSPROC = procedure(n: Integer; buffers: PCardinal); stdcall;
+
   PFNGLDELETEBUFFERSPROC = procedure(n: Integer; buffers: PCardinal); stdcall;
+
   PFNGLBINDBUFFERPROC = procedure(target: Cardinal; buffer: Cardinal); stdcall;
+
   PFNGLBUFFERDATAPROC = procedure(target: Cardinal; size: NativeInt; data: Pointer; usage: Cardinal); stdcall;
+
   PFNGLCOPYBUFFERSUBDATAPROC = procedure(readTarget, writeTarget: Cardinal; readOffset, writeOffset, size: NativeInt); stdcall;
+
   PFNGLMAPBUFFERRANGEPROC = function(target: Cardinal; offset: NativeInt; length: NativeInt; access: Cardinal): Pointer; stdcall;
+
   PFNGLUNMAPBUFFERPROC = function(target: Cardinal): ByteBool; stdcall;
+
   PFNGLBINDBUFFERBASEPROC = procedure(target: Cardinal; index: Cardinal; buffer: Cardinal); stdcall;
+
   PFNGLTEXSTORAGE2DPROC = procedure(target: Cardinal; levels: Integer; internalformat: Cardinal; width, height: Integer); stdcall;
+
   PFNGLTEXSTORAGE3DPROC = procedure(target: Cardinal; levels: Integer; internalformat: Cardinal; width, height, depth: Integer); stdcall;
+
   PFNGLUNIFORM3IPROC = procedure(location: Integer; x, y, z: Integer); stdcall;
+
   PFNGLBINDIMAGETEXTUREPROC = procedure(unit_: Cardinal; texture: Cardinal; level: Integer; layered: Byte; layer: Integer; access: Cardinal; format: Cardinal); stdcall;
 
 function wglGetProcAddress(name: PAnsiChar): Pointer; stdcall; external 'opengl32.dll';
@@ -1306,7 +1413,6 @@ var
   glGetInteger64v: PFNGLGETINTEGER64VPROC;
 
 { Small math helpers (kept local to avoid depending on System.Math.Vector) }
-
 
 function IsLightColor(C: TAlphaColor): Boolean;
 var
@@ -1627,6 +1733,9 @@ begin
   // direct control + culling state
   FPendingControlToggle := False;
   FControlledActive := False;
+  FControlCam := 0;
+  FPendingControlExit := False;
+  FSharedControlCam := 0;
   FPendingControlFire := False;
   FPendingControlDig := False;
   FChaseYaw := 0;
@@ -2096,9 +2205,7 @@ begin
     // sides at startup.
     glGenBuffers(1, @FModelPtBuf);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FModelPtBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER,
-      2 * MAX_MODEL_PTS * MODEL_PT_FLOATS * 4, @FModelPtData[0],
-      GL_DYNAMIC_COPY);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 2 * MAX_MODEL_PTS * MODEL_PT_FLOATS * 4, @FModelPtData[0], GL_DYNAMIC_COPY);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, MODEL_PT_BINDING, FModelPtBuf);
     glGenBuffers(1, @FModelXfBuf);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FModelXfBuf);
@@ -2113,9 +2220,7 @@ begin
     // active grid; ApplyWorldSize reallocates it on every preset switch.
     glGenBuffers(1, @FBrickBuf);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FBrickBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER,
-      NativeInt(((FGridX + 3) div 4) * ((FGridY + 3) div 4) * ((FGridZ + 3) div 4)) * 4,
-      nil, GL_DYNAMIC_COPY);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(((FGridX + 3) div 4) * ((FGridY + 3) div 4) * ((FGridZ + 3) div 4)) * 4, nil, GL_DYNAMIC_COPY);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BRICK_OCC_BINDING, FBrickBuf);
     ResetBrickOccupancy;
     // Fog of war grid (visibility states 0/1/2 per coarse cell)
@@ -2157,8 +2262,7 @@ end;
   beyond GL_MAX_SHADER_STORAGE_BLOCK_SIZE / driver limit) the buffer is
   deleted again and False is returned so the caller can fall back to the
   previous world preset instead of crashing or rendering garbage. }
-function TSkiaCatlingCommando3D.CreateZeroSSBO(var Buf: Cardinal; SizeBytes: NativeInt;
-  ClearValue: Cardinal): Boolean;
+function TSkiaCatlingCommando3D.CreateZeroSSBO(var Buf: Cardinal; SizeBytes: NativeInt; ClearValue: Cardinal): Boolean;
 var
   Err: Cardinal;
 begin
@@ -2283,7 +2387,6 @@ begin
   FGLInitialized := False;
 end;
 
-
 procedure TSkiaCatlingCommando3D.EnsureOutputTexture(W, H: Integer);
 var
   NewSize: NativeInt;
@@ -2355,37 +2458,30 @@ begin
     Flags := 1
   else
     Flags := 0;
-  AddCmd([CMD_SPHERE, Cardinal(AX), Cardinal(AY), Cardinal(AZ),
-    Cardinal(Round(ARadius * 4)), Flags, 0, Cardinal(Ord(AMat))]);
+  AddCmd([CMD_SPHERE, Cardinal(AX), Cardinal(AY), Cardinal(AZ), Cardinal(Round(ARadius * 4)), Flags, 0, Cardinal(Ord(AMat))]);
 end;
 
 procedure TSkiaCatlingCommando3D.AddBoxCmd(AX0, AX1, AY0, AY1, AZ0, AZ1: Integer; AMat: TMaterialType);
 begin
-  AddCmd([CMD_BOX, Cardinal(AX0), Cardinal(AX1), Cardinal(AY0), Cardinal(AY1),
-    Cardinal(AZ0), Cardinal(AZ1), Cardinal(Ord(AMat))]);
+  AddCmd([CMD_BOX, Cardinal(AX0), Cardinal(AX1), Cardinal(AY0), Cardinal(AY1), Cardinal(AZ0), Cardinal(AZ1), Cardinal(Ord(AMat))]);
 end;
 
 procedure TSkiaCatlingCommando3D.AddShellCmd(ACX, ACZ, AY0, AY1: Integer; AOuter, AInner: Single; AMat: TMaterialType);
 begin
-  AddCmd([CMD_SHELL, Cardinal(ACX), Cardinal(ACZ), Cardinal(AY0), Cardinal(AY1),
-    Cardinal(Round(AOuter * 4)), Cardinal(Round(AInner * 4)), Cardinal(Ord(AMat))]);
+  AddCmd([CMD_SHELL, Cardinal(ACX), Cardinal(ACZ), Cardinal(AY0), Cardinal(AY1), Cardinal(Round(AOuter * 4)), Cardinal(Round(AInner * 4)), Cardinal(Ord(AMat))]);
 end;
 
-procedure TSkiaCatlingCommando3D.AddTopoCmd(ABaseH, ASeed, AWaterLevel,
-  ABiome: Integer);
+procedure TSkiaCatlingCommando3D.AddTopoCmd(ABaseH, ASeed, AWaterLevel, ABiome: Integer);
 begin
-  AddCmd([CMD_TOPO, Cardinal(ABaseH), Cardinal(ASeed), Cardinal(AWaterLevel),
-    Cardinal(ABiome), 0, 0, 0]);
+  AddCmd([CMD_TOPO, Cardinal(ABaseH), Cardinal(ASeed), Cardinal(AWaterLevel), Cardinal(ABiome), 0, 0, 0]);
 end;
 
 { Hard box carve: clears the region out of everything (solids included) -
   the dam-breach layout uses it to cut the lower valley into the generated
   topography. Same field layout as the box fill. }
-procedure TSkiaCatlingCommando3D.AddCarveCmd(AX0, AX1, AY0, AY1, AZ0,
-  AZ1: Integer);
+procedure TSkiaCatlingCommando3D.AddCarveCmd(AX0, AX1, AY0, AY1, AZ0, AZ1: Integer);
 begin
-  AddCmd([CMD_CARVE, Cardinal(AX0), Cardinal(AX1), Cardinal(AY0),
-    Cardinal(AY1), Cardinal(AZ0), Cardinal(AZ1), 0]);
+  AddCmd([CMD_CARVE, Cardinal(AX0), Cardinal(AX1), Cardinal(AY0), Cardinal(AY1), Cardinal(AZ0), Cardinal(AZ1), 0]);
 end;
 
 { =============================================================================
@@ -2646,8 +2742,7 @@ var
           NeedCarve := True;
       end;
       if NeedFill and (FillBase <= PadTop) then
-        AddBoxCmd(RowX0, RowX1, FillBase, PadTop, ZRow, ZRow,
-          TMaterialType.mtSoil);
+        AddBoxCmd(RowX0, RowX1, FillBase, PadTop, ZRow, ZRow, TMaterialType.mtSoil);
       if NeedCarve and (PadY <= FGridY - 2) then
         AddCarveCmd(RowX0, RowX1, PadY, FGridY - 2, ZRow, ZRow);
     end;
@@ -2658,6 +2753,12 @@ var
   end;
 
 begin
+  { An imported map is never a dam layout - clear the flags of the previous
+    arena build so the breach refill stays off. }
+  FDamMap := False;
+  FDamCX := 0;
+  FDamWaterY := 0;
+  FDamResSide := 0;
   { Base line + waterline of the imported world (same anchors as the
     seeded arena, so every unit rule keeps working). The terrain bands
     below wear their crust at cell BaseH - 1, so the top solid cell of
@@ -2682,8 +2783,10 @@ begin
     Biome := 1;
   FMapBiome := Biome;
   case Biome of
-    1: ClearCrust := TMaterialType.mtPlant;
-    3: ClearCrust := TMaterialType.mtSnow;
+    1:
+      ClearCrust := TMaterialType.mtPlant;
+    3:
+      ClearCrust := TMaterialType.mtSnow;
   else
     ClearCrust := TMaterialType.mtSand;
   end;
@@ -2807,9 +2910,7 @@ begin
   for I := 0 to Length(MapData.Actors) - 1 do
   begin
     A := MapData.Actors[I];
-    if (A.ActorType <> 'mpspawn')
-      or (A.CellX < BX) or (A.CellX >= BX + BW)
-      or (A.CellY < BY) or (A.CellY >= BY + BH) then
+    if (A.ActorType <> 'mpspawn') or (A.CellX < BX) or (A.CellX >= BX + BW) or (A.CellY < BY) or (A.CellY >= BY + BH) then
       Continue;
     SpawnX[SpawnN] := EnsureRange(((A.CellX - BX) * FGridX) div BW, 4, FGridX - 5);
     SpawnZ[SpawnN] := EnsureRange(((A.CellY - BY) * FGridZ) div BH, 4, FGridZ - 5);
@@ -2864,16 +2965,12 @@ begin
     BaseX := EnsureRange(BaseX, 6, FGridX - 7);
     BaseZ := EnsureRange(FGame.SideBaseZ(Side), 7, FGridZ - 8);
     { open sand ring wall with a wide exit towards the map centre }
-    AddBoxCmd(BaseX - 4, BaseX + 4, SideH + 1, SideH + 3,
-      BaseZ - 5, BaseZ + 5, TMaterialType.mtSand);
-    AddBoxCmd(BaseX - 3, BaseX + 3, SideH + 1, SideH + 3,
-      BaseZ - 4, BaseZ + 4, TMaterialType.mtEmpty);
+    AddBoxCmd(BaseX - 4, BaseX + 4, SideH + 1, SideH + 3, BaseZ - 5, BaseZ + 5, TMaterialType.mtSand);
+    AddBoxCmd(BaseX - 3, BaseX + 3, SideH + 1, SideH + 3, BaseZ - 4, BaseZ + 4, TMaterialType.mtEmpty);
     if Side = 0 then
-      AddBoxCmd(BaseX + 3, BaseX + 4, SideH + 1, SideH + 3,
-        BaseZ - 4, BaseZ + 4, TMaterialType.mtEmpty)
+      AddBoxCmd(BaseX + 3, BaseX + 4, SideH + 1, SideH + 3, BaseZ - 4, BaseZ + 4, TMaterialType.mtEmpty)
     else
-      AddBoxCmd(BaseX - 4, BaseX - 3, SideH + 1, SideH + 3,
-        BaseZ - 4, BaseZ + 4, TMaterialType.mtEmpty);
+      AddBoxCmd(BaseX - 4, BaseX - 3, SideH + 1, SideH + 3, BaseZ - 4, BaseZ + 4, TMaterialType.mtEmpty);
     { rocket silo anchor voxel (the single source of truth is SiloPos) }
     if FGame.SiloPos(Side, MX, MY, MZ) then
       AddBoxCmd(MX, MX, SideH + 1, SideH + 1, MZ, MZ, TMaterialType.mtWall);
@@ -2891,14 +2988,12 @@ begin
           SX1 := MX + 1 + 2 * (2 - I);
           SX0 := SX1 - 2;
         end;
-        AddBoxCmd(SX0, SX1, SideH + 1, SideH + 1 + I, MZ - 2, MZ + 2,
-          TMaterialType.mtSand);
+        AddBoxCmd(SX0, SX1, SideH + 1, SideH + 1 + I, MZ - 2, MZ + 2, TMaterialType.mtSand);
       end;
     { heli pad: flat sand pad with a wood beacon, core = beacon top }
     if FGame.ModuleCore(Side, smkPad, MX, MY, MZ) then
     begin
-      AddBoxCmd(MX - 2, MX + 2, SideH + 1, SideH + 1, MZ - 2, MZ + 2,
-        TMaterialType.mtSand);
+      AddBoxCmd(MX - 2, MX + 2, SideH + 1, SideH + 1, MZ - 2, MZ + 2, TMaterialType.mtSand);
       AddBoxCmd(MX, MX, SideH + 2, MY, MZ, MZ, TMaterialType.mtWood);
     end;
   end;
@@ -2907,8 +3002,7 @@ begin
   for I := 0 to Length(MapData.Actors) - 1 do
   begin
     A := MapData.Actors[I];
-    if (A.CellX < BX) or (A.CellX >= BX + BW)
-      or (A.CellY < BY) or (A.CellY >= BY + BH) then
+    if (A.CellX < BX) or (A.CellX >= BX + BW) or (A.CellY < BY) or (A.CellY >= BY + BH) then
       Continue;   // actor outside the playable bounds
     GX := EnsureRange(((A.CellX - BX) * FGridX) div BW, 2, FGridX - 3);
     GZ := EnsureRange(((A.CellY - BY) * FGridZ) div BH, 2, FGridZ - 3);
@@ -2922,10 +3016,8 @@ begin
         Continue;
       TrunkH := 2 + ((A.CellX + A.CellY) mod 2);
       AddBoxCmd(GX, GX, BaseH, BaseH + TrunkH - 1, GZ, GZ, TMaterialType.mtWood);
-      AddBoxCmd(GX - 1, GX + 1, BaseH + TrunkH, BaseH + TrunkH, GZ - 1, GZ + 1,
-        TMaterialType.mtPlant);
-      AddBoxCmd(GX, GX, BaseH + TrunkH + 1, BaseH + TrunkH + 1, GZ, GZ,
-        TMaterialType.mtPlant);
+      AddBoxCmd(GX - 1, GX + 1, BaseH + TrunkH, BaseH + TrunkH, GZ - 1, GZ + 1, TMaterialType.mtPlant);
+      AddBoxCmd(GX, GX, BaseH + TrunkH + 1, BaseH + TrunkH + 1, GZ, GZ, TMaterialType.mtPlant);
       TreeRec.X := GX + 0.5;
       TreeRec.Y := BaseH + 0.0;
       TreeRec.Z := GZ + 0.5;
@@ -2943,8 +3035,7 @@ begin
         Break;
       if not PropCellOK(A.CellX, A.CellY) then
         Continue;
-      AddBoxCmd(GX, GX, BaseH, BaseH + 1, Max(1, GZ - 1), Min(FGridZ - 2, GZ + 1),
-        TMaterialType.mtWall);
+      AddBoxCmd(GX, GX, BaseH, BaseH + 1, Max(1, GZ - 1), Min(FGridZ - 2, GZ + 1), TMaterialType.mtWall);
     end
     else if (A.ActorType = 'barl') or (Copy(A.ActorType, 1, 4) = 'brl3') then
     begin
@@ -2993,10 +3084,10 @@ var
   { Target water level of the arena, derived from the chosen map height -
     see the computation below. }
   WaterLevel: Integer;
-  { Dam-breach layout (roughly 1 in 4 seeds): valley / reservoir halves,
-    the curved retaining wall position and the reservoir waterline. }
-  DamMap: Boolean;
-  DamCX, DamWaterY, DamX0, DamX1, DamBow, ResSide: Integer;
+  { Dam-breach wall segment loop state: the straight Z runs of the curved
+    retaining wall (the layout itself lives in the FDamMap / FDamCX /
+    FDamWaterY / FDamResSide fields). }
+  DamX0, DamX1, DamBow: Integer;
   DamSeg, DamZ0, DamZ1: Integer;
   { Per-half ground line of the base ring walls and module cores (the dam
     arena lifts the reservoir-side base onto the shoreline terrace). }
@@ -3029,6 +3120,7 @@ var
 
   { Adds an exclusion rectangle (bases / modules / graded road bands, so
     trees never grow on the pads and roads). }
+
   procedure AddArea(X0, X1, Z0, Z1: Integer);
   var
     N: Integer;
@@ -3048,8 +3140,7 @@ var
   begin
     Result := False;
     for K := 0 to High(Areas) do
-      if (X >= Areas[K].X0 - Margin) and (X <= Areas[K].X1 + Margin)
-        and (Z >= Areas[K].Z0 - Margin) and (Z <= Areas[K].Z1 + Margin) then
+      if (X >= Areas[K].X0 - Margin) and (X <= Areas[K].X1 + Margin) and (Z >= Areas[K].Z0 - Margin) and (Z <= Areas[K].Z1 + Margin) then
         Exit(True);
   end;
 
@@ -3074,8 +3165,7 @@ var
     S, Wd: Cardinal;
   begin
     S := Cardinal((UInt64(V) * 747796405 + 2891336453) and $FFFFFFFF);
-    Wd := Cardinal((UInt64((S shr ((S shr 28) + 4)) xor S) * 277803737)
-      and $FFFFFFFF);
+    Wd := Cardinal((UInt64((S shr ((S shr 28) + 4)) xor S) * 277803737) and $FFFFFFFF);
     Result := (Wd shr 22) xor Wd;
   end;
 
@@ -3137,8 +3227,7 @@ var
         CZ := Floor(Z / CELL) + GZ;
         if (CX < 0.0) or (CZ < 0.0) then
           Continue;
-        MH := PCGHash(Cardinal(Seed) + 5003 + Cardinal(Trunc(CX)) * 2749
-          + Cardinal(Trunc(CZ)) * 8191);
+        MH := PCGHash(Cardinal(Seed) + 5003 + Cardinal(Trunc(CX)) * 2749 + Cardinal(Trunc(CZ)) * 8191);
         if (MH mod 5) <> 1 then
           Continue;
         Rad := 9.0 + 7.0 * PCGRnd01(PCGHash(MH + 71));
@@ -3177,8 +3266,7 @@ var
         CZ := Floor(Z / CELL) + GZ;
         if (CX < 0.0) or (CZ < 0.0) then
           Continue;
-        LH := PCGHash(Cardinal(Seed) + 9001 + Cardinal(Trunc(CX)) * 3313
-          + Cardinal(Trunc(CZ)) * 6427);
+        LH := PCGHash(Cardinal(Seed) + 9001 + Cardinal(Trunc(CX)) * 3313 + Cardinal(Trunc(CZ)) * 6427);
         if (LH mod 6) <> 2 then
           Continue;
         Rad := 8.0 + 6.0 * PCGRnd01(PCGHash(LH + 37));
@@ -3206,9 +3294,7 @@ var
       ZC := FGridZ * 0.5;
     A1 := 8.0 + 8.0 * PCGRnd01(PCGHash(RH + 13));
     A2 := 3.0 + 4.0 * PCGRnd01(PCGHash(RH + 19));
-    ZR := ZC
-      + (TopoVNoise(X * 0.043 + 17.0, 5.0, Cardinal(Seed) + 8801) - 0.5) * A1
-      + (TopoVNoise(X * 0.091 + 53.0, 23.0, Cardinal(Seed) + 8801) - 0.5) * A2;
+    ZR := ZC + (TopoVNoise(X * 0.043 + 17.0, 5.0, Cardinal(Seed) + 8801) - 0.5) * A1 + (TopoVNoise(X * 0.091 + 53.0, 23.0, Cardinal(Seed) + 8801) - 0.5) * A2;
     HW := 2.2 + 1.6 * PCGRnd01(PCGHash(RH + 25));
     D := Abs(Z - ZR);
     if D > HW + 5.0 then
@@ -3295,8 +3381,7 @@ var
     if Curve > 0.5 then
     begin
       RH := PCGHash(Cardinal(Seed) + 1009 * Cardinal(RI + 1));
-      Result := ZC + (3.0 + 9.0 * Rnd01Of(PCGHash(RH + 133))) *
-        Sin((X - X0) * 0.06 + 6.28318 * Rnd01Of(PCGHash(RH + 181)));
+      Result := ZC + (3.0 + 9.0 * Rnd01Of(PCGHash(RH + 133))) * Sin((X - X0) * 0.06 + 6.28318 * Rnd01Of(PCGHash(RH + 181)));
     end
     else
       Result := ZC + Slope * (X - X0);
@@ -3418,6 +3503,12 @@ var
 
 begin
   AddClearCmd;
+  { Every rebuild starts dam-free - only the seeded arena below raises a
+    dam layout (the OpenRA import resets the fields the same way). }
+  FDamMap := False;
+  FDamCX := 0;
+  FDamWaterY := 0;
+  FDamResSide := 0;
   // The arena was authored for 96x96 ground area; it is stretched onto the
   // active world size so it works on every grid (Y stays absolute).
   // The BASES are plain open sand-castle ring walls around the base centre
@@ -3481,90 +3572,78 @@ begin
       Roughly one in four random arena seeds builds a dam map instead of
       the rolling topography read: a deep lower valley on one half (floor
       around BaseH - 3), an elevated reservoir basin on the opposite half
-      (floor around BaseH + 1) filled with water up to DamWaterY =
+      (floor around BaseH + 1) filled with water up to FDamWaterY =
       BaseH + 10, separated by a thick curved retaining dam wall (3..4
-      voxels thick, crest at DamWaterY + 2) of destructible mtWall and
+      voxels thick, crest at FDamWaterY + 2) of destructible mtWall and
       mtSoil - mortars, tanks or Catling tunnels at the base can breach
       it and let the reservoir pour into the valley. }
-    DamMap := ((Seed shr 5) mod DAM_CHANCE_MOD) = 0;
-    DamCX := 0;
-    DamWaterY := 0;
-    if DamMap then
+    { The dam layout flags live in the FDamMap / FDamCX / FDamWaterY /
+      FDamResSide fields so BuildGameCommands can read them after the
+      build - a non-dam seed leaves them at the reset values above. }
+    FDamMap := ((Seed shr 5) mod DAM_CHANCE_MOD) = 0;
+    if FDamMap then
     begin
       { Reservoir waterline: anchored at the vertical grid height FGridY -
-        the crest at DamWaterY + 2 never rises past FGridY - 6, so the
+        the crest at FDamWaterY + 2 never rises past FGridY - 6, so the
         upper sky above the dam stays open on every world size. }
-      DamWaterY := EnsureRange(BaseH + DAM_WATER_DY, 8, FGridY - 8);
+      FDamWaterY := EnsureRange(BaseH + DAM_WATER_DY, 8, FGridY - 8);
       { the wall runs along Z across the middle of the map; a dedicated
         seed bit spreads the player start fairly 50/50 between the dry
         shoreline terrace on the reservoir side (top) and the valley
         (bottom), independent of the dam bow }
       if ((Seed shr 9) and 1) = 0 then
       begin
-        ResSide := 0;   // player top: reservoir on the player half
-        DamCX := FGridX div 3;
+        FDamResSide := 0;   // player top: reservoir on the player half
+        FDamCX := FGridX div 3;
       end
       else
       begin
-        ResSide := 1;   // player bottom: reservoir on the AI half
-        DamCX := (2 * FGridX) div 3;
+        FDamResSide := 1;   // player bottom: reservoir on the AI half
+        FDamCX := (2 * FGridX) div 3;
       end;
       { carve the LOWER VALLEY half down to about BaseH - 3 (a hard carve
         command - the generated topography is solid soil) }
-      if ResSide = 0 then
-        AddCarveCmd(0, DamCX - 3, Max(3, BaseH - (FGridY div 12)) + 1, FGridY - 2, 1, FGridZ - 2)
+      if FDamResSide = 0 then
+        AddCarveCmd(0, FDamCX - 3, Max(3, BaseH - (FGridY div 12)) + 1, FGridY - 2, 1, FGridZ - 2)
       else
-        AddCarveCmd(DamCX + 3, FGridX - 1, Max(3, BaseH - (FGridY div 12)) + 1, FGridY - 2,
-          1, FGridZ - 2);
+        AddCarveCmd(FDamCX + 3, FGridX - 1, Max(3, BaseH - (FGridY div 12)) + 1, FGridY - 2, 1, FGridZ - 2);
       { level the RESERVOIR BASIN half: soil body up to BaseH + 1 }
-      if ResSide = 0 then
-        AddBoxCmd(1, DamCX - 4, Max(3, BaseH - (FGridY div 12)) + 1, BaseH + 1, 1, FGridZ - 2,
-          TMaterialType.mtSoil)
+      if FDamResSide = 0 then
+        AddBoxCmd(1, FDamCX - 4, Max(3, BaseH - (FGridY div 12)) + 1, BaseH + 1, 1, FGridZ - 2, TMaterialType.mtSoil)
       else
-        AddBoxCmd(DamCX + 4, FGridX - 2, Max(3, BaseH - (FGridY div 12)) + 1, BaseH + 1,
-          1, FGridZ - 2, TMaterialType.mtSoil);
-      { fill the reservoir with water up to DamWaterY }
-      if ResSide = 0 then
-        AddBoxCmd(1, DamCX - 4, BaseH + 2, DamWaterY, 1, FGridZ - 2,
-          TMaterialType.mtWater)
+        AddBoxCmd(FDamCX + 4, FGridX - 2, Max(3, BaseH - (FGridY div 12)) + 1, BaseH + 1, 1, FGridZ - 2, TMaterialType.mtSoil);
+      { fill the reservoir with water up to FDamWaterY }
+      if FDamResSide = 0 then
+        AddBoxCmd(1, FDamCX - 4, BaseH + 2, FDamWaterY, 1, FGridZ - 2, TMaterialType.mtWater)
       else
-        AddBoxCmd(DamCX + 4, FGridX - 2, BaseH + 2, DamWaterY, 1, FGridZ - 2,
-          TMaterialType.mtWater);
+        AddBoxCmd(FDamCX + 4, FGridX - 2, BaseH + 2, FDamWaterY, 1, FGridZ - 2, TMaterialType.mtWater);
       { straight soil abutment on the reservoir side of the curved wall:
         it spans every bow position, rises one above the waterline and so
         seals the gap between the basin edge and the wall footprint -
         without it the reservoir drains sideways over the natural
         terrain whenever the bow bends away from the basin }
-      if ResSide = 0 then
-        AddBoxCmd(DamCX - 3, DamCX + 1, Max(3, BaseH - (FGridY div 12)),
-          DamWaterY + 1, 1, FGridZ - 2, TMaterialType.mtSoil)
+      if FDamResSide = 0 then
+        AddBoxCmd(FDamCX - 3, FDamCX + 1, Max(3, BaseH - (FGridY div 12)), FDamWaterY + 1, 1, FGridZ - 2, TMaterialType.mtSoil)
       else
-        AddBoxCmd(DamCX + 1, DamCX + 3, Max(3, BaseH - (FGridY div 12)),
-          DamWaterY + 1, 1, FGridZ - 2, TMaterialType.mtSoil);
+        AddBoxCmd(FDamCX + 1, FDamCX + 3, Max(3, BaseH - (FGridY div 12)), FDamWaterY + 1, 1, FGridZ - 2, TMaterialType.mtSoil);
       { basin rim along the outer map edges of the reservoir half: the
         natural border columns stay far below the waterline, so solid
-        soil strips one above DamWaterY keep the water inside until the
+        soil strips one above FDamWaterY keep the water inside until the
         dam itself breaks }
-      if ResSide = 0 then
+      if FDamResSide = 0 then
       begin
-        AddBoxCmd(0, DamCX + 1, Max(3, BaseH - (FGridY div 12)),
-          DamWaterY + 1, 0, 0, TMaterialType.mtSoil);
-        AddBoxCmd(0, DamCX + 1, Max(3, BaseH - (FGridY div 12)),
-          DamWaterY + 1, FGridZ - 1, FGridZ - 1, TMaterialType.mtSoil);
-        AddBoxCmd(0, 0, Max(3, BaseH - (FGridY div 12)), DamWaterY + 1,
-          0, FGridZ - 1, TMaterialType.mtSoil);
+        AddBoxCmd(0, FDamCX + 1, Max(3, BaseH - (FGridY div 12)), FDamWaterY + 1, 0, 0, TMaterialType.mtSoil);
+        AddBoxCmd(0, FDamCX + 1, Max(3, BaseH - (FGridY div 12)), FDamWaterY + 1, FGridZ - 1, FGridZ - 1, TMaterialType.mtSoil);
+        AddBoxCmd(0, 0, Max(3, BaseH - (FGridY div 12)), FDamWaterY + 1, 0, FGridZ - 1, TMaterialType.mtSoil);
       end
       else
       begin
-        AddBoxCmd(DamCX + 1, FGridX - 1, Max(3, BaseH - (FGridY div 12)),
-          DamWaterY + 1, 0, 0, TMaterialType.mtSoil);
-        AddBoxCmd(DamCX + 1, FGridX - 1, Max(3, BaseH - (FGridY div 12)),
-          DamWaterY + 1, FGridZ - 1, FGridZ - 1, TMaterialType.mtSoil);
-        AddBoxCmd(FGridX - 1, FGridX - 1, Max(3, BaseH - (FGridY div 12)),
-          DamWaterY + 1, 0, FGridZ - 1, TMaterialType.mtSoil);
+        AddBoxCmd(FDamCX + 1, FGridX - 1, Max(3, BaseH - (FGridY div 12)), FDamWaterY + 1, 0, 0, TMaterialType.mtSoil);
+        AddBoxCmd(FDamCX + 1, FGridX - 1, Max(3, BaseH - (FGridY div 12)), FDamWaterY + 1, FGridZ - 1, FGridZ - 1, TMaterialType.mtSoil);
+        AddBoxCmd(FGridX - 1, FGridX - 1, Max(3, BaseH - (FGridY div 12)), FDamWaterY + 1, 0, FGridZ - 1, TMaterialType.mtSoil);
       end;
       { the CURVED RETAINING WALL: 3..4 voxels thick along Z with a gentle
-        sine curve in X, crest at DamWaterY + 2 - destructible mtWall core
+        sine curve in X, crest at FDamWaterY + 2 - destructible mtWall core
         over mtSoil shoulders so a breach at the base drains the reservoir.
         The curve is approximated by a few straight Z runs (each one box
         command) so the command budget stays small on every world size. }
@@ -3578,24 +3657,21 @@ begin
         DamZ0 := (I * FGridZ) div DamSeg;
         DamZ1 := ((I + 1) * FGridZ) div DamSeg - 1;
         DamBow := Round(Sin((DamZ0 + DamZ1) * 0.5 / Max(1, FGridZ - 1) * PI) * 2.0);
-        DamX0 := DamCX + DamBow - 1;
-        DamX1 := DamCX + DamBow + 2;
-        AddBoxCmd(DamX0, DamX1, Max(3, BaseH - (FGridY div 12)), DamWaterY + 2, DamZ0, DamZ1,
-          TMaterialType.mtWall);
-        AddBoxCmd(DamX0, DamX0, Max(3, BaseH - (FGridY div 12)), BaseH, DamZ0, DamZ1,
-          TMaterialType.mtSoil);
-        AddBoxCmd(DamX1, DamX1, Max(3, BaseH - (FGridY div 12)), BaseH, DamZ0, DamZ1,
-          TMaterialType.mtSoil);
+        DamX0 := FDamCX + DamBow - 1;
+        DamX1 := FDamCX + DamBow + 2;
+        AddBoxCmd(DamX0, DamX1, Max(3, BaseH - (FGridY div 12)), FDamWaterY + 2, DamZ0, DamZ1, TMaterialType.mtWall);
+        AddBoxCmd(DamX0, DamX0, Max(3, BaseH - (FGridY div 12)), BaseH, DamZ0, DamZ1, TMaterialType.mtSoil);
+        AddBoxCmd(DamX1, DamX1, Max(3, BaseH - (FGridY div 12)), BaseH, DamZ0, DamZ1, TMaterialType.mtSoil);
       end;
       { dam maps keep the reservoir water supported behind the wall: the
         waterline absorption of the shader must not drain it }
-      FWaterLevel := DamWaterY;
+      FWaterLevel := FDamWaterY;
       { ---- DRY SHORELINE TERRACE around the upper-side base --------------
-        A solid mtSoil bank topped with a sand crust rises to DamWaterY + 1
+        A solid mtSoil bank topped with a sand crust rises to FDamWaterY + 1
         around the reservoir-side base position (radius roughly 18..21,
         clear of the dam wall crest), so the base structure, the start
         army and every reinforcement spawn stand on a WIDE dry plateau
-        at DamWaterY + 2 instead of submerged in the reservoir water -
+        at FDamWaterY + 2 instead of submerged in the reservoir water -
         the silo anchor sits cleanly seated on the terrace top with full
         headroom, never clipped by the dam wall trim or the waterline.
         The game layer receives the raised ground line through
@@ -3603,7 +3679,7 @@ begin
         the dam flank down into the lower valley so tanks and catlings
         drive off the plateau instead of dropping over the terrace rim. }
       TerraceR := 18 + ArenaRandom(4);   // 18..21 voxel radius
-      if ResSide = 0 then
+      if FDamResSide = 0 then
         TerrCX := PBX
       else
         TerrCX := FGridX - 1 - PBX;
@@ -3614,43 +3690,41 @@ begin
       TerrZ1 := Min(FGridZ - 2, (FGridZ div 2) + TerraceR);
       { keep the terrace clear of the dam wall crest: trim the box on the
         wall side so the bank never buries the retaining wall }
-      if ResSide = 0 then
-        TerrX1 := Min(TerrX1, DamCX - 4)
+      if FDamResSide = 0 then
+        TerrX1 := Min(TerrX1, FDamCX - 4)
       else
-        TerrX0 := Max(TerrX0, DamCX + 4);
+        TerrX0 := Max(TerrX0, FDamCX + 4);
       if TerrX1 > TerrX0 then
       begin
-        AddBoxCmd(TerrX0, TerrX1, 1, DamWaterY, TerrZ0, TerrZ1,
-          TMaterialType.mtSoil);
-        AddBoxCmd(TerrX0, TerrX1, DamWaterY + 1, DamWaterY + 1, TerrZ0, TerrZ1,
-          TMaterialType.mtSand);
+        AddBoxCmd(TerrX0, TerrX1, 1, FDamWaterY, TerrZ0, TerrZ1, TMaterialType.mtSoil);
+        AddBoxCmd(TerrX0, TerrX1, FDamWaterY + 1, FDamWaterY + 1, TerrZ0, TerrZ1, TMaterialType.mtSand);
         { the reservoir-side half's ground line sits on the terrace top:
           modules, silo anchor and the spawn height gate follow it. }
-        FGame.SetSideGround(ResSide, DamWaterY + 2);
+        FGame.SetSideGround(FDamResSide, FDamWaterY + 2);
         { ---- OFF-PLATEAU RAMP: a continuous sloped soil road graded from
           the terrace top down along the dam flank into the lower valley,
           so ground units drive off the upper platform cleanly. The ramp
           leaves the terrace on the wall side at mid-Z and steps down one
           voxel per column pair; each step is a flat sand-capped soil box
           spanning the full ramp width, giving a smooth drivable grade. }
-        RampTop := DamWaterY + 1;
+        RampTop := FDamWaterY + 1;
         RampBot := Max(3, BaseH - (FGridY div 12)) + 1;
         if RampBot >= RampTop then
           RampBot := RampTop - 1;
         RampZ := FGridZ div 2;
         RampW := 3;   // half-width: the drivable lane spans 7 columns
-        if ResSide = 0 then
+        if FDamResSide = 0 then
         begin
           { reservoir on the player half: the ramp runs from the terrace
             edge towards the dam, then bends along the dam flank down to
             the valley floor }
           RampX := TerrX1;
-          RampEndX := DamCX + 4;
+          RampEndX := FDamCX + 4;
         end
         else
         begin
           RampX := TerrX0;
-          RampEndX := DamCX - 4;
+          RampEndX := FDamCX - 4;
         end;
         RampLen := Abs(RampEndX - RampX) + 1;
         if RampLen < 2 then
@@ -3660,7 +3734,7 @@ begin
         begin
           if FCmdCount >= MAX_COMMANDS - 3 then
             Break;   // never eat the command budget
-          if ResSide = 0 then
+          if FDamResSide = 0 then
             RampX0 := RampX + I
           else
             RampX0 := RampX - I;
@@ -3674,12 +3748,9 @@ begin
             solid terrace rim - applyPaint would leave solids standing) and
             fill the step body, so the ramp cuts through the terrace edge
             instead of climbing it }
-          AddCarveCmd(RampX0, RampX0, RampStepY + 1, FGridY - 4,
-            RampZ - RampW, RampZ + RampW);
-          AddBoxCmd(RampX0, RampX0, 1, RampStepY,
-            RampZ - RampW, RampZ + RampW, TMaterialType.mtSoil);
-          AddBoxCmd(RampX0, RampX0, RampStepY + 1, RampStepY + 1,
-            RampZ - RampW, RampZ + RampW, TMaterialType.mtSand);
+          AddCarveCmd(RampX0, RampX0, RampStepY + 1, FGridY - 4, RampZ - RampW, RampZ + RampW);
+          AddBoxCmd(RampX0, RampX0, 1, RampStepY, RampZ - RampW, RampZ + RampW, TMaterialType.mtSoil);
+          AddBoxCmd(RampX0, RampX0, RampStepY + 1, RampStepY + 1, RampZ - RampW, RampZ + RampW, TMaterialType.mtSand);
         end;
       end;
     end;
@@ -3701,28 +3772,22 @@ begin
       SideH := FGame.SideBaseH(Side);
       // outer ring wall footprint (sand, open top - no lid of any kind)
       if Side = 0 then
-        AddBoxCmd(Max(1, PBX - 4), PBX + 4, SideH + 1, SideH + 3,
-          (FGridZ div 2) - 5, (FGridZ div 2) + 5, TMaterialType.mtSand)
+        AddBoxCmd(Max(1, PBX - 4), PBX + 4, SideH + 1, SideH + 3, (FGridZ div 2) - 5, (FGridZ div 2) + 5, TMaterialType.mtSand)
       else
-        AddBoxCmd(FGridX - 1 - PBX - 4, FGridX - 1 - PBX + 4, SideH + 1, SideH + 3,
-          (FGridZ div 2) - 5, (FGridZ div 2) + 5, TMaterialType.mtSand);
+        AddBoxCmd(FGridX - 1 - PBX - 4, FGridX - 1 - PBX + 4, SideH + 1, SideH + 3, (FGridZ div 2) - 5, (FGridZ div 2) + 5, TMaterialType.mtSand);
       // hollow the interior down to the flat floor: the inside of the ring
       // stays clear air above SideH, units stand directly on the floor
       if Side = 0 then
-        AddBoxCmd(Max(1, PBX - 3), PBX + 3, SideH + 1, SideH + 3,
-          (FGridZ div 2) - 4, (FGridZ div 2) + 4, TMaterialType.mtEmpty)
+        AddBoxCmd(Max(1, PBX - 3), PBX + 3, SideH + 1, SideH + 3, (FGridZ div 2) - 4, (FGridZ div 2) + 4, TMaterialType.mtEmpty)
       else
-        AddBoxCmd(FGridX - 1 - PBX - 3, FGridX - 1 - PBX + 3, SideH + 1, SideH + 3,
-          (FGridZ div 2) - 4, (FGridZ div 2) + 4, TMaterialType.mtEmpty);
+        AddBoxCmd(FGridX - 1 - PBX - 3, FGridX - 1 - PBX + 3, SideH + 1, SideH + 3, (FGridZ div 2) - 4, (FGridZ div 2) + 4, TMaterialType.mtEmpty);
       // WIDE EXIT towards the battlefield centre: carve the full wall height
       // (SideH + 1 .. SideH + 3) out of the ring-facing side across 9 voxels
       // of Z around the base centre - tanks and catlings leave instantly.
       if Side = 0 then
-        AddBoxCmd(PBX + 3, PBX + 4, SideH + 1, SideH + 3,
-          (FGridZ div 2) - 4, (FGridZ div 2) + 4, TMaterialType.mtEmpty)
+        AddBoxCmd(PBX + 3, PBX + 4, SideH + 1, SideH + 3, (FGridZ div 2) - 4, (FGridZ div 2) + 4, TMaterialType.mtEmpty)
       else
-        AddBoxCmd(FGridX - 1 - PBX - 4, FGridX - 1 - PBX - 3, SideH + 1, SideH + 3,
-          (FGridZ div 2) - 4, (FGridZ div 2) + 4, TMaterialType.mtEmpty);
+        AddBoxCmd(FGridX - 1 - PBX - 4, FGridX - 1 - PBX - 3, SideH + 1, SideH + 3, (FGridZ div 2) - 4, (FGridZ div 2) + 4, TMaterialType.mtEmpty);
       // ---- Castle core modules (both halves) ------------------------------
       // The FUNCTION GATES of the game layer (mortar fire / tank spawns /
       // heli radar) stand OUTSIDE the base rings along Z (D/6, D/3, 5D/6) -
@@ -3742,8 +3807,7 @@ begin
       // Heli pad: flat sand pad with a wood beacon - core = beacon top.
       if FGame.SiloPos(Side, MX, MY, MZ) then
         // exactly ONE anchor voxel - the whole silo gameplay-wise
-        AddBoxCmd(MX, MX, SideH + 1, SideH + 1, MZ, MZ,
-          TMaterialType.mtWall);
+        AddBoxCmd(MX, MX, SideH + 1, SideH + 1, MZ, MZ, TMaterialType.mtWall);
       if FGame.ModuleCore(Side, smkRamp, MX, MY, MZ) then
         for I := 0 to 2 do
         begin
@@ -3757,13 +3821,11 @@ begin
             SX1 := MX + 1 + 2 * (2 - I);
             SX0 := SX1 - 2;
           end;
-          AddBoxCmd(SX0, SX1, SideH + 1, SideH + 1 + I, MZ - 2, MZ + 2,
-            TMaterialType.mtSand);
+          AddBoxCmd(SX0, SX1, SideH + 1, SideH + 1 + I, MZ - 2, MZ + 2, TMaterialType.mtSand);
         end;
       if FGame.ModuleCore(Side, smkPad, MX, MY, MZ) then
       begin
-        AddBoxCmd(MX - 2, MX + 2, SideH + 1, SideH + 1, MZ - 2, MZ + 2,
-          TMaterialType.mtSand);
+        AddBoxCmd(MX - 2, MX + 2, SideH + 1, SideH + 1, MZ - 2, MZ + 2, TMaterialType.mtSand);
         AddBoxCmd(MX, MX, SideH + 2, MY, MZ, MZ, TMaterialType.mtWood);
       end;
     end;
@@ -3774,8 +3836,7 @@ begin
       The seed-driven road segments wander across random parts of the
       map, so their footprint is tested per candidate (OnRoad). }
     AddArea(Max(1, PBX - 16), PBX + 16, (FGridZ div 2) - 16, (FGridZ div 2) + 16);
-    AddArea(FGridX - 1 - PBX - 16, Min(FGridX - 2, FGridX - 1 - PBX + 16),
-      (FGridZ div 2) - 16, (FGridZ div 2) + 16);
+    AddArea(FGridX - 1 - PBX - 16, Min(FGridX - 2, FGridX - 1 - PBX + 16), (FGridZ div 2) - 16, (FGridZ div 2) + 16);
     for Side := 0 to 1 do
       for ModK := 0 to 2 do
         if FGame.ModulePos(Side, TSbxModuleKind(ModK), MX, MZ) then
@@ -3798,7 +3859,7 @@ begin
       so uMaxActiveY of the ray clip includes them automatically via the
       heightmap.
       ===================================================================== }
-    if DamMap then
+    if FDamMap then
       TreeTarget := 0   // dam maps grow no tree scatter (the halves are terraced)
     else if Biome = 1 then
       TreeTarget := 26 + ((Seed shr 11) mod 11)
@@ -3840,20 +3901,14 @@ begin
           MaxNeighborY := TopoSurface(TX, TZ + 1);
         if TopoSurface(TX, TZ - 1) > MaxNeighborY then
           MaxNeighborY := TopoSurface(TX, TZ - 1);
-        SlopeOK := (Abs(TopoSurface(TX + 1, TZ) - SurY) <= 1)
-          and (Abs(TopoSurface(TX - 1, TZ) - SurY) <= 1)
-          and (Abs(TopoSurface(TX, TZ + 1) - SurY) <= 1)
-          and (Abs(TopoSurface(TX, TZ - 1) - SurY) <= 1);
+        SlopeOK := (Abs(TopoSurface(TX + 1, TZ) - SurY) <= 1) and (Abs(TopoSurface(TX - 1, TZ) - SurY) <= 1) and (Abs(TopoSurface(TX, TZ + 1) - SurY) <= 1) and (Abs(TopoSurface(TX, TZ - 1) - SurY) <= 1);
         { the trunk starts strictly above the tallest neighbour column of
           the footprint, so a crown edge or palm lean never pierces a
           higher neighbouring slope }
         TrunkBase := MaxNeighborY + 1;
         if TrunkBase < SurY + 1 then
           TrunkBase := SurY + 1;
-        if (not InArea(TX, TZ, 2)) and (not TreeTooClose(TX, TZ))
-          and (not OnRoad(TX, TZ)) and (SurY >= WaterLevel + 2)
-          and SlopeOK
-          and (Floor(TopoWave(TX, TZ) + 0.5) - 1 = SurY) then
+        if (not InArea(TX, TZ, 2)) and (not TreeTooClose(TX, TZ)) and (not OnRoad(TX, TZ)) and (SurY >= WaterLevel + 2) and SlopeOK and (Floor(TopoWave(TX, TZ) + 0.5) - 1 = SurY) then
         begin
           { The tallest crown (CrownR up to 3.5 + trunk 5) must stay inside
             the SDF crown headroom below the grid ceiling, so ridge trees
@@ -3892,8 +3947,7 @@ begin
           OffX := 1 - 2 * ArenaRandom(2);   // +1 or -1
           OffZ := 0;
           AddBoxCmd(TX, TX, TrunkBase, TrunkBase + Half - 1, TZ, TZ, TMaterialType.mtWood);
-          AddBoxCmd(TX + OffX, TX + OffX, TrunkBase + Half, TrunkBase + TrunkH - 1,
-            TZ, TZ, TMaterialType.mtWood);
+          AddBoxCmd(TX + OffX, TX + OffX, TrunkBase + Half, TrunkBase + TrunkH - 1, TZ, TZ, TMaterialType.mtWood);
           CrownX := TX + OffX;
         end
         else
@@ -3901,15 +3955,13 @@ begin
           OffX := 0;
           OffZ := 1 - 2 * ArenaRandom(2);
           AddBoxCmd(TX, TX, TrunkBase, TrunkBase + Half - 1, TZ, TZ, TMaterialType.mtWood);
-          AddBoxCmd(TX, TX, TrunkBase + Half, TrunkBase + TrunkH - 1,
-            TZ + OffZ, TZ + OffZ, TMaterialType.mtWood);
+          AddBoxCmd(TX, TX, TrunkBase + Half, TrunkBase + TrunkH - 1, TZ + OffZ, TZ + OffZ, TMaterialType.mtWood);
           CrownZ := TZ + OffZ;
         end
       end
       else
         // straight trunk: one 1x1 column of mtWood
-        AddBoxCmd(TX, TX, TrunkBase, TrunkBase + TrunkH - 1, TZ, TZ,
-          TMaterialType.mtWood);
+        AddBoxCmd(TX, TX, TrunkBase, TrunkBase + TrunkH - 1, TZ, TZ, TMaterialType.mtWood);
       // crown on the trunk top: a voxelized leaf cluster (3x2x3 sphere
       // shape of mtPlant) so every leaf cell collides, burns and shatters
       // on its own; the soft SDF canopy renders from the tree record on
@@ -3924,9 +3976,7 @@ begin
               Continue;
             if FCmdCount >= MAX_COMMANDS - 2 then
               Break;
-            AddBoxCmd(CrownX + CrownDX, CrownX + CrownDX, MY + CrownY,
-              MY + CrownY, CrownZ + CrownDZ, CrownZ + CrownDZ,
-              TMaterialType.mtPlant);
+            AddBoxCmd(CrownX + CrownDX, CrownX + CrownDX, MY + CrownY, MY + CrownY, CrownZ + CrownDZ, CrownZ + CrownDZ, TMaterialType.mtPlant);
           end;
       { hybrid SDF canopy mirror: the soft crown renders above the intact
         trunk anchor (CrownR / TrunkH / sway phase / palm lean flag). The
@@ -3994,10 +4044,7 @@ begin
     // Dynamic materials spray with the scattered airbrush flag, solids and
     // the eraser paint continuously (2D behaviour).
     case Mat of
-      TMaterialType.mtSand, TMaterialType.mtSalt, TMaterialType.mtPowder,
-      TMaterialType.mtWater, TMaterialType.mtOil, TMaterialType.mtLava,
-      TMaterialType.mtAcid, TMaterialType.mtNitro, TMaterialType.mtFire,
-      TMaterialType.mtSteam, TMaterialType.mtSnow:
+      TMaterialType.mtSand, TMaterialType.mtSalt, TMaterialType.mtPowder, TMaterialType.mtWater, TMaterialType.mtOil, TMaterialType.mtLava, TMaterialType.mtAcid, TMaterialType.mtNitro, TMaterialType.mtFire, TMaterialType.mtSteam, TMaterialType.mtSnow:
         Scatter := True;
     else
       Scatter := False;
@@ -4092,7 +4139,11 @@ end;
 
 procedure TSkiaCatlingCommando3D.ComputeCamera(out Eye, Fwd, Right, Up: TVec3);
 const
-  WORLD_UP: TVec3 = (X: 0.0; Y: 1.0; Z: 0.0);
+  WORLD_UP: TVec3 = (
+    X: 0.0;
+    Y: 1.0;
+    Z: 0.0
+  );
 var
   HorizR: Single;
 begin
@@ -4193,19 +4244,48 @@ begin
     FGame.SetBedMap(FBedMap, True)
   else
     FGame.SetBedMap(FBedMap, False);
-  { Unified direct control - the pending F/Control toggle is applied INSIDE
+  { Unified direct control - the pending F/Control click is applied INSIDE
     the worker before the game step, then the held keys feed the
-    TSbxControlInput of the taken-over unit (any kind). }
+    TSbxControlInput of the taken-over unit (any kind). Every click
+    advances the camera cycle: off -> exterior chase view -> interior
+    cockpit of the same heli (ground units have no cockpit and exit
+    straight away) -> off again. }
   if FPendingControlToggle then
   begin
     FPendingControlToggle := False;
-    if FGame.ControlledUnitIdx >= 0 then
+    if FGame.ControlledUnitIdx < 0 then
     begin
-      FGame.ReleaseControl;      // F while controlling = hand back to RTS
-      FControlledActive := False;
+      { off -> take over the selected unit in the exterior chase view }
+      if FGame.ControlSelectedUnit <> nil then
+        FControlCam := 1;
     end
-    else if FGame.ControlSelectedUnit <> nil then
-      FControlledActive := True; // F with a selection = take it over
+    else if FControlCam = 2 then
+    begin
+      { interior cockpit -> release the unit back to the normal view }
+      FGame.ReleaseControl;
+      FControlCam := 0;
+    end
+    else if (FGame.ControlledUnit <> nil) and (FGame.ControlledUnit.Kind = sukHeli) then
+    begin
+      { exterior -> interior cockpit; the SAME heli stays under control,
+        only the camera moves into the machine }
+      FControlCam := 2;
+    end
+    else
+    begin
+      { exterior with a ground unit has no cockpit - the cycle exits }
+      FGame.ReleaseControl;
+      FControlCam := 0;
+    end;
+  end;
+  { Esc or a cockpit right-click ends the direct control at once, no
+    matter which cycle state was active }
+  if FPendingControlExit then
+  begin
+    FPendingControlExit := False;
+    if FGame.ControlledUnitIdx >= 0 then
+      FGame.ReleaseControl;
+    FControlCam := 0;
   end;
   HI := HeliInputFromKeys;
   CI := ControlInputFromKeys;
@@ -4216,7 +4296,12 @@ begin
   FGame.UpdateAmbienceSfx(FMapBiome, False, 0.30);
   FParamLock.Acquire;
   try
+    { the control ended externally (controlled unit destroyed, game-layer
+      release): the camera cycle restarts from the off state }
+    if FGame.ControlledUnit = nil then
+      FControlCam := 0;
     FControlledActive := (FGame.ControlledUnit <> nil);
+    FSharedControlCam := FControlCam;
   finally
     FParamLock.Release;
   end;
@@ -4495,9 +4580,7 @@ begin
       actively moving (or the eased camera still catches up with a target),
       the frame renders at 0.75x per axis; a camera at rest returns to
       1.0x immediately. }
-    CameraDelta := Abs(FYawTgt - FYaw) + Abs(FPitchTgt - FPitch)
-      + Abs(FDistTgt - FDist) + Abs(FTargetX - FLookX)
-      + Abs(FTargetY - FLookY) + Abs(FTargetZ - FLookZ);
+    CameraDelta := Abs(FYawTgt - FYaw) + Abs(FPitchTgt - FPitch) + Abs(FDistTgt - FDist) + Abs(FTargetX - FLookX) + Abs(FTargetY - FLookY) + Abs(FTargetZ - FLookZ);
     if (ATime - FCameraLastMove) < 0.25 then
       CameraDelta := CameraDelta + 1.0;   // fresh input outweighs the ease
     FCameraMoving := CameraDelta > 0.0035;
@@ -4506,12 +4589,14 @@ begin
   end;
 
   // ---- Camera (orbit, or the helicopter cockpit view in Heli mode) ------
-  // a DIRECTLY CONTROLLED unit (FControlledUnitIdx >= 0)
-  // outranks both - the chase camera follows Pos + Heading of the unit
-  // FMode sbmHeli keeps the first-person cockpit for the start heli.
-  if not ComputeChaseCamera(Eye, Fwd, Right, UpV) then
+  // a DIRECTLY CONTROLLED unit (FControlledUnitIdx >= 0) outranks both -
+  // the chase camera follows Pos + Heading of the unit. The INTERIOR
+  // cycle state (FControlCam = 2) instead locks the first-person cockpit
+  // of the controlled heli, and FMode sbmHeli keeps the cockpit for the
+  // start heli.
+  if (FControlCam = 2) or (not ComputeChaseCamera(Eye, Fwd, Right, UpV)) then
   begin
-    if FMode = sbmHeli then
+    if (FControlCam = 2) or (FMode = sbmHeli) then
       ComputeHeliCamera(Eye, Fwd, Right, UpV)
     else
       ComputeCamera(Eye, Fwd, Right, UpV);
@@ -4526,9 +4611,7 @@ begin
   { Audio listener mirror of the render camera (VOXEL coordinates + the
     horizontal right vector): every spatialized sound of the game layer
     measures its distance and stereo pan against this position. }
-  FGame.SetAudioListener((Eye.X - FBoxMinX) / VOXEL_WORLD,
-    (Eye.Y - FBoxMinY) / VOXEL_WORLD,
-    (Eye.Z - FBoxMinZ) / VOXEL_WORLD, Right.X, Right.Z);
+  FGame.SetAudioListener((Eye.X - FBoxMinX) / VOXEL_WORLD, (Eye.Y - FBoxMinY) / VOXEL_WORLD, (Eye.Z - FBoxMinZ) / VOXEL_WORLD, Right.X, Right.Z);
 
   TB := ComputeToolbar(ViewW, ViewH);
   FParamLock.Acquire;
@@ -4544,7 +4627,7 @@ begin
     FParamLock.Release;
   end;
   InfoRect := ComputeInfoRect(ViewW, ViewH, SideLocal);
-  if FMode = sbmHeli then
+  if (FMode = sbmHeli) or (FControlCam = 2) then
     MM := RectF(0, 0, 0, 0)
   else
     MM := MinimapRect(ViewW, ViewH);
@@ -4554,11 +4637,7 @@ begin
   CmdL := ComputeCmdBar(ViewW, ViewH, CmdKinds);
   { Hidden banner = no hit blocking: its rect stops swallowing field
     clicks while the info panel is switched off. }
-  FOverUI := (MX < 0) or (MY < 0) or (MX > ViewW) or (MY > ViewH)
-    or TB.BarRect.Contains(PointF(MX, MY))
-    or (FShowInfoPanel and InfoRect.Contains(PointF(MX, MY)))
-    or ((MM.Width > 0) and MM.Contains(PointF(MX, MY)))
-    or ((CmdL.Count > 0) and CmdL.BarRect.Contains(PointF(MX, MY)));
+  FOverUI := (MX < 0) or (MY < 0) or (MX > ViewW) or (MY > ViewH) or TB.BarRect.Contains(PointF(MX, MY)) or (FShowInfoPanel and InfoRect.Contains(PointF(MX, MY))) or ((MM.Width > 0) and MM.Contains(PointF(MX, MY))) or ((CmdL.Count > 0) and CmdL.BarRect.Contains(PointF(MX, MY)));
   // Mouse position in simulation pixels (exact pick pixel)
   PickX := ClampI(Trunc(MX * SimW / Max(ViewW, 1)), 0, SimW - 1);
   PickY := ClampI(Trunc(MY * SimH / Max(ViewH, 1)), 0, SimH - 1);
@@ -4570,16 +4649,15 @@ begin
   // 3D cursor preview sphere at the paint centre. The round brush ring
   // ONLY appears while actually painting / spawning materials - it stays
   // hidden in Mortar and Heli mode (their own crosshair / cockpit is shown),
-  // while the Select tool is armed (the box-select replaces painting) and
-  // in the dig tool mode (the cyan drag preview replaces it).
+  // in the interior cockpit view, while the Select tool is armed (the
+  // box-select replaces painting) and in the dig tool mode (the cyan drag
+  // preview replaces it).
   CursorVis := 0;
   CurWX := 0;
   CurWY := 0;
   CurWZ := 0;
   CurR := (BR + 0.35) * VOXEL_WORLD;
-  if (PickActive = 1) and (FMode <> sbmHeli) and (FMode <> sbmMortar)
-    and (FMode <> sbmDig) and (not FSelectTool)
-    and ComputePaintCenter(MatC, GL, CX, CY, CZ) then
+  if (PickActive = 1) and (FMode <> sbmHeli) and (FMode <> sbmMortar) and (FMode <> sbmDig) and (FControlCam <> 2) and (not FSelectTool) and ComputePaintCenter(MatC, GL, CX, CY, CZ) then
   begin
     CursorVis := 1;
     CurWX := FBoxMinX + (CX + 0.5) * VOXEL_WORLD;
@@ -4859,8 +4937,7 @@ begin
     else
       Result.Buttons[I].Caption := 'Hover';
     end;
-    Result.Buttons[I].Rect := RectF(X + PAD + I * (BW + GAP), Y + PAD,
-      X + PAD + I * (BW + GAP) + BW, Y + PAD + BTN_H);
+    Result.Buttons[I].Rect := RectF(X + PAD + I * (BW + GAP), Y + PAD, X + PAD + I * (BW + GAP) + BW, Y + PAD + BTN_H);
   end;
   Result.Count := N;
 end;
@@ -4936,7 +5013,13 @@ begin
         BTN_CMD_TRAP:
           FGame.OrderSelectedDigHole(OX, OY, OZ);
         BTN_CMD_ACID:
-          FGame.OrderSelectedAcid(OX + 0.5, OY + 0.5, OZ + 0.5);
+          { acid volley: the exact picked target point (the voxel centre
+            of the voxel hit, or the ground column plus its surface
+            height) reaches the game layer unrounded }
+          if FPickMode = 1 then
+            FGame.OrderSelectedAcid(FPickX + 0.5, FPickY + 0.5, FPickZ + 0.5)
+          else
+            FGame.OrderSelectedAcid(FPickGX + 0.5, FGame.TerrainY(FPickGX, FPickGZ) + 0.5, FPickGZ + 0.5);
         BTN_CMD_MORTAR:
           FGame.FireMortar(OX + 0.5, OY, OZ + 0.5);
         BTN_CMD_ATTACK:
@@ -5001,13 +5084,42 @@ begin
   end;
   MatId := CHARGE_MATS[ChargeIdx];
   case MatId of
-    Ord(TMaterialType.mtSand):   begin R := $ED; G := $D5; B := $83; end;
-    Ord(TMaterialType.mtWater):  begin R := $40; G := $80; B := $FF; end;
-    Ord(TMaterialType.mtOil):    begin R := $7A; G := $5C; B := $2E; end;
-    Ord(TMaterialType.mtLava):   begin R := $FF; G := $33; B := $00; end;
-    Ord(TMaterialType.mtNitro):  begin R := $00; G := $FF; B := $66; end;
+    Ord(TMaterialType.mtSand):
+      begin
+        R := $ED;
+        G := $D5;
+        B := $83;
+      end;
+    Ord(TMaterialType.mtWater):
+      begin
+        R := $40;
+        G := $80;
+        B := $FF;
+      end;
+    Ord(TMaterialType.mtOil):
+      begin
+        R := $7A;
+        G := $5C;
+        B := $2E;
+      end;
+    Ord(TMaterialType.mtLava):
+      begin
+        R := $FF;
+        G := $33;
+        B := $00;
+      end;
+    Ord(TMaterialType.mtNitro):
+      begin
+        R := $00;
+        G := $FF;
+        B := $66;
+      end;
   else
-    begin R := $FF; G := $96; B := $40; end; // Blast: warm gunpowder orange
+    begin
+      R := $FF;
+      G := $96;
+      B := $40;
+    end; // Blast: warm gunpowder orange
   end;
   { +15..20% brightness, nudged warmer: R+8, G+5, B stays - a hue-shifted
     lighter twin of the charge swatch (never clipping past 255) }
@@ -5019,7 +5131,7 @@ end;
 
 function TSkiaCatlingCommando3D.ComputeToolbar(W, H: Single): TPowderToolbar;
 const
-  MARGIN = 8.0;
+  Margin = 8.0;
   GAP = 3.0;
   DOCK_H = 26.0;
   INNER_PAD = 6.0;
@@ -5030,6 +5142,7 @@ var
   ContentX, ContentW, Y, RowH, AvailH, X, Third, Half: Single;
   GroupTop, GroupBottom: Single;
   I, Col, Row: Integer;
+
   procedure AddButton(AKind: TPowderButtonKind; AID: Integer; const R: TRectF);
   begin
     if Result.Count > High(Result.Buttons) then
@@ -5039,6 +5152,7 @@ var
     Result.Buttons[Result.Count].Rect := R;
     Result.Count := Result.Count + 1;
   end;
+
 begin
   Result.Count := 0;
   Result.ShowLabels := True;
@@ -5059,11 +5173,9 @@ begin
   end;
 
   if Side then
-    Result.BarRect := RectF(W - SIDEBAR_WIDTH - MARGIN, MARGIN,
-      W - MARGIN, H - MARGIN)
+    Result.BarRect := RectF(W - SIDEBAR_WIDTH - Margin, Margin, W - Margin, H - Margin)
   else
-    Result.BarRect := RectF(MARGIN, MARGIN,
-      MARGIN + SIDEBAR_WIDTH, H - MARGIN);
+    Result.BarRect := RectF(Margin, Margin, Margin + SIDEBAR_WIDTH, H - Margin);
 
   ContentX := Result.BarRect.Left + INNER_PAD;
   ContentW := Result.BarRect.Width - 2 * INNER_PAD;
@@ -5074,8 +5186,7 @@ begin
   // tabs ("Build", "Sandbox") can extend the row later - the content of
   // every page starts below TabH.
   Result.TabPlay := RectF(ContentX, Y, ContentX + ContentW * 0.5 - 1, Y + TAB_H);
-  Result.TabSettings := RectF(ContentX + ContentW * 0.5 + 1, Y,
-    ContentX + ContentW, Y + TAB_H);
+  Result.TabSettings := RectF(ContentX + ContentW * 0.5 + 1, Y, ContentX + ContentW, Y + TAB_H);
   AddButton(TPowderButtonKind.bkPage, BTN_PAGE_PLAY, Result.TabPlay);
   AddButton(TPowderButtonKind.bkPage, BTN_PAGE_SETTINGS, Result.TabSettings);
   Y := Y + TAB_H + 4;
@@ -5090,140 +5201,103 @@ begin
       buttons (Auto / Clear / Rain / Snow). }
     RowH := 24.0;
     // inversion toggles
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_INVX,
-      RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_INVX, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP;
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_INVY,
-      RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_INVY, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP;
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_INVWHEEL,
-      RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_INVWHEEL, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP + 4;
     // camera speed row: [-] value [+]
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_CAMSPEED_MINUS,
-      RectF(ContentX, Y, ContentX + BRUSH_BTN_W, Y + RowH));
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_CAMSPEED_PLUS,
-      RectF(ContentX + ContentW - BRUSH_BTN_W, Y,
-        ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_CAMSPEED_MINUS, RectF(ContentX, Y, ContentX + BRUSH_BTN_W, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_CAMSPEED_PLUS, RectF(ContentX + ContentW - BRUSH_BTN_W, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP;
     // cloud / fog of war toggles
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_CLOUDS,
-      RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_CLOUDS, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP;
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FOW,
-      RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FOW, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP + 4;
     // time of day row: [-] value [+], then the four preset buttons
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_TOD_MINUS,
-      RectF(ContentX, Y, ContentX + BRUSH_BTN_W, Y + RowH));
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_TOD_PLUS,
-      RectF(ContentX + ContentW - BRUSH_BTN_W, Y,
-        ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_TOD_MINUS, RectF(ContentX, Y, ContentX + BRUSH_BTN_W, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_TOD_PLUS, RectF(ContentX + ContentW - BRUSH_BTN_W, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP;
     Half := (ContentW - 2) / 2;
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_TOD_MORNING,
-      RectF(ContentX, Y, ContentX + Half, Y + RowH));
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_TOD_DAY,
-      RectF(ContentX + Half + 2, Y, ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_TOD_MORNING, RectF(ContentX, Y, ContentX + Half, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_TOD_DAY, RectF(ContentX + Half + 2, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + 2;
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_TOD_EVENING,
-      RectF(ContentX, Y, ContentX + Half, Y + RowH));
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_TOD_NIGHT,
-      RectF(ContentX + Half + 2, Y, ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_TOD_EVENING, RectF(ContentX, Y, ContentX + Half, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_TOD_NIGHT, RectF(ContentX + Half + 2, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP + 4;
     // visual style row: Voxel | Brick | Clay (three selector buttons)
     Third := (ContentW - 4) / 3;
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_STYLE_VOXEL,
-      RectF(ContentX, Y, ContentX + Third, Y + RowH));
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_STYLE_BRICK,
-      RectF(ContentX + Third + 2, Y, ContentX + 2 * Third + 2, Y + RowH));
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_STYLE_CLAY,
-      RectF(ContentX + 2 * Third + 4, Y, ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_STYLE_VOXEL, RectF(ContentX, Y, ContentX + Third, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_STYLE_BRICK, RectF(ContentX + Third + 2, Y, ContentX + 2 * Third + 2, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_STYLE_CLAY, RectF(ContentX + 2 * Third + 4, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP;
     // weather row: Auto | Clear | Rain | Snow (four selector buttons)
     Half := (ContentW - 6) / 4;
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_WEATHER_AUTO,
-      RectF(ContentX, Y, ContentX + Half, Y + RowH));
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_WEATHER_CLEAR,
-      RectF(ContentX + Half + 2, Y, ContentX + 2 * Half + 2, Y + RowH));
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_WEATHER_RAIN,
-      RectF(ContentX + 2 * Half + 4, Y, ContentX + 3 * Half + 4, Y + RowH));
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_WEATHER_SNOW,
-      RectF(ContentX + 3 * Half + 6, Y, ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_WEATHER_AUTO, RectF(ContentX, Y, ContentX + Half, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_WEATHER_CLEAR, RectF(ContentX + Half + 2, Y, ContentX + 2 * Half + 2, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_WEATHER_RAIN, RectF(ContentX + 2 * Half + 4, Y, ContentX + 3 * Half + 4, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_WEATHER_SNOW, RectF(ContentX + 3 * Half + 6, Y, ContentX + ContentW, Y + RowH));
     // the FPS label row needs clear air above the selector band
     Y := Y + RowH + GAP + 16.0;
     // FPS row: 30 | 45 | 60 | 90 | 120 | 240 (six selector buttons)
     Half := (ContentW - 10) / 6;
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_30,
-      RectF(ContentX, Y, ContentX + Half, Y + RowH));
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_45,
-      RectF(ContentX + Half + 2, Y, ContentX + 2 * Half + 2, Y + RowH));
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_60,
-      RectF(ContentX + 2 * Half + 4, Y, ContentX + 3 * Half + 4, Y + RowH));
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_90,
-      RectF(ContentX + 3 * Half + 6, Y, ContentX + 4 * Half + 6, Y + RowH));
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_120,
-      RectF(ContentX + 4 * Half + 8, Y, ContentX + 5 * Half + 8, Y + RowH));
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_240,
-      RectF(ContentX + 5 * Half + 10, Y, ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_30, RectF(ContentX, Y, ContentX + Half, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_45, RectF(ContentX + Half + 2, Y, ContentX + 2 * Half + 2, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_60, RectF(ContentX + 2 * Half + 4, Y, ContentX + 3 * Half + 4, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_90, RectF(ContentX + 3 * Half + 6, Y, ContentX + 4 * Half + 6, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_120, RectF(ContentX + 4 * Half + 8, Y, ContentX + 5 * Half + 8, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FPS_240, RectF(ContentX + 5 * Half + 10, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP;
     // info / FPS banner toggle (full-width row, ON = the banner is drawn)
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_INFOPANEL,
-      RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_INFOPANEL, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP + 4;
     { OpenRA block: the DOWNLOAD link row sits directly above the map
       loading row - the link opens the OpenRA maps catalogue
       https://resource.openra.net/maps/ in the browser, the row below
       cycles through the OpenRAMaps folder exactly like the
       Play toolbar button. }
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_DOWNLOAD_OPENRA,
-      RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_DOWNLOAD_OPENRA, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + 2;
-    AddButton(TPowderButtonKind.bkSetting, BTN_SET_LOAD_OPENRA,
-      RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_LOAD_OPENRA, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP;
     Exit;
   end;
 
   { ---- PLAY page: the existing right-hand controls ----------------------- }
 
-  // Adaptive row height: 36 rows (1 dock + 17 materials + 1 brush row +
-  // 1 reset + 1 select tool + 1 world combo row + 2 mode rows (2x2)
+  // Adaptive row height: 35 rows (1 dock + 17 materials + 1 brush row +
+  // 1 reset + 1 select tool + 1 world combo row + 1 mode row (3 buttons)
   // + 1 mortar button + 2 charge rows (3 columns) + 1 unit control row
   // + 2 spawn rows + 1 control row + 1 OpenRA map import row).
   AvailH := Result.BarRect.Height - 2 * INNER_PAD - TAB_H - 4;
-  RowH := (AvailH - 35 * GAP) / 36.0;
+  RowH := (AvailH - 34 * GAP) / 35.0;
   if RowH > 26 then
     RowH := 26;
   if RowH < 14 then
     RowH := 14;
 
   // Row 1: Dock switch button
-  AddButton(TPowderButtonKind.bkDock, BTN_DOCK_SWITCH,
-    RectF(ContentX, Y, ContentX + ContentW, Y + DOCK_H));
+  AddButton(TPowderButtonKind.bkDock, BTN_DOCK_SWITCH, RectF(ContentX, Y, ContentX + ContentW, Y + DOCK_H));
   Y := Y + DOCK_H + GAP;
 
   // Rows 2..18: the 17 materials vertically stacked
   for I := 0 to MATERIAL_BUTTON_COUNT - 1 do
   begin
-    AddButton(TPowderButtonKind.bkMaterial, I,
-      RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+    AddButton(TPowderButtonKind.bkMaterial, I, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP;
   end;
 
   Y := Y + 4; // extra gap before brush row
 
   // Brush row: [-]  [Brush: N]  [+]
-  AddButton(TPowderButtonKind.bkBrushMinus, BTN_BRUSH_MINUS,
-    RectF(ContentX, Y, ContentX + BRUSH_BTN_W, Y + RowH));
-  AddButton(TPowderButtonKind.bkBrushPlus, BTN_BRUSH_PLUS,
-    RectF(ContentX + ContentW - BRUSH_BTN_W, Y,
-      ContentX + ContentW, Y + RowH));
+  AddButton(TPowderButtonKind.bkBrushMinus, BTN_BRUSH_MINUS, RectF(ContentX, Y, ContentX + BRUSH_BTN_W, Y + RowH));
+  AddButton(TPowderButtonKind.bkBrushPlus, BTN_BRUSH_PLUS, RectF(ContentX + ContentW - BRUSH_BTN_W, Y, ContentX + ContentW, Y + RowH));
   Y := Y + RowH + GAP;
 
   // Reset: rebuilds the battlefield and draws a NEW random arena variant
-  AddButton(TPowderButtonKind.bkReset, BTN_RESET,
-    RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+  AddButton(TPowderButtonKind.bkReset, BTN_RESET, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
   Y := Y + RowH + GAP;
 
   { ---- GAME section (compact, same dark style) --------------------------- }
@@ -5236,38 +5310,29 @@ begin
     selected catlings to shovel (BTN_DIG, same row height but smaller
     width so the pair reads as one command group). Both rects are shared
     by HitTestToolbar / ToolbarClicked / DrawHUD. }
-  AddButton(TPowderButtonKind.bkSelect, BTN_SELECT_SHOOT,
-    RectF(ContentX, Y, ContentX + ContentW * 0.70, Y + RowH));
-  AddButton(TPowderButtonKind.bkDig, BTN_DIG,
-    RectF(ContentX + ContentW * 0.72, Y,
-      ContentX + ContentW, Y + RowH));
+  AddButton(TPowderButtonKind.bkSelect, BTN_SELECT_SHOOT, RectF(ContentX, Y, ContentX + ContentW * 0.70, Y + RowH));
+  AddButton(TPowderButtonKind.bkDig, BTN_DIG, RectF(ContentX + ContentW * 0.72, Y, ContentX + ContentW, Y + RowH));
   Y := Y + RowH + GAP;
 
   // World size combo row: one compact closed row - [-] on the left,
   // the active size label centred, [+] on the right, in the same dark
   // style as the brush row. Clicking the label field (BTN_WORLD_COMBO)
   // opens the scrollable dropdown list over the play field (DrawWorldCombo).
-  AddButton(TPowderButtonKind.bkWorld, BTN_WORLD_FIRST,
-    RectF(ContentX, Y, ContentX + BRUSH_BTN_W, Y + RowH));
-  AddButton(TPowderButtonKind.bkWorld, BTN_WORLD_COMBO,
-    RectF(ContentX + BRUSH_BTN_W + 2, Y,
-      ContentX + ContentW - BRUSH_BTN_W - 2, Y + RowH));
-  AddButton(TPowderButtonKind.bkWorld, BTN_WORLD_FIRST + 1,
-    RectF(ContentX + ContentW - BRUSH_BTN_W, Y,
-      ContentX + ContentW, Y + RowH));
+  AddButton(TPowderButtonKind.bkWorld, BTN_WORLD_FIRST, RectF(ContentX, Y, ContentX + BRUSH_BTN_W, Y + RowH));
+  AddButton(TPowderButtonKind.bkWorld, BTN_WORLD_COMBO, RectF(ContentX + BRUSH_BTN_W + 2, Y, ContentX + ContentW - BRUSH_BTN_W - 2, Y + RowH));
+  AddButton(TPowderButtonKind.bkWorld, BTN_WORLD_FIRST + 1, RectF(ContentX + ContentW - BRUSH_BTN_W, Y, ContentX + ContentW, Y + RowH));
   Y := Y + RowH + GAP;
 
-  // Mode rows: Build/RTS | Mortar / Heli | Only Build (2x2)
-  Half := (ContentW - 2) / 2;
-  for I := 0 to 3 do
-  begin
-    Col := I mod 2;
-    Row := I div 2;
-    AddButton(TPowderButtonKind.bkMode, BTN_MODE_FIRST + I,
-      RectF(ContentX + Col * (Half + 2), Y + Row * (RowH + GAP),
-        ContentX + Col * (Half + 2) + Half, Y + Row * (RowH + GAP) + RowH));
-  end;
-  Y := Y + 2 * RowH + 2 * GAP;
+  { Mode row: Build/RTS | Mortar | Only Build - the standalone Heli inside
+    view button is gone (the Direct Control cycle reaches the cockpit
+    instead), so the three remaining modes share one row and every button
+    below moves up. }
+  Half := (ContentW - 2) / 2;   // the spawn rows further below reuse this
+  Third := (ContentW - 4) / 3;
+  AddButton(TPowderButtonKind.bkMode, BTN_MODE_FIRST + Ord(sbmBuild), RectF(ContentX, Y, ContentX + Third, Y + RowH));
+  AddButton(TPowderButtonKind.bkMode, BTN_MODE_FIRST + Ord(sbmMortar), RectF(ContentX + Third + 2, Y, ContentX + 2 * Third + 2, Y + RowH));
+  AddButton(TPowderButtonKind.bkMode, BTN_MODE_FIRST + Ord(sbmOnlyBuild), RectF(ContentX + 2 * Third + 4, Y, ContentX + ContentW, Y + RowH));
+  Y := Y + RowH + GAP;
 
   { MORTAR GROUP - the mortar button sits DIRECTLY ABOVE the charge row as
     one connected group with a small shared frame. The group occupies three
@@ -5275,8 +5340,7 @@ begin
     underneath - HitTestToolbar reads the very same rects, and DrawHUD
     paints the common frame + the colour coupling. }
   GroupTop := Y - 2;                       // frame overhang of the group
-  AddButton(TPowderButtonKind.bkMortarGroup, BTN_MORTAR_GROUP,
-    RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+  AddButton(TPowderButtonKind.bkMortarGroup, BTN_MORTAR_GROUP, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
   Y := Y + RowH + 2;                       // tight inner gap (group look)
   // Mortar charges: Blast | Sand | Water / Oil | Lava | Nitro (3x2)
   Third := (ContentW - 4) / 3;
@@ -5284,39 +5348,30 @@ begin
   begin
     Col := I mod 3;
     Row := I div 3;
-    AddButton(TPowderButtonKind.bkCharge, BTN_CHARGE_FIRST + I,
-      RectF(ContentX + Col * (Third + 2), Y + Row * (RowH + 2),
-        ContentX + Col * (Third + 2) + Third, Y + Row * (RowH + 2) + RowH));
+    AddButton(TPowderButtonKind.bkCharge, BTN_CHARGE_FIRST + I, RectF(ContentX + Col * (Third + 2), Y + Row * (RowH + 2), ContentX + Col * (Third + 2) + Third, Y + Row * (RowH + 2) + RowH));
   end;
   Y := Y + 2 * RowH + 2 * 2;
   GroupBottom := Y - 2;
-  Result.GroupRect := RectF(ContentX - 2, GroupTop, ContentX + ContentW + 2,
-    GroupBottom);
+  Result.GroupRect := RectF(ContentX - 2, GroupTop, ContentX + ContentW + 2, GroupBottom);
 
   // Unit Control group header: coloured full-width button above the spawn
   // row (one click switches to the selection tool in Build mode)
-  AddButton(TPowderButtonKind.bkUnitControl, BTN_UNIT_CONTROL,
-    RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+  AddButton(TPowderButtonKind.bkUnitControl, BTN_UNIT_CONTROL, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
   Y := Y + RowH + 2;
 
   // Spawn row: Tank + | Catling + | Heli +  (three spawns)
-  AddButton(TPowderButtonKind.bkSpawn, BTN_SPAWN_TANK,
-    RectF(ContentX, Y, ContentX + Half, Y + RowH));
-  AddButton(TPowderButtonKind.bkSpawn, BTN_SPAWN_SOLDIER,
-    RectF(ContentX + Half + 2, Y, ContentX + ContentW, Y + RowH));
+  AddButton(TPowderButtonKind.bkSpawn, BTN_SPAWN_TANK, RectF(ContentX, Y, ContentX + Half, Y + RowH));
+  AddButton(TPowderButtonKind.bkSpawn, BTN_SPAWN_SOLDIER, RectF(ContentX + Half + 2, Y, ContentX + ContentW, Y + RowH));
   Y := Y + RowH + 2;
-  AddButton(TPowderButtonKind.bkSpawn, BTN_SPAWN_HELI,
-    RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+  AddButton(TPowderButtonKind.bkSpawn, BTN_SPAWN_HELI, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
   // Control button: take over the selected unit (like hotkey F)
   Y := Y + RowH + 2;
-  AddButton(TPowderButtonKind.bkControl, BTN_CONTROL_UNIT,
-    RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+  AddButton(TPowderButtonKind.bkControl, BTN_CONTROL_UNIT, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
   Y := Y + RowH + GAP;
   { LOAD OPENRA MAP - opens a file dialog and rebuilds the level from the
     picked map (see ToolbarClicked). Full-width row like the other
     command buttons. }
-  AddButton(TPowderButtonKind.bkOpenRA, BTN_LOAD_OPENRA,
-    RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+  AddButton(TPowderButtonKind.bkOpenRA, BTN_LOAD_OPENRA, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
   Y := Y + RowH + GAP;
 end;
 
@@ -5360,8 +5415,7 @@ begin
     end;
   if ComboRect.Width <= 0 then
     Exit;
-  ListRect := RectF(TB.BarRect.Left + 6, ComboRect.Bottom + 4,
-    TB.BarRect.Left + 6 + LIST_W, ComboRect.Bottom + 4 + ROW_H * WORLD_COMBO_ROWS);
+  ListRect := RectF(TB.BarRect.Left + 6, ComboRect.Bottom + 4, TB.BarRect.Left + 6 + LIST_W, ComboRect.Bottom + 4 + ROW_H * WORLD_COMBO_ROWS);
   if not ListRect.Contains(PointF(X, Y)) then
   begin
     // click outside the open list = close it, keep nothing else armed
@@ -5397,11 +5451,13 @@ begin
   if ID < MATERIAL_BUTTON_COUNT then
   begin
     FSelectedMaterial := MATERIAL_BUTTONS[ID].Mat;
+    { any material click paints again: the selection tool drops and the
+      mode returns to Build from Mortar, Heli or Dig; Only Build stays on
+      so the calm sandbox keeps its enemy silence }
     FSelectTool := False;
-    if FPendingGameMode = 4 then
+    if not FGame.OnlyBuild then
       FPendingGameMode := 0;
   end
-
   else if ID = BTN_BRUSH_MINUS then
   begin
     FBrushRadius := ClampI(FBrushRadius - 1, 1, 10);
@@ -5442,14 +5498,16 @@ begin
   end
   else if ID = BTN_WORLD_FIRST then
   begin
-    // [-] of the world combo row: previous preset
-    FPendingWorldSize := (FGridPreset + WORLD_PRESET_COUNT - 1) mod WORLD_PRESET_COUNT;
+    // stop at the smallest preset without wrapping around to the largest
+    if FGridPreset > 0 then
+      FPendingWorldSize := FGridPreset - 1;
     FPainting := False;
   end
   else if ID = BTN_WORLD_FIRST + 1 then
   begin
-    // [+] of the world combo row: next preset
-    FPendingWorldSize := (FGridPreset + 1) mod WORLD_PRESET_COUNT;
+    // stop at the largest preset without wrapping back to the smallest
+    if FGridPreset < WORLD_PRESET_COUNT - 1 then
+      FPendingWorldSize := FGridPreset + 1;
     FPainting := False;
   end
   else if (ID >= BTN_MODE_FIRST) and (ID <= BTN_MODE_FIRST + 3) then
@@ -5481,9 +5539,14 @@ begin
   end
   else if (ID >= BTN_CHARGE_FIRST) and (ID <= BTN_CHARGE_FIRST + BTN_CHARGE_COUNT - 1) then
   begin
-    // mortar charge selection (applied by the worker each tick)
+    { mortar charge selection (applied by the worker each tick); picking
+      a charge also arms Mortar mode right away so the next field click
+      fires it }
     FMortarCharge := ID - BTN_CHARGE_FIRST;
     FPendingMortarCharge := FMortarCharge;
+    FPendingGameMode := 1;
+    FSelectTool := False;
+    FPainting := False;
   end
   else if ID = BTN_SPAWN_TANK then
     FPendingSpawnUnit := 1
@@ -5759,68 +5822,85 @@ begin
     Val := '';
     case Btn.ID of
       BTN_SET_INVX:
-      begin
-        Txt := 'Invert Mouse X';
-        if S.InvertMouseX then
-          Val := 'ON';
-      end;
+        begin
+          Txt := 'Invert Mouse X';
+          if S.InvertMouseX then
+            Val := 'ON';
+        end;
       BTN_SET_INVY:
-      begin
-        Txt := 'Invert Mouse Y';
-        if S.InvertMouseY then
-          Val := 'ON';
-      end;
+        begin
+          Txt := 'Invert Mouse Y';
+          if S.InvertMouseY then
+            Val := 'ON';
+        end;
       BTN_SET_INVWHEEL:
-      begin
-        Txt := 'Invert Wheel Zoom';
-        if S.InvertWheelZoom then
-          Val := 'ON';
-      end;
+        begin
+          Txt := 'Invert Wheel Zoom';
+          if S.InvertWheelZoom then
+            Val := 'ON';
+        end;
       BTN_SET_CLOUDS:
-      begin
-        Txt := 'Clouds';
-        if S.ShowClouds then
-          Val := 'ON';
-      end;
+        begin
+          Txt := 'Clouds';
+          if S.ShowClouds then
+            Val := 'ON';
+        end;
       BTN_SET_FOW:
-      begin
-        Txt := 'Fog of War';
-        if S.EnableFogOfWar then
-          Val := 'ON';
-      end;
+        begin
+          Txt := 'Fog of War';
+          if S.EnableFogOfWar then
+            Val := 'ON';
+        end;
       BTN_SET_CAMSPEED_MINUS, BTN_SET_CAMSPEED_PLUS:
-      begin
-        Txt := '';
-        Val := '';
-      end;
+        begin
+          Txt := '';
+          Val := '';
+        end;
       BTN_SET_TOD_MINUS, BTN_SET_TOD_PLUS:
-      begin
-        Txt := '';
-        Val := '';
-      end;
-      BTN_SET_TOD_MORNING: Txt := 'Morning';
-      BTN_SET_TOD_DAY: Txt := 'Day';
-      BTN_SET_TOD_EVENING: Txt := 'Evening';
-      BTN_SET_TOD_NIGHT: Txt := 'Night';
-      BTN_SET_STYLE_VOXEL: Txt := 'Voxel';
-      BTN_SET_STYLE_BRICK: Txt := 'Brick';
-      BTN_SET_STYLE_CLAY: Txt := 'Toon';
-      BTN_SET_WEATHER_AUTO: Txt := 'Auto';
-      BTN_SET_WEATHER_CLEAR: Txt := 'Clear';
-      BTN_SET_WEATHER_RAIN: Txt := 'Rain';
-      BTN_SET_WEATHER_SNOW: Txt := 'Snow';
-      BTN_SET_FPS_30: Txt := '30';
-      BTN_SET_FPS_45: Txt := '45';
-      BTN_SET_FPS_60: Txt := '60';
-      BTN_SET_FPS_90: Txt := '90';
-      BTN_SET_FPS_120: Txt := '120';
-      BTN_SET_FPS_240: Txt := '240';
+        begin
+          Txt := '';
+          Val := '';
+        end;
+      BTN_SET_TOD_MORNING:
+        Txt := 'Morning';
+      BTN_SET_TOD_DAY:
+        Txt := 'Day';
+      BTN_SET_TOD_EVENING:
+        Txt := 'Evening';
+      BTN_SET_TOD_NIGHT:
+        Txt := 'Night';
+      BTN_SET_STYLE_VOXEL:
+        Txt := 'Voxel';
+      BTN_SET_STYLE_BRICK:
+        Txt := 'Brick';
+      BTN_SET_STYLE_CLAY:
+        Txt := 'Toon';
+      BTN_SET_WEATHER_AUTO:
+        Txt := 'Auto';
+      BTN_SET_WEATHER_CLEAR:
+        Txt := 'Clear';
+      BTN_SET_WEATHER_RAIN:
+        Txt := 'Rain';
+      BTN_SET_WEATHER_SNOW:
+        Txt := 'Snow';
+      BTN_SET_FPS_30:
+        Txt := '30';
+      BTN_SET_FPS_45:
+        Txt := '45';
+      BTN_SET_FPS_60:
+        Txt := '60';
+      BTN_SET_FPS_90:
+        Txt := '90';
+      BTN_SET_FPS_120:
+        Txt := '120';
+      BTN_SET_FPS_240:
+        Txt := '240';
       BTN_SET_INFOPANEL:
-      begin
-        Txt := 'Show Info / FPS';
-        if FShowInfoPanel then
-          Val := 'ON';
-      end;
+        begin
+          Txt := 'Show Info / FPS';
+          if FShowInfoPanel then
+            Val := 'ON';
+        end;
       BTN_SET_DOWNLOAD_OPENRA:
         Txt := 'Download OpenRA Maps';
       BTN_SET_LOAD_OPENRA:
@@ -5836,34 +5916,20 @@ begin
     begin
       Txt := '-';
       TW := Font.MeasureText(Txt);
-      ACanvas.DrawSimpleText(Txt,
-        Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-        Btn.Rect.Top + (Btn.Rect.Height + 10) * 0.5, Font, Paint);
+      ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 10) * 0.5, Font, Paint);
     end
     else if (Btn.ID = BTN_SET_CAMSPEED_PLUS) or (Btn.ID = BTN_SET_TOD_PLUS) then
     begin
       Txt := '+';
       TW := Font.MeasureText(Txt);
-      ACanvas.DrawSimpleText(Txt,
-        Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-        Btn.Rect.Top + (Btn.Rect.Height + 10) * 0.5, Font, Paint);
+      ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 10) * 0.5, Font, Paint);
     end
-    else if (((Btn.ID >= BTN_SET_STYLE_VOXEL) and (Btn.ID <= BTN_SET_WEATHER_SNOW))
-        or ((Btn.ID >= BTN_SET_FPS_FIRST) and (Btn.ID <= BTN_SET_FPS_LAST)))
-      and (Txt <> '') then
+    else if (((Btn.ID >= BTN_SET_STYLE_VOXEL) and (Btn.ID <= BTN_SET_WEATHER_SNOW)) or ((Btn.ID >= BTN_SET_FPS_FIRST) and (Btn.ID <= BTN_SET_FPS_LAST))) and (Txt <> '') then
     begin
       { compact selector cell: the label sits centred with no side state
         text; the active option carries a bright border and the cyan
         caption colour, inactive cells stay plain. }
-      if ((Btn.ID = BTN_SET_STYLE_VOXEL) and (S.RenderStyle = 0))
-        or ((Btn.ID = BTN_SET_STYLE_BRICK) and (S.RenderStyle = 1))
-        or ((Btn.ID = BTN_SET_STYLE_CLAY) and (S.RenderStyle = 2))
-        or ((Btn.ID = BTN_SET_WEATHER_AUTO) and (S.WeatherMode = 0))
-        or ((Btn.ID = BTN_SET_WEATHER_CLEAR) and (S.WeatherMode = 1))
-        or ((Btn.ID = BTN_SET_WEATHER_RAIN) and (S.WeatherMode = 2))
-        or ((Btn.ID = BTN_SET_WEATHER_SNOW) and (S.WeatherMode = 3))
-        or ((Btn.ID >= BTN_SET_FPS_FIRST) and (Btn.ID <= BTN_SET_FPS_LAST)
-          and (S.FpsCap = FPS_CAP_VALUES[Btn.ID - BTN_SET_FPS_FIRST])) then
+      if ((Btn.ID = BTN_SET_STYLE_VOXEL) and (S.RenderStyle = 0)) or ((Btn.ID = BTN_SET_STYLE_BRICK) and (S.RenderStyle = 1)) or ((Btn.ID = BTN_SET_STYLE_CLAY) and (S.RenderStyle = 2)) or ((Btn.ID = BTN_SET_WEATHER_AUTO) and (S.WeatherMode = 0)) or ((Btn.ID = BTN_SET_WEATHER_CLEAR) and (S.WeatherMode = 1)) or ((Btn.ID = BTN_SET_WEATHER_RAIN) and (S.WeatherMode = 2)) or ((Btn.ID = BTN_SET_WEATHER_SNOW) and (S.WeatherMode = 3)) or ((Btn.ID >= BTN_SET_FPS_FIRST) and (Btn.ID <= BTN_SET_FPS_LAST) and (S.FpsCap = FPS_CAP_VALUES[Btn.ID - BTN_SET_FPS_FIRST])) then
       begin
         Paint.Style := TSkPaintStyle.Stroke;
         Paint.StrokeWidth := 1.4;
@@ -5875,22 +5941,18 @@ begin
       else
         Paint.Color := $FFE6ECF5;
       TW := Font.MeasureText(Txt);
-      ACanvas.DrawSimpleText(Txt,
-        Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-        Btn.Rect.Top + (Btn.Rect.Height + 10) * 0.5, Font, Paint);
+      ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 10) * 0.5, Font, Paint);
     end
     else if Txt <> '' then
     begin
       // toggle row: caption left, state right (ON highlighted)
-      ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + 8,
-        Btn.Rect.Top + (Btn.Rect.Height + 10) * 0.5, Font, Paint);
+      ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + 8, Btn.Rect.Top + (Btn.Rect.Height + 10) * 0.5, Font, Paint);
       if Val = 'ON' then
         Paint.Color := $FF7FE0FF
       else
         Paint.Color := $FF7A8698;
       TW := SmallFont.MeasureText(Val);
-      ACanvas.DrawSimpleText(Val, Btn.Rect.Right - TW - 8,
-        Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
+      ACanvas.DrawSimpleText(Val, Btn.Rect.Right - TW - 8, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
     end;
   end;
   { Value labels centred between the +/- buttons of the two slider rows:
@@ -5901,28 +5963,25 @@ begin
     Btn := TB.Buttons[I];
     if Btn.ID = BTN_SET_CAMSPEED_MINUS then
     begin
-      Txt := Format('Cam Speed %.1f', [S.CameraSpeed]);
+      Txt := format('Cam Speed %.1f', [S.CameraSpeed]);
       TW := SmallFont.MeasureText(Txt);
       Paint.Color := $FFE6ECF5;
-      ACanvas.DrawSimpleText(Txt, Btn.Rect.Right + 4,
-        Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
+      ACanvas.DrawSimpleText(Txt, Btn.Rect.Right + 4, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
     end
     else if Btn.ID = BTN_SET_TOD_MINUS then
     begin
-      Txt := Format('Time %.1f h', [S.TimeOfDay]);
+      Txt := format('Time %.1f h', [S.TimeOfDay]);
       TW := SmallFont.MeasureText(Txt);
       Paint.Color := $FFE6ECF5;
-      ACanvas.DrawSimpleText(Txt, Btn.Rect.Right + 4,
-        Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
+      ACanvas.DrawSimpleText(Txt, Btn.Rect.Right + 4, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
     end
     else if Btn.ID = BTN_SET_FPS_30 then
     begin
       { row caption above the FPS cells, centred over the whole row }
-      Txt := Format('FPS (%d)', [S.FpsCap]);
+      Txt := format('FPS (%d)', [S.FpsCap]);
       TW := SmallFont.MeasureText(Txt);
       Paint.Color := $FFE6ECF5;
-      ACanvas.DrawSimpleText(Txt, Btn.Rect.Left,
-        Btn.Rect.Top - 2, SmallFont, Paint);
+      ACanvas.DrawSimpleText(Txt, Btn.Rect.Left, Btn.Rect.Top - 2, SmallFont, Paint);
     end;
   end;
 end;
@@ -5996,7 +6055,7 @@ begin
   end;
   // Status feedback: was the last move order routed or not?
   if FGame.LastPathFound then
-    LastPathText := Format('last path %d wp', [FGame.LastPathLen])
+    LastPathText := format('last path %d wp', [FGame.LastPathLen])
   else
     LastPathText := 'no path';
   { Own rocket silo state (worker thread - the HUD and the pending mode gate
@@ -6023,65 +6082,56 @@ begin
     Paint.Color := $C0101420;
     ACanvas.DrawRoundRect(InfoRect, 6, 6, Paint);
     Paint.Color := TAlphaColors.White;
-    ACanvas.DrawSimpleText(Format('Catling Command | Skia + OpenGL 4.3 | 3D Falling Sand %dx%dx%d | %d FPS',
-      [FGridX, FGridY, FGridZ, GetRealFPS]), InfoRect.Left + 8, 24, Font, Paint);
+    ACanvas.DrawSimpleText(format('Catling Command | Skia + OpenGL 4.3 | 3D Falling Sand %dx%dx%d | %d FPS', [FGridX, FGridY, FGridZ, GetRealFPS]), InfoRect.Left + 8, 24, Font, Paint);
   end;
   Paint.Color := $FFB8C4D8;
   case ModeL of
     sbmBuild:
-    begin
+      begin
       // The status line also reports how many units are selected and
       // whether the last move order found an A* path (and its length).
-      if SelTool then
-      begin
-        if FGame.AnySelectedCatlingDigging then
-          Txt := Format('SELECT/SHOOT | DIGGING | sel %d | %s | You %d / AI %d',
-            [FGame.SelectedCount, LastPathText, FGame.PlayerUnitCount, FGame.EnemyUnitCount])
+        if SelTool then
+        begin
+          if FGame.AnySelectedCatlingDigging then
+            Txt := format('SELECT/SHOOT | DIGGING | sel %d | %s | You %d / AI %d', [FGame.SelectedCount, LastPathText, FGame.PlayerUnitCount, FGame.EnemyUnitCount])
+          else
+            Txt := format('SELECT/SHOOT | sel %d | %s | You %d / AI %d', [FGame.SelectedCount, LastPathText, FGame.PlayerUnitCount, FGame.EnemyUnitCount]);
+        end
         else
-          Txt := Format('SELECT/SHOOT | sel %d | %s | You %d / AI %d',
-            [FGame.SelectedCount, LastPathText, FGame.PlayerUnitCount, FGame.EnemyUnitCount]);
-      end
-      else
-        Txt := Format('%s brush %d | sel %d | %s | Shift+LMB select | RMB order | You %d / AI %d',
-          [GetMaterialName(SelMat), BR, FGame.SelectedCount, LastPathText,
-           FGame.PlayerUnitCount, FGame.EnemyUnitCount]);
-    end;
+          Txt := format('%s brush %d | sel %d | %s | Shift+LMB select | RMB order | You %d / AI %d', [GetMaterialName(SelMat), BR, FGame.SelectedCount, LastPathText, FGame.PlayerUnitCount, FGame.EnemyUnitCount]);
+      end;
     sbmMortar:
-    begin
+      begin
       { The ROCKET SILO gates the mortar - the mortar button / mode stay locked
         (greyed out, see the button painters) and the status line clearly
         says "SILO LOST" while the own silo is destroyed; a Reset / new
         arena rebuilds it. }
-      if SiloOK then
-        Txt := Format('MORTAR | charge: %s | LMB fire | silo OK | You %d / AI %d',
-          [CHARGE_CAPTIONS[ChargeL], FGame.PlayerUnitCount, FGame.EnemyUnitCount])
-      else
-        Txt := Format('MORTAR | charge: %s | SILO LOST - rebuild the silo! | You %d / AI %d',
-          [CHARGE_CAPTIONS[ChargeL], FGame.PlayerUnitCount, FGame.EnemyUnitCount]);
-    end;
+        if SiloOK then
+          Txt := format('MORTAR | charge: %s | LMB fire | silo OK | You %d / AI %d', [CHARGE_CAPTIONS[ChargeL], FGame.PlayerUnitCount, FGame.EnemyUnitCount])
+        else
+          Txt := format('MORTAR | charge: %s | SILO LOST - rebuild the silo! | You %d / AI %d', [CHARGE_CAPTIONS[ChargeL], FGame.PlayerUnitCount, FGame.EnemyUnitCount]);
+      end;
     sbmHeli:
-    begin
+      begin
       // the heli is always available - the respawn does not depend on
       // a standing heli pad module.
-      if FGame.Heli.Alive then
-        Txt := Format('HELI | WASD fly Q/E up-down P/O throttle R rockets | HP %d/%d',
-          [FGame.Heli.HP, FGame.Heli.MaxHP])
-      else
-        Txt := 'HELI DOWN - respawning at base...';
-    end;
+        if FGame.Heli.Alive then
+          Txt := format('HELI | WASD fly Q/E up-down P/O throttle R rockets | HP %d/%d', [FGame.Heli.HP, FGame.Heli.MaxHP])
+        else
+          Txt := 'HELI DOWN - respawning at base...';
+      end;
     sbmDig:
-    begin
+      begin
       { The DIG TOOL target mode - a short left click orders a hide hole, a left
         drag orders a tunnel from start to end; Esc or a right click
         cancels the mode without an order. }
-      Txt := Format('DIG TOOL | LMB click = hide hole | LMB drag = tunnel | sel %d catlings | Esc / RMB cancel',
-        [FGame.SelectedCount]);
-    end;
+        Txt := format('DIG TOOL | LMB click = hide hole | LMB drag = tunnel | sel %d catlings | Esc / RMB cancel', [FGame.SelectedCount]);
+      end;
   else
-  begin
+    begin
     // Only Build: enemy AI, spawns and fire are completely off
-    Txt := 'ONLY BUILD | no AI, no spawns, no shelling | build + physics | F1-F4 mode';
-  end;
+      Txt := 'ONLY BUILD | no AI, no spawns, no shelling | build + physics | F1-F4 mode';
+    end;
   end;
   { Direct-control status line replaces the mode line while a unit is taken
       over - the player sees WHICH unit they steer plus the BURIED warning
@@ -6092,11 +6142,9 @@ begin
     if CU <> nil then
     begin
       if (CU.Kind = sukTank) and CU.Buried then
-        Txt := Format('CONTROL %s | BURIED - catlings must dig it free! | HP %d/%d',
-          [TSbxUnit.KindName(CU.Kind), Round(CU.HP), Round(CU.MaxHP)])
+        Txt := format('CONTROL %s | BURIED - catlings must dig it free! | HP %d/%d', [TSbxUnit.KindName(CU.Kind), Round(CU.HP), Round(CU.MaxHP)])
       else if CU.Kind = sukSoldier then
-        Txt := Format('CONTROL Catling | WASD walk | LMB laser | RMB/E/G dig | V freak-out/vomit',
-          [])
+        Txt := format('CONTROL Catling | WASD walk | LMB laser | RMB/E/G dig | V freak-out/vomit', [])
       else if CU.Kind = sukTank then
         Txt := 'CONTROL Tank | WASD drive | mouse = turret | LMB cannon'
       else
@@ -6131,8 +6179,7 @@ begin
     TW := Font.MeasureText(Txt);
     Paint.Style := TSkPaintStyle.Fill;
     Paint.Color := $D8101420;
-    ACanvas.DrawRoundRect(RectF((ViewW - TW) * 0.5 - 12, 52,
-      (ViewW + TW) * 0.5 + 12, 74), 5, 5, Paint);
+    ACanvas.DrawRoundRect(RectF((ViewW - TW) * 0.5 - 12, 52, (ViewW + TW) * 0.5 + 12, 74), 5, 5, Paint);
     Paint.Color := $FFE6C87A;
     ACanvas.DrawSimpleText(Txt, (ViewW - TW) * 0.5, 68, SmallFont, Paint);
   end;
@@ -6213,21 +6260,18 @@ begin
       Paint.Color := $B8E8C860
     else
       Paint.Color := $B8FF5040;
-    ACanvas.DrawRect(RectF(HPRect.Left + 1, HPRect.Top + 1,
-      HPRect.Left + 1 + (HPRect.Width - 2) * HPFrac, HPRect.Bottom - 1), Paint);
+    ACanvas.DrawRect(RectF(HPRect.Left + 1, HPRect.Top + 1, HPRect.Left + 1 + (HPRect.Width - 2) * HPFrac, HPRect.Bottom - 1), Paint);
     { kind tag + health points over the fill }
     Paint.Color := $DCE6ECF5;
-    Txt := Format('%s %d/%d', [TSbxUnit.KindName(U2.Kind), Round(U2.HP), Round(U2.MaxHP)]);
-    ACanvas.DrawSimpleText(Txt, HPRect.Left + 5,
-      HPRect.Top + HPRect.Height - 2.0, SmallFont, Paint);
+    Txt := format('%s %d/%d', [TSbxUnit.KindName(U2.Kind), Round(U2.HP), Round(U2.MaxHP)]);
+    ACanvas.DrawSimpleText(Txt, HPRect.Left + 5, HPRect.Top + HPRect.Height - 2.0, SmallFont, Paint);
   end;
   if HPShown > 0 then
   begin
     { section header above the stack }
     Paint.Style := TSkPaintStyle.Fill;
     Paint.Color := $DCB8C4D8;
-    ACanvas.DrawSimpleText(Format('SELECTED %d', [HPShown]),
-      HPCornerLeft + 8, HPTop - 4.0, SmallFont, Paint);
+    ACanvas.DrawSimpleText(format('SELECTED %d', [HPShown]), HPCornerLeft + 8, HPTop - 4.0, SmallFont, Paint);
     { the stack never grows past the first 12 selected units; the count
       header reports anything beyond }
   end;
@@ -6241,224 +6285,8 @@ begin
     Btn := TB.Buttons[I];
     case Btn.Kind of
       TPowderButtonKind.bkDock:
-      begin
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FF232C3C;
-        ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        if Btn.ID = HoverID then
-        begin
-          Paint.Style := TSkPaintStyle.Stroke;
-          Paint.StrokeWidth := 1.5;
-          Paint.Color := $A0FFFFFF;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        end;
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FFE6ECF5;
-        if SideRight then
-          DockLabel := '<< Dock Left'
-        else
-          DockLabel := 'Dock Right >>';
-        TW := SmallFont.MeasureText(DockLabel);
-        ACanvas.DrawSimpleText(DockLabel,
-          Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-          Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5,
-          SmallFont, Paint);
-      end;
-
-      TPowderButtonKind.bkMaterial:
-      begin
-        // Card background
-        if MATERIAL_BUTTONS[Btn.ID].Mat = SelMat then
         begin
           Paint.Style := TSkPaintStyle.Fill;
-          Paint.Color := $FF26334A;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-          Paint.Style := TSkPaintStyle.Stroke;
-          Paint.StrokeWidth := 1.5;
-          Paint.Color := $FFE0E8F5;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        end
-        else
-        begin
-          Paint.Style := TSkPaintStyle.Fill;
-          Paint.Color := $FF18202E;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-          if Btn.ID = HoverID then
-          begin
-            Paint.Style := TSkPaintStyle.Stroke;
-            Paint.StrokeWidth := 1.2;
-            Paint.Color := $80FFFFFF;
-            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-          end;
-        end;
-
-        // Swatch (14x14 rounded square, left side of card)
-        SwatchRect := RectF(
-          Btn.Rect.Left + 6,
-          Btn.Rect.Top + (Btn.Rect.Height - 14) / 2,
-          Btn.Rect.Left + 20,
-          Btn.Rect.Top + (Btn.Rect.Height + 14) / 2);
-        SwatchColor := MATERIAL_BUTTONS[Btn.ID].Swatch;
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := SwatchColor;
-        ACanvas.DrawRoundRect(SwatchRect, 3, 3, Paint);
-        // 1px border: darker for light swatches, subtle white for dark
-        Paint.Style := TSkPaintStyle.Stroke;
-        Paint.StrokeWidth := 1;
-        if IsLightColor(SwatchColor) then
-          Paint.Color := $C0202830
-        else
-          Paint.Color := $60FFFFFF;
-        ACanvas.DrawRoundRect(SwatchRect, 3, 3, Paint);
-
-        // Full material name, right of swatch
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FFF2F6FC;
-        CaptionRect := RectF(SwatchRect.Right + 6, Btn.Rect.Top,
-          Btn.Rect.Right - 4, Btn.Rect.Bottom);
-        Txt := GetMaterialName(MATERIAL_BUTTONS[Btn.ID].Mat);
-        ACanvas.DrawSimpleText(Txt, CaptionRect.Left,
-          CaptionRect.Top + (CaptionRect.Height + 11) * 0.5 - 1,
-          MatFont, Paint);
-      end;
-
-      TPowderButtonKind.bkBrushMinus:
-      begin
-        BrushMinusRect := Btn.Rect;
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FF232C3C;
-        ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        if Btn.ID = HoverID then
-        begin
-          Paint.Style := TSkPaintStyle.Stroke;
-          Paint.StrokeWidth := 1.5;
-          Paint.Color := $A0FFFFFF;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        end;
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FFE6ECF5;
-        TW := MatFont.MeasureText('-');
-        ACanvas.DrawSimpleText('-',
-          Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-          Btn.Rect.Top + (Btn.Rect.Height + 11) * 0.5,
-          MatFont, Paint);
-      end;
-
-      TPowderButtonKind.bkBrushPlus:
-      begin
-        BrushPlusRect := Btn.Rect;
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FF232C3C;
-        ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        if Btn.ID = HoverID then
-        begin
-          Paint.Style := TSkPaintStyle.Stroke;
-          Paint.StrokeWidth := 1.5;
-          Paint.Color := $A0FFFFFF;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        end;
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FFE6ECF5;
-        TW := MatFont.MeasureText('+');
-        ACanvas.DrawSimpleText('+',
-          Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-          Btn.Rect.Top + (Btn.Rect.Height + 11) * 0.5,
-          MatFont, Paint);
-      end;
-
-      TPowderButtonKind.bkReset:
-      begin
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FF232C3C;
-        ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        if Btn.ID = HoverID then
-        begin
-          Paint.Style := TSkPaintStyle.Stroke;
-          Paint.StrokeWidth := 1.5;
-          Paint.Color := $A0FFFFFF;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        end;
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FFE6ECF5;
-        TW := MatFont.MeasureText('Reset Level');
-        ACanvas.DrawSimpleText('Reset Level',
-          Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-          Btn.Rect.Top + (Btn.Rect.Height + 11) * 0.5,
-          MatFont, Paint);
-      end;
-
-      TPowderButtonKind.bkWorld:
-      begin
-        // world combo row: [-] / active size label / [+], all in the
-        // same dark card style as the brush row. The middle field opens the
-        // dropdown list (DrawWorldCombo renders it over the play field).
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FF232C3C;
-        ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        if Btn.ID = HoverID then
-        begin
-          Paint.Style := TSkPaintStyle.Stroke;
-          Paint.StrokeWidth := 1.5;
-          Paint.Color := $A0FFFFFF;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        end;
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FFE6ECF5;
-        if Btn.ID = BTN_WORLD_FIRST then
-          Txt := '-'
-        else if Btn.ID = BTN_WORLD_FIRST + 1 then
-          Txt := '+'
-        else
-        begin
-          // closed combo: active size + a small dropdown arrow
-          Txt := WORLD_CAPTIONS[GP];
-          TW := SmallFont.MeasureText(Txt);
-          ACanvas.DrawSimpleText(Txt,
-            Btn.Rect.Left + (Btn.Rect.Width - TW - 10) * 0.5,
-            Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5,
-            SmallFont, Paint);
-          Paint.Style := TSkPaintStyle.Stroke;
-          Paint.StrokeWidth := 1.2;
-          Paint.Color := $FFE6ECF5;
-          // small triangle pointing down
-          ACanvas.DrawLine(
-            PointF(Btn.Rect.Right - 14, Btn.Rect.Top + Btn.Rect.Height * 0.4),
-            PointF(Btn.Rect.Right - 10, Btn.Rect.Top + Btn.Rect.Height * 0.4), Paint);
-          ACanvas.DrawLine(
-            PointF(Btn.Rect.Right - 10, Btn.Rect.Top + Btn.Rect.Height * 0.4),
-            PointF(Btn.Rect.Right - 12, Btn.Rect.Top + Btn.Rect.Height * 0.6), Paint);
-          ACanvas.DrawLine(
-            PointF(Btn.Rect.Right - 12, Btn.Rect.Top + Btn.Rect.Height * 0.6),
-            PointF(Btn.Rect.Right - 14, Btn.Rect.Top + Btn.Rect.Height * 0.4), Paint);
-          Paint.Style := TSkPaintStyle.Fill;
-          Txt := ''; // drawn the label already - skip the shared text output
-        end;
-        if Txt <> '' then
-        begin
-          TW := MatFont.MeasureText(Txt);
-          ACanvas.DrawSimpleText(Txt,
-            Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-            Btn.Rect.Top + (Btn.Rect.Height + 11) * 0.5,
-            MatFont, Paint);
-        end;
-      end;
-
-      TPowderButtonKind.bkSelect:
-      begin
-        // combined Select / Shoot command tool (toggle). Active = highlighted
-        // like the selected material.
-        Paint.Style := TSkPaintStyle.Fill;
-        if SelTool then
-        begin
-          Paint.Color := $FF26334A;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-          Paint.Style := TSkPaintStyle.Stroke;
-          Paint.StrokeWidth := 1.5;
-          Paint.Color := $FFE0E8F5;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        end
-        else
-        begin
           Paint.Color := $FF232C3C;
           ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
           if Btn.ID = HoverID then
@@ -6468,60 +6296,341 @@ begin
             Paint.Color := $A0FFFFFF;
             ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
           end;
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FFE6ECF5;
+          if SideRight then
+            DockLabel := '<< Dock Left'
+          else
+            DockLabel := 'Dock Right >>';
+          TW := SmallFont.MeasureText(DockLabel);
+          ACanvas.DrawSimpleText(DockLabel, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
         end;
+
+      TPowderButtonKind.bkMaterial:
+        begin
+        // Card background
+          if MATERIAL_BUTTONS[Btn.ID].Mat = SelMat then
+          begin
+            Paint.Style := TSkPaintStyle.Fill;
+            Paint.Color := $FF26334A;
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+            Paint.Style := TSkPaintStyle.Stroke;
+            Paint.StrokeWidth := 1.5;
+            Paint.Color := $FFE0E8F5;
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+          end
+          else
+          begin
+            Paint.Style := TSkPaintStyle.Fill;
+            Paint.Color := $FF18202E;
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+            if Btn.ID = HoverID then
+            begin
+              Paint.Style := TSkPaintStyle.Stroke;
+              Paint.StrokeWidth := 1.2;
+              Paint.Color := $80FFFFFF;
+              ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+            end;
+          end;
+
+        // Swatch (14x14 rounded square, left side of card)
+          SwatchRect := RectF(Btn.Rect.Left + 6, Btn.Rect.Top + (Btn.Rect.Height - 14) / 2, Btn.Rect.Left + 20, Btn.Rect.Top + (Btn.Rect.Height + 14) / 2);
+          SwatchColor := MATERIAL_BUTTONS[Btn.ID].Swatch;
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := SwatchColor;
+          ACanvas.DrawRoundRect(SwatchRect, 3, 3, Paint);
+        // 1px border: darker for light swatches, subtle white for dark
+          Paint.Style := TSkPaintStyle.Stroke;
+          Paint.StrokeWidth := 1;
+          if IsLightColor(SwatchColor) then
+            Paint.Color := $C0202830
+          else
+            Paint.Color := $60FFFFFF;
+          ACanvas.DrawRoundRect(SwatchRect, 3, 3, Paint);
+
+        // Full material name, right of swatch
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FFF2F6FC;
+          CaptionRect := RectF(SwatchRect.Right + 6, Btn.Rect.Top, Btn.Rect.Right - 4, Btn.Rect.Bottom);
+          Txt := GetMaterialName(MATERIAL_BUTTONS[Btn.ID].Mat);
+          ACanvas.DrawSimpleText(Txt, CaptionRect.Left, CaptionRect.Top + (CaptionRect.Height + 11) * 0.5 - 1, MatFont, Paint);
+        end;
+
+      TPowderButtonKind.bkBrushMinus:
+        begin
+          BrushMinusRect := Btn.Rect;
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FF232C3C;
+          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+          if Btn.ID = HoverID then
+          begin
+            Paint.Style := TSkPaintStyle.Stroke;
+            Paint.StrokeWidth := 1.5;
+            Paint.Color := $A0FFFFFF;
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+          end;
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FFE6ECF5;
+          TW := MatFont.MeasureText('-');
+          ACanvas.DrawSimpleText('-', Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 11) * 0.5, MatFont, Paint);
+        end;
+
+      TPowderButtonKind.bkBrushPlus:
+        begin
+          BrushPlusRect := Btn.Rect;
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FF232C3C;
+          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+          if Btn.ID = HoverID then
+          begin
+            Paint.Style := TSkPaintStyle.Stroke;
+            Paint.StrokeWidth := 1.5;
+            Paint.Color := $A0FFFFFF;
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+          end;
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FFE6ECF5;
+          TW := MatFont.MeasureText('+');
+          ACanvas.DrawSimpleText('+', Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 11) * 0.5, MatFont, Paint);
+        end;
+
+      TPowderButtonKind.bkReset:
+        begin
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FF232C3C;
+          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+          if Btn.ID = HoverID then
+          begin
+            Paint.Style := TSkPaintStyle.Stroke;
+            Paint.StrokeWidth := 1.5;
+            Paint.Color := $A0FFFFFF;
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+          end;
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FFE6ECF5;
+          TW := MatFont.MeasureText('Reset Level');
+          ACanvas.DrawSimpleText('Reset Level', Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 11) * 0.5, MatFont, Paint);
+        end;
+
+      TPowderButtonKind.bkWorld:
+        begin
+        // world combo row: [-] / active size label / [+], all in the
+        // same dark card style as the brush row. The middle field opens the
+        // dropdown list (DrawWorldCombo renders it over the play field).
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FF232C3C;
+          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+          if Btn.ID = HoverID then
+          begin
+            Paint.Style := TSkPaintStyle.Stroke;
+            Paint.StrokeWidth := 1.5;
+            Paint.Color := $A0FFFFFF;
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+          end;
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FFE6ECF5;
+          if Btn.ID = BTN_WORLD_FIRST then
+            Txt := '-'
+          else if Btn.ID = BTN_WORLD_FIRST + 1 then
+            Txt := '+'
+          else
+          begin
+          // closed combo: active size + a small dropdown arrow
+            Txt := WORLD_CAPTIONS[GP];
+            TW := SmallFont.MeasureText(Txt);
+            ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW - 10) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
+            Paint.Style := TSkPaintStyle.Stroke;
+            Paint.StrokeWidth := 1.2;
+            Paint.Color := $FFE6ECF5;
+          // small triangle pointing down
+            ACanvas.DrawLine(PointF(Btn.Rect.Right - 14, Btn.Rect.Top + Btn.Rect.Height * 0.4), PointF(Btn.Rect.Right - 10, Btn.Rect.Top + Btn.Rect.Height * 0.4), Paint);
+            ACanvas.DrawLine(PointF(Btn.Rect.Right - 10, Btn.Rect.Top + Btn.Rect.Height * 0.4), PointF(Btn.Rect.Right - 12, Btn.Rect.Top + Btn.Rect.Height * 0.6), Paint);
+            ACanvas.DrawLine(PointF(Btn.Rect.Right - 12, Btn.Rect.Top + Btn.Rect.Height * 0.6), PointF(Btn.Rect.Right - 14, Btn.Rect.Top + Btn.Rect.Height * 0.4), Paint);
+            Paint.Style := TSkPaintStyle.Fill;
+            Txt := ''; // drawn the label already - skip the shared text output
+          end;
+          if Txt <> '' then
+          begin
+            TW := MatFont.MeasureText(Txt);
+            ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 11) * 0.5, MatFont, Paint);
+          end;
+        end;
+
+      TPowderButtonKind.bkSelect:
+        begin
+        // combined Select / Shoot command tool (toggle). Active = highlighted
+        // like the selected material.
+          Paint.Style := TSkPaintStyle.Fill;
+          if SelTool then
+          begin
+            Paint.Color := $FF26334A;
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+            Paint.Style := TSkPaintStyle.Stroke;
+            Paint.StrokeWidth := 1.5;
+            Paint.Color := $FFE0E8F5;
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+          end
+          else
+          begin
+            Paint.Color := $FF232C3C;
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+            if Btn.ID = HoverID then
+            begin
+              Paint.Style := TSkPaintStyle.Stroke;
+              Paint.StrokeWidth := 1.5;
+              Paint.Color := $A0FFFFFF;
+              ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+            end;
+          end;
         // drawn icon: small selection square with a crosshair inside
-        IcoR := RectF(Btn.Rect.Left + 7,
-          Btn.Rect.Top + (Btn.Rect.Height - 13) * 0.5,
-          Btn.Rect.Left + 20,
-          Btn.Rect.Top + (Btn.Rect.Height + 13) * 0.5);
-        Paint.Style := TSkPaintStyle.Stroke;
-        Paint.StrokeWidth := 1.5;
-        Paint.Color := $FF7FE0FF;
-        ACanvas.DrawRect(IcoR, Paint);
+          IcoR := RectF(Btn.Rect.Left + 7, Btn.Rect.Top + (Btn.Rect.Height - 13) * 0.5, Btn.Rect.Left + 20, Btn.Rect.Top + (Btn.Rect.Height + 13) * 0.5);
+          Paint.Style := TSkPaintStyle.Stroke;
+          Paint.StrokeWidth := 1.5;
+          Paint.Color := $FF7FE0FF;
+          ACanvas.DrawRect(IcoR, Paint);
         // crosshair through the icon centre (gaps around the centre dot)
-        ACanvas.DrawLine(
-          PointF(IcoR.Left, IcoR.CenterPoint.Y),
-          PointF(IcoR.Left + 4, IcoR.CenterPoint.Y), Paint);
-        ACanvas.DrawLine(
-          PointF(IcoR.Right - 4, IcoR.CenterPoint.Y),
-          PointF(IcoR.Right, IcoR.CenterPoint.Y), Paint);
-        ACanvas.DrawLine(
-          PointF(IcoR.CenterPoint.X, IcoR.Top),
-          PointF(IcoR.CenterPoint.X, IcoR.Top + 4), Paint);
-        ACanvas.DrawLine(
-          PointF(IcoR.CenterPoint.X, IcoR.Bottom - 4),
-          PointF(IcoR.CenterPoint.X, IcoR.Bottom), Paint);
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FF7FE0FF;
-        ACanvas.DrawCircle(IcoR.CenterPoint, 1.6, Paint);
+          ACanvas.DrawLine(PointF(IcoR.Left, IcoR.CenterPoint.Y), PointF(IcoR.Left + 4, IcoR.CenterPoint.Y), Paint);
+          ACanvas.DrawLine(PointF(IcoR.Right - 4, IcoR.CenterPoint.Y), PointF(IcoR.Right, IcoR.CenterPoint.Y), Paint);
+          ACanvas.DrawLine(PointF(IcoR.CenterPoint.X, IcoR.Top), PointF(IcoR.CenterPoint.X, IcoR.Top + 4), Paint);
+          ACanvas.DrawLine(PointF(IcoR.CenterPoint.X, IcoR.Bottom - 4), PointF(IcoR.CenterPoint.X, IcoR.Bottom), Paint);
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FF7FE0FF;
+          ACanvas.DrawCircle(IcoR.CenterPoint, 1.6, Paint);
         // label
-        Paint.Color := $FFE6ECF5;
-        Txt := 'Select';
-        TW := MatFont.MeasureText(Txt);
-        ACanvas.DrawSimpleText(Txt,
-          IcoR.Right + 8,
-          Btn.Rect.Top + (Btn.Rect.Height + 11) * 0.5,
-          MatFont, Paint);
-      end;
+          Paint.Color := $FFE6ECF5;
+          Txt := 'Select';
+          TW := MatFont.MeasureText(Txt);
+          ACanvas.DrawSimpleText(Txt, IcoR.Right + 8, Btn.Rect.Top + (Btn.Rect.Height + 11) * 0.5, MatFont, Paint);
+        end;
 
       TPowderButtonKind.bkDig:
-      begin
+        begin
         { The compact "Dig" button beside Select - a small shovel glyph plus the
           label. Highlighted while the dig order is armed (waiting for the
           field click) or while selected catlings are actively digging. Same
           dark card style, just narrower. }
-        Paint.Style := TSkPaintStyle.Fill;
-        if DigActive then
-        begin
-          Paint.Color := $FF26334A;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+          Paint.Style := TSkPaintStyle.Fill;
+          if DigActive then
+          begin
+            Paint.Color := $FF26334A;
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+            Paint.Style := TSkPaintStyle.Stroke;
+            Paint.StrokeWidth := 1.5;
+            Paint.Color := $FFE0E8F5;
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+          end
+          else
+          begin
+            Paint.Color := $FF232C3C;
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+            if Btn.ID = HoverID then
+            begin
+              Paint.Style := TSkPaintStyle.Stroke;
+              Paint.StrokeWidth := 1.5;
+              Paint.Color := $A0FFFFFF;
+              ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+            end;
+          end;
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FFE8B050;
+        { small shovel glyph: handle line + blade triangle }
+          IcoR := RectF(Btn.Rect.Left + 4, Btn.Rect.Top + (Btn.Rect.Height - 11) * 0.5, Btn.Rect.Left + 14, Btn.Rect.Top + (Btn.Rect.Height + 11) * 0.5);
           Paint.Style := TSkPaintStyle.Stroke;
-          Paint.StrokeWidth := 1.5;
-          Paint.Color := $FFE0E8F5;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        end
-        else
+          Paint.StrokeWidth := 1.4;
+          ACanvas.DrawLine(PointF(IcoR.Left + 2, IcoR.Bottom - 2), PointF(IcoR.Right - 2, IcoR.Top + 2), Paint);
+          Paint.Style := TSkPaintStyle.Fill;
+          ACanvas.DrawCircle(PointF(IcoR.Right - 2, IcoR.Top + 2), 2.0, Paint);
+          Paint.Color := $FFE6ECF5;
+          Txt := 'Dig';
+          TW := SmallFont.MeasureText(Txt);
+          ACanvas.DrawSimpleText(Txt, IcoR.Right + 3, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
+          Paint.Style := TSkPaintStyle.Fill;
+        end;
+
+      TPowderButtonKind.bkCharge:
         begin
+        // mortar charge cell; the selected charge is highlighted
+          Paint.Style := TSkPaintStyle.Fill;
+          if Btn.ID - BTN_CHARGE_FIRST = ChargeL then
+          begin
+            Paint.Color := $FF26334A;
+            ACanvas.DrawRoundRect(Btn.Rect, 3, 3, Paint);
+            Paint.Style := TSkPaintStyle.Stroke;
+            Paint.StrokeWidth := 1.4;
+            Paint.Color := $FFE0E8F5;
+            ACanvas.DrawRoundRect(Btn.Rect, 3, 3, Paint);
+          end
+          else
+          begin
+            Paint.Color := $FF232C3C;
+            ACanvas.DrawRoundRect(Btn.Rect, 3, 3, Paint);
+            if Btn.ID = HoverID then
+            begin
+              Paint.Style := TSkPaintStyle.Stroke;
+              Paint.StrokeWidth := 1.2;
+              Paint.Color := $80FFFFFF;
+              ACanvas.DrawRoundRect(Btn.Rect, 3, 3, Paint);
+            end;
+          end;
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FFE6ECF5;
+          Txt := CHARGE_CAPTIONS[Btn.ID - BTN_CHARGE_FIRST];
+          TW := SmallFont.MeasureText(Txt);
+          ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
+        end;
+
+      TPowderButtonKind.bkMode:
+        begin
+        { The MORTAR mode button is LOCKED while the own rocket silo is destroyed -
+          it is greyed out (dimmed card, no hover highlight) and
+          ApplyPendingGameActions rejects entering sbmMortar anyway; the
+          status line shows "SILO LOST". }
+          if (Btn.ID - BTN_MODE_FIRST = Ord(sbmMortar)) and (not SiloOK) then
+          begin
+            Paint.Style := TSkPaintStyle.Fill;
+            Paint.Color := $FF161A22;   // dimmed "locked" card
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+            Paint.Color := $FF5A6270;   // dimmed text
+            Txt := MODE_CAPTIONS[Btn.ID - BTN_MODE_FIRST];
+            TW := SmallFont.MeasureText(Txt);
+            ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
+          end
+          else
+          begin
+            Paint.Style := TSkPaintStyle.Fill;
+            if Btn.ID - BTN_MODE_FIRST = Ord(ModeL) then
+            begin
+            // active mode: highlighted like the selected material
+              Paint.Color := $FF26334A;
+              ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+              Paint.Style := TSkPaintStyle.Stroke;
+              Paint.StrokeWidth := 1.5;
+              Paint.Color := $FFE0E8F5;
+              ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+            end
+            else
+            begin
+              Paint.Color := $FF232C3C;
+              ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+              if Btn.ID = HoverID then
+              begin
+                Paint.Style := TSkPaintStyle.Stroke;
+                Paint.StrokeWidth := 1.5;
+                Paint.Color := $A0FFFFFF;
+                ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+              end;
+            end;
+            Paint.Style := TSkPaintStyle.Fill;
+            Paint.Color := $FFE6ECF5;
+            Txt := MODE_CAPTIONS[Btn.ID - BTN_MODE_FIRST];
+            TW := SmallFont.MeasureText(Txt);
+            ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
+          end;
+        end;
+
+      TPowderButtonKind.bkSpawn:
+        begin
+          Paint.Style := TSkPaintStyle.Fill;
           Paint.Color := $FF232C3C;
           ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
           if Btn.ID = HoverID then
@@ -6531,91 +6640,93 @@ begin
             Paint.Color := $A0FFFFFF;
             ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
           end;
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FFE6ECF5;
+          if Btn.ID = BTN_SPAWN_TANK then
+            Txt := 'Tank +'
+          else if Btn.ID = BTN_SPAWN_HELI then
+            Txt := 'Heli +'       // the heli spawn button
+          else
+            Txt := 'Catling +';   // the infantry (catling) spawn button
+          TW := SmallFont.MeasureText(Txt);
+          ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
         end;
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FFE8B050;
-        { small shovel glyph: handle line + blade triangle }
-        IcoR := RectF(Btn.Rect.Left + 4,
-          Btn.Rect.Top + (Btn.Rect.Height - 11) * 0.5,
-          Btn.Rect.Left + 14,
-          Btn.Rect.Top + (Btn.Rect.Height + 11) * 0.5);
-        Paint.Style := TSkPaintStyle.Stroke;
-        Paint.StrokeWidth := 1.4;
-        ACanvas.DrawLine(
-          PointF(IcoR.Left + 2, IcoR.Bottom - 2),
-          PointF(IcoR.Right - 2, IcoR.Top + 2), Paint);
-        Paint.Style := TSkPaintStyle.Fill;
-        ACanvas.DrawCircle(PointF(IcoR.Right - 2, IcoR.Top + 2), 2.0, Paint);
-        Paint.Color := $FFE6ECF5;
-        Txt := 'Dig';
-        TW := SmallFont.MeasureText(Txt);
-        ACanvas.DrawSimpleText(Txt,
-          IcoR.Right + 3,
-          Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5,
-          SmallFont, Paint);
-        Paint.Style := TSkPaintStyle.Fill;
-      end;
 
-      TPowderButtonKind.bkCharge:
-      begin
-        // mortar charge cell; the selected charge is highlighted
-        Paint.Style := TSkPaintStyle.Fill;
-        if Btn.ID - BTN_CHARGE_FIRST = ChargeL then
+      TPowderButtonKind.bkUnitControl:
         begin
-          Paint.Color := $FF26334A;
-          ACanvas.DrawRoundRect(Btn.Rect, 3, 3, Paint);
-          Paint.Style := TSkPaintStyle.Stroke;
-          Paint.StrokeWidth := 1.4;
-          Paint.Color := $FFE0E8F5;
-          ACanvas.DrawRoundRect(Btn.Rect, 3, 3, Paint);
-        end
-        else
-        begin
-          Paint.Color := $FF232C3C;
-          ACanvas.DrawRoundRect(Btn.Rect, 3, 3, Paint);
-          if Btn.ID = HoverID then
+        { "Unit Control" - the group header above the spawn row. The warm
+          cyan fill marks the unit cluster; a bright frame shows while the
+          selection tool is active. }
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FF2A6B7A;
+          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+          if FSelectTool or (Btn.ID = HoverID) then
           begin
             Paint.Style := TSkPaintStyle.Stroke;
-            Paint.StrokeWidth := 1.2;
-            Paint.Color := $80FFFFFF;
-            ACanvas.DrawRoundRect(Btn.Rect, 3, 3, Paint);
+            Paint.StrokeWidth := 1.6;
+            if FSelectTool then
+              Paint.Color := $FFE0F0FF   // selection tool active: bright frame
+            else
+              Paint.Color := $A0FFFFFF;  // hover: soft white
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+          end;
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FFF2F6FC;      // light text reads on the dark cyan fill
+          Txt := 'Unit Control';
+          TW := SmallFont.MeasureText(Txt);
+          ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
+        end;
+
+      TPowderButtonKind.bkMortarGroup:
+        begin
+        { The mortar cap of the charge group - it carries the warm, ~18%
+          brightened colour of the SELECTED charge so both visibly belong
+          together, with a bright border while Mortar mode is the active
+          mode. While the own ROCKET SILO is destroyed the button is LOCKED
+          - greyed out with the status hint "SILO LOST" instead of the
+          caption, and the click cannot arm the mortar mode (the pending
+          mode is rejected by ApplyPendingGameActions). A Reset / new arena
+          rebuilds the silo and re-enables it. }
+          if not SiloOK then
+          begin
+            Paint.Style := TSkPaintStyle.Fill;
+            Paint.Color := $FF161A22;   // dimmed "locked" card
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+            Paint.Color := $FF5A6270;   // dimmed hint text
+            Txt := 'SILO LOST';
+            TW := SmallFont.MeasureText(Txt);
+            ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
+          end
+          else
+          begin
+            Paint.Style := TSkPaintStyle.Fill;
+            Paint.Color := ChargeBaseColor;
+            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+            if (ModeL = sbmMortar) or (Btn.ID = HoverID) then
+            begin
+              Paint.Style := TSkPaintStyle.Stroke;
+              Paint.StrokeWidth := 1.6;
+              if ModeL = sbmMortar then
+                Paint.Color := $FFE0E8F5   // active mortar mode: bright frame
+              else
+                Paint.Color := $A0FFFFFF;  // hover: soft white
+              ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
+            end;
+            Paint.Style := TSkPaintStyle.Fill;
+            Paint.Color := $FF10141C;      // dark text stays readable on it
+            Txt := 'Mortar';
+            TW := SmallFont.MeasureText(Txt);
+            ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
           end;
         end;
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FFE6ECF5;
-        Txt := CHARGE_CAPTIONS[Btn.ID - BTN_CHARGE_FIRST];
-        TW := SmallFont.MeasureText(Txt);
-        ACanvas.DrawSimpleText(Txt,
-          Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-          Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5,
-          SmallFont, Paint);
-      end;
 
-      TPowderButtonKind.bkMode:
-      begin
-        { The MORTAR mode button is LOCKED while the own rocket silo is destroyed -
-          it is greyed out (dimmed card, no hover highlight) and
-          ApplyPendingGameActions rejects entering sbmMortar anyway; the
-          status line shows "SILO LOST". }
-        if (Btn.ID - BTN_MODE_FIRST = Ord(sbmMortar)) and (not SiloOK) then
+      TPowderButtonKind.bkControl:
         begin
+        { "Control" - takes over the selected unit (hotkey F). Highlighted while a
+          unit is directly controlled. }
           Paint.Style := TSkPaintStyle.Fill;
-          Paint.Color := $FF161A22;   // dimmed "locked" card
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-          Paint.Color := $FF5A6270;   // dimmed text
-          Txt := MODE_CAPTIONS[Btn.ID - BTN_MODE_FIRST];
-          TW := SmallFont.MeasureText(Txt);
-          ACanvas.DrawSimpleText(Txt,
-            Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-            Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5,
-            SmallFont, Paint);
-        end
-        else
-        begin
-          Paint.Style := TSkPaintStyle.Fill;
-          if Btn.ID - BTN_MODE_FIRST = Ord(ModeL) then
+          if FGame.ControlledUnitIdx >= 0 then
           begin
-            // active mode: highlighted like the selected material
             Paint.Color := $FF26334A;
             ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
             Paint.Style := TSkPaintStyle.Stroke;
@@ -6637,135 +6748,17 @@ begin
           end;
           Paint.Style := TSkPaintStyle.Fill;
           Paint.Color := $FFE6ECF5;
-          Txt := MODE_CAPTIONS[Btn.ID - BTN_MODE_FIRST];
+          Txt := 'Control (F)';
           TW := SmallFont.MeasureText(Txt);
-          ACanvas.DrawSimpleText(Txt,
-            Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-            Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5,
-            SmallFont, Paint);
+          ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
         end;
-      end;
 
-      TPowderButtonKind.bkSpawn:
-      begin
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FF232C3C;
-        ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        if Btn.ID = HoverID then
+      TPowderButtonKind.bkOpenRA:
         begin
-          Paint.Style := TSkPaintStyle.Stroke;
-          Paint.StrokeWidth := 1.5;
-          Paint.Color := $A0FFFFFF;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        end;
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FFE6ECF5;
-        if Btn.ID = BTN_SPAWN_TANK then
-          Txt := 'Tank +'
-        else if Btn.ID = BTN_SPAWN_HELI then
-          Txt := 'Heli +'       // the heli spawn button
-        else
-          Txt := 'Catling +';   // the infantry (catling) spawn button
-        TW := SmallFont.MeasureText(Txt);
-        ACanvas.DrawSimpleText(Txt,
-          Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-          Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5,
-          SmallFont, Paint);
-      end;
-
-      TPowderButtonKind.bkUnitControl:
-      begin
-        { "Unit Control" - the group header above the spawn row. The warm
-          cyan fill marks the unit cluster; a bright frame shows while the
-          selection tool is active. }
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FF2A6B7A;
-        ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        if FSelectTool or (Btn.ID = HoverID) then
-        begin
-          Paint.Style := TSkPaintStyle.Stroke;
-          Paint.StrokeWidth := 1.6;
-          if FSelectTool then
-            Paint.Color := $FFE0F0FF   // selection tool active: bright frame
-          else
-            Paint.Color := $A0FFFFFF;  // hover: soft white
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        end;
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FFF2F6FC;      // light text reads on the dark cyan fill
-        Txt := 'Unit Control';
-        TW := SmallFont.MeasureText(Txt);
-        ACanvas.DrawSimpleText(Txt,
-          Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-          Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5,
-          SmallFont, Paint);
-      end;
-
-      TPowderButtonKind.bkMortarGroup:
-      begin
-        { The mortar cap of the charge group - it carries the warm, ~18%
-          brightened colour of the SELECTED charge so both visibly belong
-          together, with a bright border while Mortar mode is the active
-          mode. While the own ROCKET SILO is destroyed the button is LOCKED
-          - greyed out with the status hint "SILO LOST" instead of the
-          caption, and the click cannot arm the mortar mode (the pending
-          mode is rejected by ApplyPendingGameActions). A Reset / new arena
-          rebuilds the silo and re-enables it. }
-        if not SiloOK then
-        begin
+        { "Load OpenRA Map" - the dark button card with light centred
+          text; the rect width already fits the measured caption (see
+          ComputeToolbar). }
           Paint.Style := TSkPaintStyle.Fill;
-          Paint.Color := $FF161A22;   // dimmed "locked" card
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-          Paint.Color := $FF5A6270;   // dimmed hint text
-          Txt := 'SILO LOST';
-          TW := SmallFont.MeasureText(Txt);
-          ACanvas.DrawSimpleText(Txt,
-            Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-            Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5,
-            SmallFont, Paint);
-        end
-        else
-        begin
-          Paint.Style := TSkPaintStyle.Fill;
-          Paint.Color := ChargeBaseColor;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-          if (ModeL = sbmMortar) or (Btn.ID = HoverID) then
-          begin
-            Paint.Style := TSkPaintStyle.Stroke;
-            Paint.StrokeWidth := 1.6;
-            if ModeL = sbmMortar then
-              Paint.Color := $FFE0E8F5   // active mortar mode: bright frame
-            else
-              Paint.Color := $A0FFFFFF;  // hover: soft white
-            ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-          end;
-          Paint.Style := TSkPaintStyle.Fill;
-          Paint.Color := $FF10141C;      // dark text stays readable on it
-          Txt := 'Mortar';
-          TW := SmallFont.MeasureText(Txt);
-          ACanvas.DrawSimpleText(Txt,
-            Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-            Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5,
-            SmallFont, Paint);
-        end;
-      end;
-
-      TPowderButtonKind.bkControl:
-      begin
-        { "Control" - takes over the selected unit (hotkey F). Highlighted while a
-          unit is directly controlled. }
-        Paint.Style := TSkPaintStyle.Fill;
-        if FGame.ControlledUnitIdx >= 0 then
-        begin
-          Paint.Color := $FF26334A;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-          Paint.Style := TSkPaintStyle.Stroke;
-          Paint.StrokeWidth := 1.5;
-          Paint.Color := $FFE0E8F5;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        end
-        else
-        begin
           Paint.Color := $FF232C3C;
           ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
           if Btn.ID = HoverID then
@@ -6775,55 +6768,23 @@ begin
             Paint.Color := $A0FFFFFF;
             ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
           end;
+          Paint.Style := TSkPaintStyle.Fill;
+          Paint.Color := $FFE6ECF5;
+          Txt := 'Load OpenRA Map';
+          TW := SmallFont.MeasureText(Txt);
+          ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
         end;
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FFE6ECF5;
-        Txt := 'Control (F)';
-        TW := SmallFont.MeasureText(Txt);
-        ACanvas.DrawSimpleText(Txt,
-          Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-          Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5,
-          SmallFont, Paint);
-      end;
-
-      TPowderButtonKind.bkOpenRA:
-      begin
-        { "Load OpenRA Map" - the dark button card with light centred
-          text; the rect width already fits the measured caption (see
-          ComputeToolbar). }
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FF232C3C;
-        ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        if Btn.ID = HoverID then
-        begin
-          Paint.Style := TSkPaintStyle.Stroke;
-          Paint.StrokeWidth := 1.5;
-          Paint.Color := $A0FFFFFF;
-          ACanvas.DrawRoundRect(Btn.Rect, 4, 4, Paint);
-        end;
-        Paint.Style := TSkPaintStyle.Fill;
-        Paint.Color := $FFE6ECF5;
-        Txt := 'Load OpenRA Map';
-        TW := SmallFont.MeasureText(Txt);
-        ACanvas.DrawSimpleText(Txt,
-          Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5,
-          Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5,
-          SmallFont, Paint);
-      end;
     end;
   end;
 
   // Brush label centered between - and +
   if (BrushMinusRect.Width > 0) and (BrushPlusRect.Width > 0) then
   begin
-    Txt := Format('Brush: %d', [BR]);
+    Txt := format('Brush: %d', [BR]);
     TW := MatFont.MeasureText(Txt);
     Paint.Style := TSkPaintStyle.Fill;
     Paint.Color := TAlphaColors.White;
-    ACanvas.DrawSimpleText(Txt,
-      BrushMinusRect.Right + (BrushPlusRect.Left - BrushMinusRect.Right - TW) * 0.5,
-      BrushMinusRect.Top + (BrushMinusRect.Height + 11) * 0.5,
-      MatFont, Paint);
+    ACanvas.DrawSimpleText(Txt, BrushMinusRect.Right + (BrushPlusRect.Left - BrushMinusRect.Right - TW) * 0.5, BrushMinusRect.Top + (BrushMinusRect.Height + 11) * 0.5, MatFont, Paint);
   end;
 
   // ---- bottom-centre unit command bar --------------------------------------
@@ -6875,10 +6836,7 @@ begin
       else
         Paint.Color := $FFE6ECF5;
       TW := SmallFont.MeasureText(CmdBtn.Caption);
-      ACanvas.DrawSimpleText(CmdBtn.Caption,
-        CmdBtn.Rect.Left + (CmdBtn.Rect.Width - TW) * 0.5,
-        CmdBtn.Rect.Top + (CmdBtn.Rect.Height + 9) * 0.5,
-        SmallFont, Paint);
+      ACanvas.DrawSimpleText(CmdBtn.Caption, CmdBtn.Rect.Left + (CmdBtn.Rect.Width - TW) * 0.5, CmdBtn.Rect.Top + (CmdBtn.Rect.Height + 9) * 0.5, SmallFont, Paint);
     end;
   end;
 end;
@@ -6929,8 +6887,7 @@ begin
   end
   else
     FRenderLastTime := ATime;
-  if Throttled and (FPixelBuffer <> nil) and (FViewW > 0) and (FViewH > 0)
-    and InitOffscreenGL then
+  if Throttled and (FPixelBuffer <> nil) and (FViewW > 0) and (FViewH > 0) and InitOffscreenGL then
   begin
     { Throttled slot: re-composite the cached frame so the canvas always
       holds a complete image (the sizes of the last rendered frame are
@@ -6939,8 +6896,7 @@ begin
     ImgInfo := TSkImageInfo.Create(FSimLastW, FSimLastH, TSkColorType.BGRA8888, TSkAlphaType.Premul);
     GPUImg := TSkImage.MakeFromRaster(ImgInfo, Pointer(FPixelBuffer), FSimLastW * 4);
     if Assigned(GPUImg) then
-      ACanvas.DrawImageRect(GPUImg, RectF(0, 0, FSimLastW, FSimLastH),
-        RectF(0, 0, ViewW, ViewH), TSkSamplingOptions.Medium);
+      ACanvas.DrawImageRect(GPUImg, RectF(0, 0, FSimLastW, FSimLastH), RectF(0, 0, ViewW, ViewH), TSkSamplingOptions.Medium);
     DrawHUD(ACanvas, ViewW, ViewH);
     DrawGameOverlay(ACanvas, ViewW, ViewH);
     Exit;
@@ -7055,7 +7011,7 @@ begin
       Side := FSidebarRight;
       TB := ComputeToolbar(Width, Height);
       InfoRect := ComputeInfoRect(Width, Height, Side);
-      if ModeL = sbmHeli then
+      if (ModeL = sbmHeli) or (FSharedControlCam = 2) then
         MM := RectF(0, 0, 0, 0)
       else
         MM := MinimapRect(Width, Height);
@@ -7077,9 +7033,7 @@ begin
       if CmdL.Count > 0 then
       begin
         ID := HitTestCmdBar(CmdL, X, Y);
-        if (ID = BTN_CMD_MOVE) or (ID = BTN_CMD_DIG) or (ID = BTN_CMD_TUNNEL)
-          or (ID = BTN_CMD_TRAP) or (ID = BTN_CMD_ACID) or (ID = BTN_CMD_MORTAR)
-          or (ID = BTN_CMD_ATTACK) then
+        if (ID = BTN_CMD_MOVE) or (ID = BTN_CMD_DIG) or (ID = BTN_CMD_TUNNEL) or (ID = BTN_CMD_TRAP) or (ID = BTN_CMD_ACID) or (ID = BTN_CMD_MORTAR) or (ID = BTN_CMD_ATTACK) then
         begin
           { pick-mode buttons arm / disarm the pick mode (toggling the same
             button cancels it again) }
@@ -7099,9 +7053,7 @@ begin
           Exit;   // the whole bar rect swallows the press, button or not
       end;
 
-      OverUI := TB.BarRect.Contains(PointF(X, Y))
-        or (FShowInfoPanel and InfoRect.Contains(PointF(X, Y)))
-        or ((MM.Width > 0) and MM.Contains(PointF(X, Y)));
+      OverUI := TB.BarRect.Contains(PointF(X, Y)) or (FShowInfoPanel and InfoRect.Contains(PointF(X, Y))) or ((MM.Width > 0) and MM.Contains(PointF(X, Y)));
       if OverUI then
       begin
         ID := HitTestToolbar(X, Y, Width, Height);
@@ -7140,8 +7092,7 @@ begin
           FPendingControlFire := True;
           ShouldFocus := True;
         end
-        else
-        if FCmdBarPick <> 0 then
+        else if FCmdBarPick <> 0 then
         begin
           { A COMMAND-BAR PICK MODE owns the field press: the regular tool
             dispatch (box select / paint / mortar / dig) stays off, the
@@ -7161,45 +7112,45 @@ begin
           ShouldFocus := True;
         end
         else
-        case ModeL of
-          sbmBuild, sbmOnlyBuild:
-          begin
-            if FSelectTool or (ssShift in Shift) then
-            begin
+          case ModeL of
+            sbmBuild, sbmOnlyBuild:
+              begin
+                if FSelectTool or (ssShift in Shift) then
+                begin
               // Select tool armed (or Shift held): LMB drag = RTS box select.
               // A short click is resolved by the worker via the 3D pick
               // (own unit -> select, ground -> A* move, enemy unit / base ->
               // attack) - no material is ever painted while armed.
-              FSelectDrag := True;
-              FSelectMoved := 0;
-              FSelectX0 := X;
-              FSelectY0 := Y;
-              FSelectX1 := X;
-              FSelectY1 := Y;
-              ShouldFocus := True;
-            end
-            else
-            begin
-              FPainting := True;
-              ShouldFocus := True;
-            end;
-          end;
-          sbmMortar:
-          begin
+                  FSelectDrag := True;
+                  FSelectMoved := 0;
+                  FSelectX0 := X;
+                  FSelectY0 := Y;
+                  FSelectX1 := X;
+                  FSelectY1 := Y;
+                  ShouldFocus := True;
+                end
+                else
+                begin
+                  FPainting := True;
+                  ShouldFocus := True;
+                end;
+              end;
+            sbmMortar:
+              begin
             // while the Shoot/Sand/Blast mortar mode is armed, a
             // plain left click on the play field FIRES the selected charge
             // at the crosshair - independently of the Select tool state,
             // never swallowed by the selection logic above.
-            FPendingMortar := True;
-            ShouldFocus := True;
-          end;
-          sbmHeli:
-          begin
-            FPendingRocket := True;
-            ShouldFocus := True;
-          end;
-          sbmDig:
-          begin
+                FPendingMortar := True;
+                ShouldFocus := True;
+              end;
+            sbmHeli:
+              begin
+                FPendingRocket := True;
+                ShouldFocus := True;
+              end;
+            sbmDig:
+              begin
             { DIG TOOL - the press captures the current 3D pick as the START point
               (the worker publishes it every frame into FSharedPick*); the
               release in MouseUp decides through the 3D distance between
@@ -7207,25 +7158,29 @@ begin
               dist < 3.0) or a drag (tunnel order, dist >= 3.0). The cyan
               preview line is drawn by the worker overlay while FDigDragUI
               is held. }
-            FDigDragUI := True;
-            FDigStartMode := FSharedPickMode;
-            FDigStartPX := FSharedPickX;
-            FDigStartPY := FSharedPickY;
-            FDigStartPZ := FSharedPickZ;
-            FDigStartGX := FSharedPickGX;
-            FDigStartGZ := FSharedPickGZ;
-            ShouldFocus := True;
+                FDigDragUI := True;
+                FDigStartMode := FSharedPickMode;
+                FDigStartPX := FSharedPickX;
+                FDigStartPY := FSharedPickY;
+                FDigStartPZ := FSharedPickZ;
+                FDigStartGX := FSharedPickGX;
+                FDigStartGZ := FSharedPickGZ;
+                ShouldFocus := True;
+              end;
           end;
-        end;
       end;
     end
     else if (Button = TMouseButton.mbRight) or (Button = TMouseButton.mbMiddle) then
     begin
       // RMB of a directly controlled catling = DIG (the
-      // 1:1 shovel). Any other unit keeps the orbit / order behaviour.
+      // 1:1 shovel); in the interior cockpit view it exits the direct
+      // control at once. Any other case keeps the orbit / order behaviour.
       if FControlledActive then
       begin
-        FPendingControlDig := True;
+        if FSharedControlCam = 2 then
+          FPendingControlExit := True
+        else
+          FPendingControlDig := True;
       end
       else
       begin
@@ -7295,9 +7250,7 @@ begin
       TB := ComputeToolbar(Width, Height);
       InfoRect := ComputeInfoRect(Width, Height, Side);
       CmdL := ComputeCmdBar(Width, Height, FSharedSelKinds);
-      if TB.BarRect.Contains(PointF(X, Y))
-        or (FShowInfoPanel and InfoRect.Contains(PointF(X, Y)))
-        or ((CmdL.Count > 0) and CmdL.BarRect.Contains(PointF(X, Y))) then
+      if TB.BarRect.Contains(PointF(X, Y)) or (FShowInfoPanel and InfoRect.Contains(PointF(X, Y))) or ((CmdL.Count > 0) and CmdL.BarRect.Contains(PointF(X, Y))) then
         FPainting := False;
     end;
   finally
@@ -7387,7 +7340,6 @@ begin
   end;
 end;
 
-
 procedure TSkiaCatlingCommando3D.MouseWheel(Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
 var
   WheelDir: Integer;
@@ -7433,20 +7385,15 @@ begin
 
     if NewDist < OldDist - 1e-6 then
     begin
-      RayOk := (not FOverUI) and (FViewW > 0) and (FViewH > 0)
-        and (Abs(FCamTanX) > 1e-4) and (Abs(FCamTanY) > 1e-4);
+      RayOk := (not FOverUI) and (FViewW > 0) and (FViewH > 0) and (Abs(FCamTanX) > 1e-4) and (Abs(FCamTanY) > 1e-4);
       if RayOk then
       begin
         NdcX := ClampF(FMousePos.X / FViewW, 0.0, 1.0) * 2.0 - 1.0;
         NdcY := 1.0 - ClampF(FMousePos.Y / FViewH, 0.0, 1.0) * 2.0;
-        RayDir.X := FCamFwd.X + FCamRight.X * (NdcX * FCamTanX)
-                  + FCamUp.X * (NdcY * FCamTanY);
-        RayDir.Y := FCamFwd.Y + FCamRight.Y * (NdcX * FCamTanX)
-                  + FCamUp.Y * (NdcY * FCamTanY);
-        RayDir.Z := FCamFwd.Z + FCamRight.Z * (NdcX * FCamTanX)
-                  + FCamUp.Z * (NdcY * FCamTanY);
-        RayLen := Sqrt(RayDir.X * RayDir.X + RayDir.Y * RayDir.Y
-                     + RayDir.Z * RayDir.Z);
+        RayDir.X := FCamFwd.X + FCamRight.X * (NdcX * FCamTanX) + FCamUp.X * (NdcY * FCamTanY);
+        RayDir.Y := FCamFwd.Y + FCamRight.Y * (NdcX * FCamTanX) + FCamUp.Y * (NdcY * FCamTanY);
+        RayDir.Z := FCamFwd.Z + FCamRight.Z * (NdcX * FCamTanX) + FCamUp.Z * (NdcY * FCamTanY);
+        RayLen := Sqrt(RayDir.X * RayDir.X + RayDir.Y * RayDir.Y + RayDir.Z * RayDir.Z);
         if (RayLen > 1e-6) and (Abs(RayDir.Y / RayLen) > 1e-4) then
         begin
           RayDir.X := RayDir.X / RayLen;
@@ -7459,12 +7406,9 @@ begin
             Anchor.Y := FWheelPlaneY;
             Anchor.Z := FCamEye.Z + RayDir.Z * PlaneT;
             AnchorShift := 1.0 - (NewDist / OldDist);
-            FTargetX := ClampF(FTargetX + AnchorShift * (Anchor.X - FTargetX),
-              FBoxMinX + 0.05, FBoxMaxX - 0.05);
-            FTargetY := ClampF(FTargetY + AnchorShift * (Anchor.Y - FTargetY),
-              FBoxMinY + 0.05, FBoxMaxY - 0.05);
-            FTargetZ := ClampF(FTargetZ + AnchorShift * (Anchor.Z - FTargetZ),
-              FBoxMinZ + 0.05, FBoxMaxZ - 0.05);
+            FTargetX := ClampF(FTargetX + AnchorShift * (Anchor.X - FTargetX), FBoxMinX + 0.05, FBoxMaxX - 0.05);
+            FTargetY := ClampF(FTargetY + AnchorShift * (Anchor.Y - FTargetY), FBoxMinY + 0.05, FBoxMaxY - 0.05);
+            FTargetZ := ClampF(FTargetZ + AnchorShift * (Anchor.Z - FTargetZ), FBoxMinZ + 0.05, FBoxMaxZ - 0.05);
           end;
         end;
       end;
@@ -7509,18 +7453,30 @@ begin
   // see a real vk code; the arrow keys keep their native vk codes.
   VK := Key;
   case UpCase(KeyChar) of
-    'W': VK := vkW;
-    'A': VK := vkA;
-    'S': VK := vkS;
-    'D': VK := vkD;
-    'Q': VK := vkQ;
-    'E': VK := vkE;
-    'P': VK := vkP;
-    'O': VK := vkO;
-    'R': VK := vkR;
-    'F': VK := vkF;   // take over / release the selected unit
-    'V': VK := vkV;   // catling vomit / special of the direct mode
-    'G': VK := vkG;   // catling dig key of the direct mode
+    'W':
+      VK := vkW;
+    'A':
+      VK := vkA;
+    'S':
+      VK := vkS;
+    'D':
+      VK := vkD;
+    'Q':
+      VK := vkQ;
+    'E':
+      VK := vkE;
+    'P':
+      VK := vkP;
+    'O':
+      VK := vkO;
+    'R':
+      VK := vkR;
+    'F':
+      VK := vkF;   // take over / release the selected unit
+    'V':
+      VK := vkV;   // catling vomit / special of the direct mode
+    'G':
+      VK := vkG;   // catling dig key of the direct mode
   end;
   if VK = 0 then
     VK := Key;
@@ -7529,8 +7485,9 @@ begin
     if VK <= 255 then
       FKeys[VK] := True;
     ModeL := FMode;
-    // F toggles the direct control of the selected unit;
-    // the worker applies the takeover / release on the next tick.
+    // F advances the direct control camera cycle of the selected unit
+    // (off -> exterior -> interior -> off); the worker applies the step
+    // on the next tick.
     if VK = vkF then
     begin
       FPendingControlToggle := True;
@@ -7571,9 +7528,10 @@ begin
         FCmdBarPick := 0
       else
         FPendingDeselect := True;
-      // Esc leaves the direct control first (the selection stays)
+      // Esc leaves the direct control at once from any cycle state (the
+      // selection stays)
       if FControlledActive then
-        FPendingControlToggle := True;
+        FPendingControlExit := True;
       // Esc also leaves the dig tool target mode (no order)
       if ModeL = sbmDig then
       begin
@@ -7589,8 +7547,7 @@ begin
       // keys - the RTS camera stays put while the catling walks / the tank
       // drives / the heli flies (the worker reads FKeys every tick).
       case VK of
-        vkW, vkUp, vkS, vkDown, vkA, vkLeft, vkD, vkRight, vkQ, vkE,
-        vkSpace, vkV, vkG:
+        vkW, vkUp, vkS, vkDown, vkA, vkLeft, vkD, vkRight, vkQ, vkE, vkSpace, vkV, vkG:
           Handled := True;
       end;
     end
@@ -7618,50 +7575,50 @@ begin
       RgtZ := -Sin(FYaw);
       case VK of
         vkW, vkUp:
-        begin
-          FTargetX := FTargetX + FwdX * Step;
-          FTargetZ := FTargetZ + FwdZ * Step;
-          Handled := True;
-        end;
+          begin
+            FTargetX := FTargetX + FwdX * Step;
+            FTargetZ := FTargetZ + FwdZ * Step;
+            Handled := True;
+          end;
         vkS, vkDown:
-        begin
-          FTargetX := FTargetX - FwdX * Step;
-          FTargetZ := FTargetZ - FwdZ * Step;
-          Handled := True;
-        end;
+          begin
+            FTargetX := FTargetX - FwdX * Step;
+            FTargetZ := FTargetZ - FwdZ * Step;
+            Handled := True;
+          end;
         vkA, vkLeft:
-        begin
-          FTargetX := FTargetX - RgtX * Step;
-          FTargetZ := FTargetZ - RgtZ * Step;
-          Handled := True;
-        end;
+          begin
+            FTargetX := FTargetX - RgtX * Step;
+            FTargetZ := FTargetZ - RgtZ * Step;
+            Handled := True;
+          end;
         vkD, vkRight:
-        begin
-          FTargetX := FTargetX + RgtX * Step;
-          FTargetZ := FTargetZ + RgtZ * Step;
-          Handled := True;
-        end;
+          begin
+            FTargetX := FTargetX + RgtX * Step;
+            FTargetZ := FTargetZ + RgtZ * Step;
+            Handled := True;
+          end;
         vkQ:
-        begin
-          FTargetY := ClampF(FTargetY - Step, FBoxMinY + 0.05, FBoxMaxY - 0.05);
-          Handled := True;
-        end;
+          begin
+            FTargetY := ClampF(FTargetY - Step, FBoxMinY + 0.05, FBoxMaxY - 0.05);
+            Handled := True;
+          end;
         vkE:
-        begin
-          FTargetY := ClampF(FTargetY + Step, FBoxMinY + 0.05, FBoxMaxY - 0.05);
-          Handled := True;
-        end;
+          begin
+            FTargetY := ClampF(FTargetY + Step, FBoxMinY + 0.05, FBoxMaxY - 0.05);
+            Handled := True;
+          end;
         vkHome:
-        begin
-          FTargetX := 0;
-          FTargetY := 0;
-          FTargetZ := 0;
-          FYawTgt := -0.62;
-          FPitchTgt := 0.42;
+          begin
+            FTargetX := 0;
+            FTargetY := 0;
+            FTargetZ := 0;
+            FYawTgt := -0.62;
+            FPitchTgt := 0.42;
           { Home resets to the distance that frames the active world size. }
-          FDistTgt := DefaultOrbitDist(FGridX, FGridZ);
-          Handled := True;
-        end;
+            FDistTgt := DefaultOrbitDist(FGridX, FGridZ);
+            Handled := True;
+          end;
       end;
       if Handled then
       begin
@@ -7687,18 +7644,30 @@ begin
   // Key = 0 really clears the FKeys slot it was pressed into.
   VK := Key;
   case UpCase(KeyChar) of
-    'W': VK := vkW;
-    'A': VK := vkA;
-    'S': VK := vkS;
-    'D': VK := vkD;
-    'Q': VK := vkQ;
-    'E': VK := vkE;
-    'P': VK := vkP;
-    'O': VK := vkO;
-    'R': VK := vkR;
-    'F': VK := vkF;
-    'V': VK := vkV;
-    'G': VK := vkG;
+    'W':
+      VK := vkW;
+    'A':
+      VK := vkA;
+    'S':
+      VK := vkS;
+    'D':
+      VK := vkD;
+    'Q':
+      VK := vkQ;
+    'E':
+      VK := vkE;
+    'P':
+      VK := vkP;
+    'O':
+      VK := vkO;
+    'R':
+      VK := vkR;
+    'F':
+      VK := vkF;
+    'V':
+      VK := vkV;
+    'G':
+      VK := vkG;
   end;
   if VK = 0 then
     VK := Key;
@@ -7750,8 +7719,7 @@ begin
     U := FGame.Units[I];
     if U.Dying or U.IsEnemy or (U.Kind <> sukTank) or (not U.Buried) then
       Continue;
-    if (Abs(U.CX - PX) <= 4.0) and (Abs(U.CZ - PZ) <= 4.0)
-      and (PY >= U.BaseY - 4) and (PY <= U.BaseY + U.FH + 6) then
+    if (Abs(U.CX - PX) <= 4.0) and (Abs(U.CZ - PZ) <= 4.0) and (PY >= U.BaseY - 4) and (PY <= U.BaseY + U.FH + 6) then
       Exit(U);
   end;
 end;
@@ -7783,6 +7751,7 @@ var
   { Resolves the current 3D pick into a unit order: clicking an enemy unit
     (or the enemy base zone) becomes an attack order, anything else is a
     plain A* move. Returns True when an order was issued. }
+
   function ResolvePickOrder: Boolean;
   var
     U: TSbxUnit;
@@ -7881,6 +7850,13 @@ begin
         // Only Build silences the enemy side completely (AI timers, enemy
         // spawns and all enemy fire); every other mode brings it back
         FGame.SetOnlyBuild(FMode = sbmOnlyBuild);
+        { switching to Only Build ends an active direct control - the
+          calm sandbox returns to the free camera and the cycle resets }
+        if (FMode = sbmOnlyBuild) and (FGame.ControlledUnitIdx >= 0) then
+        begin
+          FGame.ReleaseControl;
+          FControlCam := 0;
+        end;
       end;
     end;
     { An ACTIVE mortar mode falls back to Build/RTS the moment the own silo is
@@ -8141,7 +8117,7 @@ var
   BaseY: Single;
   TX, TY, TZ: Single;
 begin
-   PBX := Min(FGridX - 7, FGame.PlayerBaseX + (FGridX div 3));
+  PBX := Min(FGridX - 7, FGame.PlayerBaseX + (FGridX div 3));
 
   { the base Z follows the side's site (custom on imported OpenRA maps) }
   PBZ := FGame.SideBaseZ(0);
@@ -8356,9 +8332,7 @@ begin
   if FBrickBuf <> 0 then
   begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FBrickBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER,
-      NativeInt(((FGridX + 3) div 4) * ((FGridY + 3) div 4) * ((FGridZ + 3) div 4)) * 4,
-      nil, GL_DYNAMIC_COPY);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(((FGridX + 3) div 4) * ((FGridY + 3) div 4) * ((FGridZ + 3) div 4)) * 4, nil, GL_DYNAMIC_COPY);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BRICK_OCC_BINDING, FBrickBuf);
     ResetBrickOccupancy;
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
@@ -8381,6 +8355,9 @@ var
   I: Integer;
   W: TSBXWall;
   D: TSBXDugCell;
+  { Dam-breach probe: sampled wall column Z, the wall X scan and its top. }
+  BZ, BX, WallH: Integer;
+  Breached: Boolean;
 begin
   for I := 0 to FGame.WallCount - 1 do
   begin
@@ -8395,6 +8372,42 @@ begin
   begin
     D := FGame.DugCells[I];
     AddBoxCmd(D.X, D.X, D.Y, D.Y, D.Z, D.Z, TMaterialType.mtEraser);
+  end;
+  { DAM-BREACH REFILL: while the retaining wall stands the reservoir stays
+    put. Six columns sampled along the wall line (Z spread across
+    4..FGridZ - 5) read the tallest remaining solid across the wall
+    footprint near FDamCX; once any sampled wall column drops below the
+    waterline the wall is breached and three small water inflows pour
+    into the far back edge of the reservoir every tick, so the outflow
+    through the gap never runs dry. }
+  if FDamMap and FHeightValid then
+  begin
+    Breached := False;
+    for I := 0 to 5 do
+    begin
+      BZ := 4 + ((FGridZ - 9) * I) div 5;
+      { wall column height: the tallest solid of the wall footprint (the
+        bow bends the wall -1..+2 voxels around FDamCX) }
+      WallH := 0;
+      for BX := FDamCX - 1 to FDamCX + 2 do
+        if (BX >= 0) and (BX < FGridX) and (FHeightMap[BX + FGridX * BZ] > WallH) then
+          WallH := FHeightMap[BX + FGridX * BZ];
+      if WallH < FDamWaterY - 1 then
+      begin
+        Breached := True;
+        Break;
+      end;
+    end;
+    if Breached then
+      for I := 0 to 2 do
+      begin
+        { inflow position: the far back edge of the reservoir half }
+        if FDamResSide = 0 then
+          BX := 3
+        else
+          BX := FGridX - 4;
+        AddSphereCmd(BX, FDamWaterY, 3 + ArenaRandom(Max(1, FGridZ - 6)), 1, TMaterialType.mtWater, False);
+      end;
   end;
 end;
 
@@ -8449,8 +8462,7 @@ end;
   once per tick like the wreck debris, payload balls and debris clears.
   The ArmorOnly parameter stays False so the call sites remain stable; True
   would be a no-op misuse. }
-function TSkiaCatlingCommando3D.UploadStamps(ArmorOnly: Boolean;
-  out ClearCnt, WriteCnt: Integer): Boolean;
+function TSkiaCatlingCommando3D.UploadStamps(ArmorOnly: Boolean; out ClearCnt, WriteCnt: Integer): Boolean;
 var
   I, Cnt, Total: Integer;
   S: TSBXStamp;
@@ -8501,8 +8513,7 @@ begin
   if not Result then
     Exit;
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, FUnitStampBuf);
-  glBufferData(GL_SHADER_STORAGE_BUFFER,
-    NativeInt((2 + (ClearCnt + WriteCnt) * 4) * 4), @FStampData[0], GL_DYNAMIC_COPY);
+  glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt((2 + (ClearCnt + WriteCnt) * 4) * 4), @FStampData[0], GL_DYNAMIC_COPY);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 end;
 
@@ -8644,6 +8655,7 @@ var
   { Shortest-arc angle interpolation between the previous and current tick
     angle: the blend never whips through 2*PI when a heading crosses the
     wrap boundary between two ticks. }
+
   function LerpAngle(A, B, T: Single): Single;
   var
     D: Single;
@@ -8665,6 +8677,15 @@ begin
     U := FGame.Units[I];
     if U.Dying then
       Continue;
+    { interior cockpit view: the camera sits inside the controlled heli,
+      so its own fuselage must stay out of the raymarch - the SDF hull
+      would block the entire view from inside }
+    if (FControlCam = 2) and (U = FGame.ControlledUnit) then
+      Continue;
+    // keep contact shadows of unspotted enemies hidden under fog of war
+    if U.IsEnemy and EnemyHiddenByFog(U) then
+      Continue;
+
     { Soldiers of a side with a loaded local .glb model render through the
       SRC_MODELS point-splat pass instead (UploadModels fills its own
       transform records) - their SDF record is skipped here. A missing /
@@ -8698,8 +8719,7 @@ begin
       0.15 voxels/s or the dig / freak-out states) - only then does
       evalCatlingSDF swing the legs; a standing catling rests its paws
       calmly on the ground (legT = 0). }
-    if (U.Kind = sukSoldier) and ((U.CurSpeed > 0.15) or
-      (U.CatState in [1, 3])) then
+    if (U.Kind = sukSoldier) and ((U.CurSpeed > 0.15) or (U.CatState in [1, 3])) then
       KindFlags := KindFlags + 16.0;
     { Bit 6 marks a SELECTED PLAYER unit - SRC_RENDER draws the flat
       ground-hugging selection ring from this flag (enemy records and
@@ -8803,8 +8823,7 @@ begin
   if Cnt > 0 then
   begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FSdfUnitBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * SDF_UNIT_FLOATS * 4),
-      @FSdfUnitData[0], GL_DYNAMIC_COPY);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * SDF_UNIT_FLOATS * 4), @FSdfUnitData[0], GL_DYNAMIC_COPY);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
@@ -8854,8 +8873,7 @@ begin
     FFxData[FX_DUST_BASE + 1 + I * FX_REC_FLOATS + 6] := 0;
   end;
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, FFxBuf);
-  glBufferData(GL_SHADER_STORAGE_BUFFER, SizeOf(FFxData), @FFxData[0],
-    GL_DYNAMIC_COPY);
+  glBufferData(GL_SHADER_STORAGE_BUFFER, SizeOf(FFxData), @FFxData[0], GL_DYNAMIC_COPY);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 end;
 
@@ -8970,8 +8988,7 @@ begin
   if Cnt > 0 then
   begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FTreeBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * TREE_FLOATS * 4),
-      @FTreeData[0], GL_DYNAMIC_COPY);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * TREE_FLOATS * 4), @FTreeData[0], GL_DYNAMIC_COPY);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
@@ -8997,8 +9014,10 @@ begin
     if P.Enemy and EnemyProjHiddenByFog(P) then
       Continue;
     case P.Kind of
-      pkMortar: KindVal := 0.0;
-      pkRocket: KindVal := 1.0;
+      pkMortar:
+        KindVal := 0.0;
+      pkRocket:
+        KindVal := 1.0;
     else
       KindVal := 2.0;   // tank shell (pkShell / pkEnemyShell)
     end;
@@ -9019,8 +9038,7 @@ begin
   if Cnt > 0 then
   begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FProjTrailBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * PROJ_TRAIL_FLOATS * 4),
-      @FProjTrailData[0], GL_DYNAMIC_COPY);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * PROJ_TRAIL_FLOATS * 4), @FProjTrailData[0], GL_DYNAMIC_COPY);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
@@ -9045,9 +9063,7 @@ end;
   0 count = keep the procedural fallback for that side). The marked block
   is the ONLY place that touches Yutani.MeshLoader - it calls the static
   loader with the documented options and reads its particle point list. }
-function TSkiaCatlingCommando3D.LoadSideModelPoints(const APath: string; ASide: Integer;
-  out APtCount: Integer; out AMaxLocalY: Single;
-  out AMaxLocalLen: Single): Boolean;
+function TSkiaCatlingCommando3D.LoadSideModelPoints(const APath: string; ASide: Integer; out APtCount: Integer; out AMaxLocalY: Single; out AMaxLocalLen: Single): Boolean;
 var
   Opts: TMeshLoadOptions;
   Raw: TArray<TMeshParticlePoint>;
@@ -9286,6 +9302,10 @@ begin
     S := U.Side;
     if (not FModelSide[S]) then
       Continue;
+    { fog of war: enemy Ratling models stay hidden outside active sight,
+      exactly like their SDF markers and minimap dots }
+    if U.IsEnemy and EnemyHiddenByFog(U) then
+      Continue;
     { camera prefilter in VOXEL units (same thresholds as UploadSdfUnits) }
     DX := (U.CX * VOXEL_WORLD + FBoxMinX - Eye.X) / VOXEL_WORLD;
     DY := (U.PosY * VOXEL_WORLD + FBoxMinY - Eye.Y) / VOXEL_WORLD;
@@ -9338,8 +9358,7 @@ begin
     FModelXfData[Cnt * MODEL_XF_FLOATS + 8] := 0.15;
     FModelXfData[Cnt * MODEL_XF_FLOATS + 9] := S * MAX_MODEL_PTS; // pt start
     FModelXfData[Cnt * MODEL_XF_FLOATS + 10] := FModelPtCount[S];
-    FModelXfData[Cnt * MODEL_XF_FLOATS + 11] :=
-      ClampF(U.HP / Max(1.0, U.MaxHP), 0.0, 1.0);
+    FModelXfData[Cnt * MODEL_XF_FLOATS + 11] := ClampF(U.HP / Max(1.0, U.MaxHP), 0.0, 1.0);
     FModelXfData[Cnt * MODEL_XF_FLOATS + 12] := Flags;
     FModelXfData[Cnt * MODEL_XF_FLOATS + 13] := FModelStripY[S];
     { deterministic seed (serial) drives the coat / stripe / phase pick,
@@ -9353,8 +9372,7 @@ begin
   if Cnt > 0 then
   begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FModelXfBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * MODEL_XF_FLOATS * 4),
-      @FModelXfData[0], GL_DYNAMIC_COPY);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * MODEL_XF_FLOATS * 4), @FModelXfData[0], GL_DYNAMIC_COPY);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
@@ -9366,8 +9384,7 @@ end;
   per-side normalized extents, then runs one thread per model point / HP
   collar segment. The pass blends into imgOut in place, so a full image
   barrier follows before the readback. }
-procedure TSkiaCatlingCommando3D.RunModelSplatPass(const Eye, Fwd, Right, Up: TVec3;
-  SimW, SimH: Integer; FogOn: Integer; ATime: Double);
+procedure TSkiaCatlingCommando3D.RunModelSplatPass(const Eye, Fwd, Right, Up: TVec3; SimW, SimH: Integer; FogOn: Integer; ATime: Double);
 begin
   if (FModelProgram = 0) or (FModelSplatTotal <= 0) then
     Exit;
@@ -9427,9 +9444,14 @@ begin
     U := FGame.Units[I];
     if U.Dying then
       Continue;
+    { interior cockpit view: the controlled heli casts no contact shadow -
+      the dark ellipse directly beneath the cockpit camera would sit in
+      the middle of the forward view }
+    if (FControlCam = 2) and (U = FGame.ControlledUnit) then
+      Continue;
     { enemy shadows only while the player side actually sees the unit -
       an unspotted enemy must not betray its position through its shadow }
-    if U.IsEnemy and (not FGame.IsUnitSpottedBySide(U, 0)) then
+    if U.IsEnemy and EnemyHiddenByFog(U) then
       Continue;
     { camera prefilter in VOXEL units (same thresholds as the model pass) }
     DX := (U.CX * VOXEL_WORLD + FBoxMinX - Eye.X) / VOXEL_WORLD;
@@ -9470,8 +9492,7 @@ begin
   if Cnt > 0 then
   begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FShadowBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * SHADOW_REC_FLOATS * 4),
-      @FShadowData[0], GL_DYNAMIC_COPY);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * SHADOW_REC_FLOATS * 4), @FShadowData[0], GL_DYNAMIC_COPY);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
@@ -9482,8 +9503,7 @@ end;
   direction, then runs one thread per shadow record. Runs after
   SRC_RENDER wrote the image and before the model splats, so models draw
   over their own contact shadow. }
-procedure TSkiaCatlingCommando3D.RunShadowPass(const Eye, Fwd, Right, Up: TVec3;
-  SimW, SimH: Integer; TimeOfDay: Single);
+procedure TSkiaCatlingCommando3D.RunShadowPass(const Eye, Fwd, Right, Up: TVec3; SimW, SimH: Integer; TimeOfDay: Single);
 begin
   if (FShadowProgram = 0) or (FShadowCount <= 0) then
     Exit;
@@ -9521,8 +9541,7 @@ begin
   BZ := (FGridZ + 3) div 4;
   ZeroVal := 0;
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, FBrickBuf);
-  glClearBufferData(GL_SHADER_STORAGE_BUFFER, GL_R32UI, GL_RED_INTEGER,
-    GL_UNSIGNED_INT, @ZeroVal);
+  glClearBufferData(GL_SHADER_STORAGE_BUFFER, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, @ZeroVal);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 end;
 
@@ -9580,8 +9599,7 @@ begin
         for DX := -RR to RR do
           if DX * DX + DZ * DZ <= RR * RR then
           begin
-            if (CX + DX >= 0) and (CX + DX < FW) and (CZ + DZ >= 0)
-              and (CZ + DZ < FD) then
+            if (CX + DX >= 0) and (CX + DX < FW) and (CZ + DZ >= 0) and (CZ + DZ < FD) then
               FFogVis[CX + DX + FW * (CZ + DZ)] := 1;
           end;
     end;
@@ -9604,8 +9622,7 @@ begin
     FFogUpload[I * 4 + 3] := 0;
   end;
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, FFogBuf);
-  glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(FW * FD * 4),
-    @FFogUpload[0], GL_DYNAMIC_COPY);
+  glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(FW * FD * 4), @FFogUpload[0], GL_DYNAMIC_COPY);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 end;
 
@@ -9619,7 +9636,11 @@ end;
   unit heading so quick turns swing the camera smoothly. }
 function TSkiaCatlingCommando3D.ComputeChaseCamera(out Eye, Fwd, Right, Up: TVec3): Boolean;
 const
-  WORLD_UP: TVec3 = (X: 0.0; Y: 1.0; Z: 0.0);
+  WORLD_UP: TVec3 = (
+    X: 0.0;
+    Y: 1.0;
+    Z: 0.0
+  );
 var
   U: TSbxUnit;
   Diff, BackDist, SideOff, CamX, CamZ, CamY, LookX, LookY, LookZ: Single;
@@ -9662,10 +9683,8 @@ begin
   end;
 
   // Elevated over-the-shoulder angle behind the unit.
-  CamX := EnsureRange(U.CX - Cos(FChaseYaw) * BackDist - Sin(FChaseYaw) * SideOff,
-    1.5, FGridX - 2.5);
-  CamZ := EnsureRange(U.CZ - Sin(FChaseYaw) * BackDist + Cos(FChaseYaw) * SideOff,
-    1.5, FGridZ - 2.5);
+  CamX := EnsureRange(U.CX - Cos(FChaseYaw) * BackDist - Sin(FChaseYaw) * SideOff, 1.5, FGridX - 2.5);
+  CamZ := EnsureRange(U.CZ - Sin(FChaseYaw) * BackDist + Cos(FChaseYaw) * SideOff, 1.5, FGridZ - 2.5);
 
   // Keep the camera above the terrain column it sits over.
   if FHeightValid then
@@ -9779,20 +9798,43 @@ end;
 { First-person cockpit camera of the helicopter (Heli mode only). }
 procedure TSkiaCatlingCommando3D.ComputeHeliCamera(out Eye, Fwd, Right, Up: TVec3);
 const
-  WORLD_UP: TVec3 = (X: 0.0; Y: 1.0; Z: 0.0);
+  WORLD_UP: TVec3 = (
+    X: 0.0;
+    Y: 1.0;
+    Z: 0.0
+  );
 var
   H: TSbxHeli;
+  U: TSbxUnit;
   CP, SP: Single;
 begin
-  H := FGame.Heli;
-  Eye.X := FBoxMinX + H.X * VOXEL_WORLD;
-  Eye.Y := FBoxMinY + (H.Y + 1.2) * VOXEL_WORLD;
-  Eye.Z := FBoxMinZ + H.Z * VOXEL_WORLD;
-  CP := Cos(H.Pitch);
-  SP := Sin(H.Pitch);
-  Fwd.X := Cos(H.Yaw) * CP;
-  Fwd.Y := SP;
-  Fwd.Z := Sin(H.Yaw) * CP;
+  { Interior cycle state: the cockpit camera sits inside the DIRECTLY
+    CONTROLLED heli unit (its position, heading and nose pitch); every
+    other caller keeps the plain Heli mode start heli below. }
+  U := FGame.ControlledUnit;
+  if (FControlCam = 2) and (U <> nil) and (U.Kind = sukHeli) then
+  begin
+    Eye.X := FBoxMinX + U.CX * VOXEL_WORLD;
+    Eye.Y := FBoxMinY + (U.PosY + 1.2) * VOXEL_WORLD;
+    Eye.Z := FBoxMinZ + U.CZ * VOXEL_WORLD;
+    CP := Cos(U.Pitch);
+    SP := Sin(U.Pitch);
+    Fwd.X := Cos(U.Angle) * CP;
+    Fwd.Y := SP;
+    Fwd.Z := Sin(U.Angle) * CP;
+  end
+  else
+  begin
+    H := FGame.Heli;
+    Eye.X := FBoxMinX + H.X * VOXEL_WORLD;
+    Eye.Y := FBoxMinY + (H.Y + 1.2) * VOXEL_WORLD;
+    Eye.Z := FBoxMinZ + H.Z * VOXEL_WORLD;
+    CP := Cos(H.Pitch);
+    SP := Sin(H.Pitch);
+    Fwd.X := Cos(H.Yaw) * CP;
+    Fwd.Y := SP;
+    Fwd.Z := Sin(H.Yaw) * CP;
+  end;
   Right := VecNormalize(VecCross(Fwd, WORLD_UP));
   Up := VecCross(Right, Fwd);
 end;
@@ -9897,8 +9939,7 @@ begin
       VertAllow := U.FH + 2.0;
       if U.Kind = sukHeli then
         VertAllow := VertAllow + 2.0;
-      if (Hypot(U.CX - (GX + 0.5), U.CZ - (GZ + 0.5)) <= CLICK_VOX)
-        and (Abs(U.PosY - GY) <= VertAllow) then
+      if (Hypot(U.CX - (GX + 0.5), U.CZ - (GZ + 0.5)) <= CLICK_VOX) and (Abs(U.PosY - GY) <= VertAllow) then
       begin
         Matched := True;
         { XZ-only matches rank behind every screen-space match }
@@ -9986,41 +10027,59 @@ begin
         T := 1;
       case M of
         Ord(TMaterialType.mtWater):
-        begin
-          BB := 130; BG := 60; BR_ := 30;   // deep water blue
-        end;
+          begin
+            BB := 130;
+            BG := 60;
+            BR_ := 30;   // deep water blue
+          end;
         Ord(TMaterialType.mtWall):
-        begin
-          BB := 96; BG := 96; BR_ := 104;   // grey stone
-        end;
+          begin
+            BB := 96;
+            BG := 96;
+            BR_ := 104;   // grey stone
+          end;
         Ord(TMaterialType.mtWood):
-        begin
-          BB := 30; BG := 82; BR_ := 138;   // brown wood
-        end;
+          begin
+            BB := 30;
+            BG := 82;
+            BR_ := 138;   // brown wood
+          end;
         Ord(TMaterialType.mtLava):
-        begin
-          BB := 8; BG := 80; BR_ := 235;    // glowing orange
-        end;
+          begin
+            BB := 8;
+            BG := 80;
+            BR_ := 235;    // glowing orange
+          end;
         Ord(TMaterialType.mtPlant):
-        begin
-          BB := 34; BG := 128; BR_ := 44;   // green plants
-        end;
+          begin
+            BB := 34;
+            BG := 128;
+            BR_ := 44;   // green plants
+          end;
         Ord(TMaterialType.mtIce):
-        begin
-          BB := 235; BG := 195; BR_ := 150; // pale ice
-        end;
+          begin
+            BB := 235;
+            BG := 195;
+            BR_ := 150; // pale ice
+          end;
         Ord(TMaterialType.mtSoil):
-        begin
-          BB := 45; BG := 78; BR_ := 122;   // brown subsoil
-        end;
+          begin
+            BB := 45;
+            BG := 78;
+            BR_ := 122;   // brown subsoil
+          end;
         Ord(TMaterialType.mtSnow):
-        begin
-          BB := 240; BG := 242; BR_ := 250;  // bright snow field
-        end;
+          begin
+            BB := 240;
+            BG := 242;
+            BR_ := 250;  // bright snow field
+          end;
       else
         begin
           // default: sand ochre, brighter towards ridges
-          BB := 90; BG := 150; BR_ := 215;
+          BB := 90;
+          BG := 150;
+          BR_ := 215;
         end;
       end;
       // height shading: brighter on top, darker in the valleys (never below
@@ -10207,8 +10266,7 @@ begin
   if ComboRect.Width <= 0 then
     Exit;
   // the list opens right below the closed row, inside the sidebar strip
-  ListRect := RectF(TB.BarRect.Left + 6, ComboRect.Bottom + 4,
-    TB.BarRect.Left + 6 + LIST_W, ComboRect.Bottom + 4 + ROW_H * WORLD_COMBO_ROWS);
+  ListRect := RectF(TB.BarRect.Left + 6, ComboRect.Bottom + 4, TB.BarRect.Left + 6 + LIST_W, ComboRect.Bottom + 4 + ROW_H * WORLD_COMBO_ROWS);
   Typeface := TSkTypeface.MakeDefault;
   SmallFont := TSkFont.Create(Typeface, 9);
   Paint := TSkPaint.Create(TSkPaintStyle.Fill);
@@ -10226,8 +10284,7 @@ begin
     I := First + Row;
     if I >= WORLD_PRESET_COUNT then
       Break;
-    RowRect := RectF(ListRect.Left + 4, ListRect.Top + Row * ROW_H,
-      ListRect.Right - 4, ListRect.Top + (Row + 1) * ROW_H);
+    RowRect := RectF(ListRect.Left + 4, ListRect.Top + Row * ROW_H, ListRect.Right - 4, ListRect.Top + (Row + 1) * ROW_H);
     if I = FGridPreset then
     begin
       Paint.Style := TSkPaintStyle.Fill;
@@ -10254,14 +10311,50 @@ var
   Typeface: ISkTypeface;
   Font: ISkFont;
   H: TSbxHeli;
+  CU: TSbxUnit;
   CX, BY, PW, PitchOff, Rad, Scale: Single;
   I: Integer;
   U: TSbxUnit;
   RX, RY, DX, DZ: Single;
   Pt: TPointF;
   Txt: string;
+  { Cockpit anchor values: position, heading, hull and instruments. The
+    interior cycle state reads them from the DIRECTLY CONTROLLED heli
+    unit, every other caller from the plain Heli mode start heli. }
+  AX, AY, AZ, AYaw, APitch, AHP, AMaxHP, AThr, ARocketSide: Single;
+  AAlive: Boolean;
 begin
-  H := FGame.Heli;
+  CU := FGame.ControlledUnit;
+  if (FControlCam = 2) and (CU <> nil) and (CU.Kind = sukHeli) then
+  begin
+    { cockpit of the controlled heli unit: position, heading and hull of
+      the machine; a unit has no throttle or rocket pylons, so the
+      throttle pins full and the lamp pylon stays on the left }
+    AAlive := True;
+    AX := CU.CX;
+    AY := CU.PosY;
+    AZ := CU.CZ;
+    AYaw := CU.Angle;
+    APitch := CU.Pitch;
+    AHP := CU.HP;
+    AMaxHP := CU.MaxHP;
+    AThr := 1.0;
+    ARocketSide := -1;
+  end
+  else
+  begin
+    H := FGame.Heli;
+    AAlive := H.Alive;
+    AX := H.X;
+    AY := H.Y;
+    AZ := H.Z;
+    AYaw := H.Yaw;
+    APitch := H.Pitch;
+    AHP := H.HP;
+    AMaxHP := H.MaxHP;
+    AThr := H.Throttle;
+    ARocketSide := H.RocketSide;
+  end;
   Typeface := TSkTypeface.MakeDefault;
   Font := TSkFont.Create(Typeface, 10);
   Paint := TSkPaint.Create(TSkPaintStyle.Stroke);
@@ -10275,36 +10368,29 @@ begin
   ACanvas.ClipRect(APlay);
   PW := APlay.Width;
 
-  if not H.Alive then
+  if not AAlive then
   begin
     Paint.Style := TSkPaintStyle.Fill;
     Paint.Color := $D8201005;
-    ACanvas.DrawRoundRect(RectF(APlay.Left + PW * 0.3, APlay.Top + APlay.Height * 0.4,
-      APlay.Left + PW * 0.7, APlay.Top + APlay.Height * 0.4 + 40), 8, 8, Paint);
+    ACanvas.DrawRoundRect(RectF(APlay.Left + PW * 0.3, APlay.Top + APlay.Height * 0.4, APlay.Left + PW * 0.7, APlay.Top + APlay.Height * 0.4 + 40), 8, 8, Paint);
     Paint.Color := $FFFF8060;
-    ACanvas.DrawSimpleText('HELI DOWN - RESPAWNING', APlay.Left + PW * 0.34,
-      APlay.Top + APlay.Height * 0.4 + 25, Font, Paint);
+    ACanvas.DrawSimpleText('HELI DOWN - RESPAWNING', APlay.Left + PW * 0.34, APlay.Top + APlay.Height * 0.4 + 25, Font, Paint);
     ACanvas.Restore; // release the clip before leaving
     Exit;
   end;
 
   CX := APlay.Left + PW * 0.5;
   BY := APlay.Bottom;
-  PitchOff := -H.Pitch * 80.0;
+  PitchOff := -APitch * 80.0;
 
   // ---- top frame + artificial horizon (Comanche cockpit lines) ----------
   Paint.Color := $FF2A2A2A;
   Paint.StrokeWidth := 8.0;
-  ACanvas.DrawLine(PointF(APlay.Left, APlay.Top + 20 + PitchOff),
-    PointF(APlay.Left + PW * 0.2, APlay.Top + 45 + PitchOff), Paint);
-  ACanvas.DrawLine(PointF(APlay.Left + PW * 0.2, APlay.Top + 45 + PitchOff),
-    PointF(CX, APlay.Top + 35 + PitchOff), Paint);
-  ACanvas.DrawLine(PointF(CX, APlay.Top + 35 + PitchOff),
-    PointF(APlay.Left + PW * 0.8, APlay.Top + 45 + PitchOff), Paint);
-  ACanvas.DrawLine(PointF(APlay.Left + PW * 0.8, APlay.Top + 45 + PitchOff),
-    PointF(APlay.Right, APlay.Top + 20 + PitchOff), Paint);
-  ACanvas.DrawLine(PointF(APlay.Left + PW * 0.15, APlay.Top + 40 + PitchOff),
-    PointF(APlay.Left + PW * 0.85, APlay.Top + 40 + PitchOff), Paint);
+  ACanvas.DrawLine(PointF(APlay.Left, APlay.Top + 20 + PitchOff), PointF(APlay.Left + PW * 0.2, APlay.Top + 45 + PitchOff), Paint);
+  ACanvas.DrawLine(PointF(APlay.Left + PW * 0.2, APlay.Top + 45 + PitchOff), PointF(CX, APlay.Top + 35 + PitchOff), Paint);
+  ACanvas.DrawLine(PointF(CX, APlay.Top + 35 + PitchOff), PointF(APlay.Left + PW * 0.8, APlay.Top + 45 + PitchOff), Paint);
+  ACanvas.DrawLine(PointF(APlay.Left + PW * 0.8, APlay.Top + 45 + PitchOff), PointF(APlay.Right, APlay.Top + 20 + PitchOff), Paint);
+  ACanvas.DrawLine(PointF(APlay.Left + PW * 0.15, APlay.Top + 40 + PitchOff), PointF(APlay.Left + PW * 0.85, APlay.Top + 40 + PitchOff), Paint);
 
   // ---- bottom console trapezoid ------------------------------------------
   Paint.StrokeWidth := 24.0;
@@ -10331,21 +10417,20 @@ begin
   ACanvas.DrawCircle(Pt, Rad * 0.33, Paint);
   Scale := Rad / 64.0; // radar range: 64 voxels
   // sweep line
-  ACanvas.DrawLine(Pt, PointF(Pt.X + Cos(FGame.GameTime * 3.0) * Rad,
-    Pt.Y + Sin(FGame.GameTime * 3.0) * Rad), Paint);
+  ACanvas.DrawLine(Pt, PointF(Pt.X + Cos(FGame.GameTime * 3.0) * Rad, Pt.Y + Sin(FGame.GameTime * 3.0) * Rad), Paint);
   Paint.Style := TSkPaintStyle.Fill;
   for I := 0 to FGame.UnitCount - 1 do
   begin
     U := FGame.Units[I];
     if U.Dying then
       Continue;
-    DX := U.CX - H.X;
-    DZ := U.CZ - H.Z;
+    DX := U.CX - AX;
+    DZ := U.CZ - AZ;
     if (DX * DX + DZ * DZ) > (64.0 * 64.0) then
       Continue;
     // right vector = (-sin(yaw), cos(yaw)), forward = (cos(yaw), sin(yaw))
-    RX := DX * (-Sin(H.Yaw)) + DZ * Cos(H.Yaw);
-    RY := DX * Cos(H.Yaw) + DZ * Sin(H.Yaw);
+    RX := DX * (-Sin(AYaw)) + DZ * Cos(AYaw);
+    RY := DX * Cos(AYaw) + DZ * Sin(AYaw);
     if U.IsEnemy then
       Paint.Color := $FFFF6A5A
     else
@@ -10361,24 +10446,24 @@ begin
   Paint.Color := $FF30343C;
   ACanvas.DrawRect(RectF(APlay.Left + 20, BY - 44, APlay.Left + 124, BY - 36), Paint);
   Paint.Color := $FFB03A2E;
-  if H.MaxHP > 0 then
-    ACanvas.DrawRect(RectF(APlay.Left + 20, BY - 44, APlay.Left + 20 + 104 * (H.HP / H.MaxHP), BY - 36), Paint);
+  if AMaxHP > 0 then
+    ACanvas.DrawRect(RectF(APlay.Left + 20, BY - 44, APlay.Left + 20 + 104 * (AHP / AMaxHP), BY - 36), Paint);
   Paint.Color := $FFE6ECF5;
-  ACanvas.DrawSimpleText(Format('HP %d/%d', [H.HP, H.MaxHP]), APlay.Left + 20, BY - 50, Font, Paint);
+  ACanvas.DrawSimpleText(format('HP %d/%d', [Round(AHP), Round(AMaxHP)]), APlay.Left + 20, BY - 50, Font, Paint);
   // throttle
   Paint.Color := $FF30343C;
   ACanvas.DrawRect(RectF(APlay.Left + 20, BY - 24, APlay.Left + 124, BY - 16), Paint);
   Paint.Color := $FF2E9ACD;
-  ACanvas.DrawRect(RectF(APlay.Left + 20, BY - 24, APlay.Left + 20 + 104 * H.Throttle, BY - 16), Paint);
+  ACanvas.DrawRect(RectF(APlay.Left + 20, BY - 24, APlay.Left + 20 + 104 * AThr, BY - 16), Paint);
   Paint.Color := $FFE6ECF5;
-  ACanvas.DrawSimpleText(Format('THR %d%%', [Round(H.Throttle * 100)]), APlay.Left + 20, BY - 30, Font, Paint);
+  ACanvas.DrawSimpleText(format('THR %d%%', [Round(AThr * 100)]), APlay.Left + 20, BY - 30, Font, Paint);
   // altitude + heading
-  Txt := Format('ALT %d', [Round(H.Y)]);
+  Txt := format('ALT %d', [Round(AY)]);
   ACanvas.DrawSimpleText(Txt, CX - 140, BY - 70, Font, Paint);
-  Txt := Format('HDG %d', [Round(H.Yaw * 180 / PI) mod 360]);
+  Txt := format('HDG %d', [Round(AYaw * 180 / PI) mod 360]);
   ACanvas.DrawSimpleText(Txt, CX + 90, BY - 70, Font, Paint);
   // rocket lamps: the next pylon to fire glows, the other one is dim
-  if H.RocketSide < 0 then
+  if ARocketSide < 0 then
   begin
     Paint.Color := $FF3CD96A;
     ACanvas.DrawCircle(PointF(CX - 60, BY - 76), 4, Paint);
@@ -10423,8 +10508,7 @@ begin
   if U.MaxHP > 0 then
   begin
     Paint.Color := $FF3CD96A;
-    ACanvas.DrawRect(RectF(APlay.Left + 20, BY - 24,
-      APlay.Left + 20 + 104 * (U.HP / U.MaxHP), BY - 16), Paint);
+    ACanvas.DrawRect(RectF(APlay.Left + 20, BY - 24, APlay.Left + 20 + 104 * (U.HP / U.MaxHP), BY - 16), Paint);
   end;
   Paint.Color := $FFE6ECF5;
   case U.Kind of
@@ -10436,7 +10520,7 @@ begin
     Txt := 'Heli: WASD fly, Q/E altitude, LMB laser';
   end;
   ACanvas.DrawSimpleText(Txt, APlay.Left + 20, BY - 30, Font, Paint);
-  Txt := Format('%s  %d/%d  (F / Esc = RTS)', [TSbxUnit.KindName(U.Kind), Round(U.HP), Round(U.MaxHP)]);
+  Txt := format('%s  %d/%d  (F / Esc = RTS)', [TSbxUnit.KindName(U.Kind), Round(U.HP), Round(U.MaxHP)]);
   ACanvas.DrawSimpleText(Txt, APlay.Left + 132, BY - 30, Font, Paint);
 end;
 
@@ -10467,6 +10551,11 @@ var
   DigUI: Boolean;
   DMode: Integer;
   DPX, DPY, DPZ, DGX, DGZ: Integer;
+  { hover target crosshair state: picked cell, enemy-under-pick verdict
+    and the armed command-bar pick mode }
+  OX, OY, OZ: Integer;
+  EnemyUnder: Boolean;
+  CmdBarPick: Integer;
 begin
   Paint := TSkPaint.Create(TSkPaintStyle.Fill);
   Paint.AntiAlias := True;
@@ -10476,7 +10565,8 @@ begin
   // open world size dropdown: drawn on top of the play field
   DrawWorldCombo(ACanvas, ViewW, ViewH);
 
-  if FMode <> sbmHeli then
+  { the interior cockpit view hides the minimap exactly like Heli mode }
+  if (FMode <> sbmHeli) and (FControlCam <> 2) then
     DrawMinimap(ACanvas, ViewW, ViewH);
 
   if not FGame.Ready then
@@ -10487,8 +10577,7 @@ begin
   begin
     BigFont := TSkFont.Create(TSkTypeface.MakeDefault, 30);
     MidFont := TSkFont.Create(TSkTypeface.MakeDefault, 13);
-    Banner := RectF(ViewW * 0.5 - 150, ViewH * 0.5 - 52,
-      ViewW * 0.5 + 150, ViewH * 0.5 + 52);
+    Banner := RectF(ViewW * 0.5 - 150, ViewH * 0.5 - 52, ViewW * 0.5 + 150, ViewH * 0.5 + 52);
     Paint.Style := TSkPaintStyle.Fill;
     Paint.Color := $B8101418;
     ACanvas.DrawRoundRect(Banner, 10, 10, Paint);
@@ -10500,13 +10589,35 @@ begin
     Txt := 'VICTORY';
     TW := BigFont.MeasureText(Txt);
     Paint.Color := $FFE8C860;
-    ACanvas.DrawSimpleText(Txt, ViewW * 0.5 - TW * 0.5,
-      ViewH * 0.5 - 8, BigFont, Paint);
-    Txt := Format('Level %d cleared', [FGame.Level]);
+    ACanvas.DrawSimpleText(Txt, ViewW * 0.5 - TW * 0.5, ViewH * 0.5 - 8, BigFont, Paint);
+    Txt := format('Level %d cleared', [FGame.Level]);
     TW := MidFont.MeasureText(Txt);
     Paint.Color := $FFB8C4D8;
-    ACanvas.DrawSimpleText(Txt, ViewW * 0.5 - TW * 0.5,
-      ViewH * 0.5 + 22, MidFont, Paint);
+    ACanvas.DrawSimpleText(Txt, ViewW * 0.5 - TW * 0.5, ViewH * 0.5 + 22, MidFont, Paint);
+  end;
+
+  // ---- YOU LOST banner over the failed level --------------------------------
+  if FGame.LostTimer > 0 then
+  begin
+    BigFont := TSkFont.Create(TSkTypeface.MakeDefault, 30);
+    MidFont := TSkFont.Create(TSkTypeface.MakeDefault, 13);
+    Banner := RectF(ViewW * 0.5 - 150, ViewH * 0.5 - 52, ViewW * 0.5 + 150, ViewH * 0.5 + 52);
+    Paint.Style := TSkPaintStyle.Fill;
+    Paint.Color := $B8101418;
+    ACanvas.DrawRoundRect(Banner, 10, 10, Paint);
+    Paint.Style := TSkPaintStyle.Stroke;
+    Paint.StrokeWidth := 2.0;
+    Paint.Color := $FFE05050;
+    ACanvas.DrawRoundRect(Banner, 10, 10, Paint);
+    Paint.Style := TSkPaintStyle.Fill;
+    Txt := 'YOU LOST';
+    TW := BigFont.MeasureText(Txt);
+    Paint.Color := $FFFF6868;
+    ACanvas.DrawSimpleText(Txt, ViewW * 0.5 - TW * 0.5, ViewH * 0.5 - 8, BigFont, Paint);
+    Txt := format('Level %d failed', [FGame.Level]);
+    TW := MidFont.MeasureText(Txt);
+    Paint.Color := $FFB8C4D8;
+    ACanvas.DrawSimpleText(Txt, ViewW * 0.5 - TW * 0.5, ViewH * 0.5 + 22, MidFont, Paint);
   end;
 
   // ---- projectile tracers (all modes) --------------------------------------
@@ -10528,11 +10639,16 @@ begin
       blast, sand for sand charges, blue for water, dark amber for oil,
       ember for lava, toxic green for nitro }
     case P.Payload of
-      Ord(TMaterialType.mtSand):  CoreCol := $FFE8D44E;
-      Ord(TMaterialType.mtWater): CoreCol := $FF50B0FF;
-      Ord(TMaterialType.mtOil):   CoreCol := $FFB07828;
-      Ord(TMaterialType.mtLava):  CoreCol := $FFFF6020;
-      Ord(TMaterialType.mtNitro): CoreCol := $FF40E858;
+      Ord(TMaterialType.mtSand):
+        CoreCol := $FFE8D44E;
+      Ord(TMaterialType.mtWater):
+        CoreCol := $FF50B0FF;
+      Ord(TMaterialType.mtOil):
+        CoreCol := $FFB07828;
+      Ord(TMaterialType.mtLava):
+        CoreCol := $FFFF6020;
+      Ord(TMaterialType.mtNitro):
+        CoreCol := $FF40E858;
     else
       CoreCol := $FFFFE060;
     end;
@@ -10596,11 +10712,14 @@ begin
     end;
   end;
 
-  if FMode = sbmHeli then
+  { Heli mode and the interior cycle state share the cockpit screen: the
+    minimap and the field markers stay off, the cockpit of the controlled
+    heli (cycle state 2) or of the start heli fills the view. }
+  if (FMode = sbmHeli) or (FControlCam = 2) then
   begin
-    // a directly controlled unit uses the chase camera instead of
-    // the fixed cockpit - the cockpit stays for the plain Heli mode view.
-    if FGame.ControlledUnitIdx >= 0 then
+    // a directly controlled unit in the EXTERIOR cycle state keeps the
+    // chase camera hints - the cockpit stays for the interior views.
+    if (FGame.ControlledUnitIdx >= 0) and (FControlCam <> 2) then
     begin
       Play := PlayRect(ViewW, ViewH);
       DrawChaseHints(ACanvas, Play);
@@ -10612,7 +10731,8 @@ begin
     Exit;
   end;
 
-  if FMode = sbmMortar then
+  { the interior cockpit view replaces the mortar aim crosshair }
+  if (FMode = sbmMortar) and (FControlCam <> 2) then
   begin
     // aim crosshair at the 3D cursor pick
     if (FPickMode = 1) or (FPickMode = 2) then
@@ -10692,8 +10812,7 @@ begin
       if U.Buried then
       begin
         Paint.Color := $FFE8B050;
-        ACanvas.DrawSimpleText('BURIED',
-          Pt.X - 20, Pt.Y + 12, SmallFont2, Paint);
+        ACanvas.DrawSimpleText('BURIED', Pt.X - 20, Pt.Y + 12, SmallFont2, Paint);
       end;
     end;
   end;
@@ -10728,12 +10847,45 @@ begin
     Paint.Style := TSkPaintStyle.Fill;
   end;
 
-  { A live selection plus a hovered enemy pick: the red target crosshair
-    follows the mouse cursor over the enemy unit. }
-  if (FGame.SelectedCount > 0) and (FPickMode = 1) then
+  { A live selection or an armed acid volley pick plus a hover over an
+    attack target: the red target crosshair follows the mouse cursor
+    whenever the picked cell sits on a visible enemy unit (within 2.5
+    voxels horizontally of the pick and within the unit's own height +
+    2.5 voxels vertically) or inside the enemy base zone. }
+  FParamLock.Acquire;
+  try
+    CmdBarPick := FCmdBarPick;
+  finally
+    FParamLock.Release;
+  end;
+  if ((FGame.SelectedCount > 0) or (CmdBarPick = BTN_CMD_ACID)) and ((FPickMode = 1) or (FPickMode = 2)) then
   begin
-    T := FGame.UnitAt(FPickX, FPickY, FPickZ);
-    if (T <> nil) and T.IsEnemy and (not EnemyHiddenByFog(T)) then
+    if FPickMode = 1 then
+    begin
+      OX := FPickX;
+      OY := FPickY;
+      OZ := FPickZ;
+    end
+    else
+    begin
+      OX := FPickGX;
+      OY := FGame.TerrainY(FPickGX, FPickGZ);
+      OZ := FPickGZ;
+    end;
+    EnemyUnder := FGame.InEnemyBase(OX, OZ);
+    if not EnemyUnder then
+      for I := 0 to FGame.UnitCount - 1 do
+      begin
+        U := FGame.Units[I];
+        if U.Dying or (not U.IsEnemy) or EnemyHiddenByFog(U) then
+          Continue;
+        if (Hypot(U.CX - (OX + 0.5), U.CZ - (OZ + 0.5)) <= 2.5) and (Abs(U.PosY - OY) <= U.FH + 2.5) then
+        begin
+          EnemyUnder := True;
+          Break;
+        end;
+      end;
+    if EnemyUnder then
     begin
       FParamLock.Acquire;
       try
@@ -10772,6 +10924,5 @@ begin
   end;
 end;
 
-
-
 end.
+

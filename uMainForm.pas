@@ -1,10 +1,12 @@
 unit uMainForm;
 
 interface
+
 uses
   System.SysUtils, System.Types, System.UITypes, System.Classes, System.Variants,
-  FMX.Types, FMX.Controls, FMX.Forms, FMX.Graphics, FMX.Dialogs, Yutani.SkiaIntro,
-  uSkiaCatlingCommand3D, Winapi.Windows, FMX.Platform.Win;
+  FMX.Types, FMX.Controls, FMX.Forms, FMX.Graphics, FMX.Dialogs,
+  Yutani.SkiaIntro, uSkiaCatlingCommand3D, Winapi.Windows, FMX.Platform.Win;
+
 type
   TMainForm = class(TForm)
     Timer1: TTimer;
@@ -17,8 +19,10 @@ type
     procedure SetFormAlpha(AAlpha: Byte);
   public
   end;
+
 var
   MainForm: TMainForm;
+
 implementation
 {$R *.fmx}
 
@@ -31,7 +35,6 @@ begin
   ExStyle := GetWindowLongPtr(Wnd, GWL_EXSTYLE);
   if (ExStyle and WS_EX_LAYERED) = 0 then
     SetWindowLongPtr(Wnd, GWL_EXSTYLE, ExStyle or WS_EX_LAYERED);
-
   SetLayeredWindowAttributes(Wnd, 0, AAlpha, LWA_ALPHA);
 end;
 
@@ -58,18 +61,16 @@ procedure TMainForm.Timer1Timer(Sender: TObject);
 begin
   if not FYutaniIntro.IntroFinished then
     Exit;
-
   if FAlpha = 0 then
   begin
-   Timer1.Interval := 40;
     Left := 100;
     Top := 100;
     FAlpha := 1;
     SetFormAlpha(FAlpha);
     FCatlingCommand.Active := True;
+    Application.ProcessMessages;
     Exit;
   end;
-
   if FAlpha < 240 then
   begin
     Inc(FAlpha, 10);
