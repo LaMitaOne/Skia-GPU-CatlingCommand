@@ -14,21 +14,31 @@ Sample Videos:
 v0.65: https://youtu.be/wTthjL_Swos  
 v0.6: https://youtu.be/9XfNDzpTM_0  
 v0.4: https://youtu.be/YC0kA5TJYKI     
+   
+### Under the Hood
+* **Pure Delphi + Skia4Delphi + OpenGL 4.3 Compute**: No external game engine runtime; simulation, raymarching, lighting, and UI run natively in Win64 Delphi with `Skia4Delphi` compositing.
+* **GPU cellular-automata & 3D DDA raymarching**: Falling sand, liquids, fire, lava, acid, explosions, and crater carving run directly in OpenGL 4.3 compute shaders using ping-pong `std430` SSBOs and race-free `atomicCompSwap` updates, rendered via real-time 3D DDA raymarching with async PBO readback.
+* **Depth-occluded point-splat pipeline**: Units, helicopters, rocket silos, and dynamically scanned `Models\` `.glb` props render from cached point clouds with per-unit animation, slope alignment, and pre-sized GPU buffers supporting up to `1000` units per side (`2000` total, default `256`).
+* **Decoupled background simulation**: Heavy GPU compute and physics stay off the UI thread behind explicit locks, keeping input, camera control, and the Skia HUD responsive even on integrated graphics (tested on a Ryzen 4500U).
+* **Lightweight audio & portable data**: SFX and optional ambience loops stream via `MiniAudio4Delphi`, while placed Build props serialize to compact UTF-8 JSON with relative `Models/` paths.
+
 
 ## Features
 
 ### Destructible 3D Falling-Sand Battlefield
 * **Live GPU voxel physics**: Sand, salt, gunpowder, and collapsed rubble slide into natural 3D piles; liquids flow and displace each other; fire, lava, and acid react with wood, plants, and oil; explosions carve real craters into the terrain.
 * **Seeded arenas, biomes & dam breach**: Random terrain layouts with flat bases, sand-castle walls, dunes, hills, sealed lake basins, river trenches, sand fords, oasis trees seated on locally flat ground, a **Snow** biome (bright compacted surface crust over dark subsoil), and an optional curved destructible retaining dam holding back an elevated reservoir with a dry upper-bank terrace and connecting ramp.
-* **OpenRA map import**: Load and cycle maps from `OpenRAMaps\` via **Load OpenRA Map** in the HUD toolbar (with a **Download OpenRA** link to `https://openra.net` in **Settings**), mapping `DESERT`, `TEMPERAT`, and `SNOW` / `WINTER` tilesets, water, clear ground, road lanes, cliff plateaus, `mpspawn` base/silo sites, destructible voxel trees, low `mtWall` fences, and `mtNitro` / `mtOil` barrel clusters onto the active grid.
-* **Scalable world sizes**: 16 presets from `96x48x96` up to `2048x48x2048`—including tall cubic compact worlds (`96x96x96` and `128x128x128`)—with bottom-up `FGridY`-anchored terrain heights and a transparent, material-colored minimap.
+* **OpenRA map import**: Load and cycle maps from `OpenRAMaps\` via **Load OpenRA Map** in the HUD toolbar (with a **Download OpenRA** link) in **Settings**), mapping `DESERT`, `TEMPERAT`, and `SNOW` / `WINTER` tilesets, water, clear ground, road lanes, cliff plateaus, `mpspawn` base/silo sites, destructible voxel trees, low `mtWall` fences, and `mtNitro` / `mtOil` barrel clusters onto the active grid.
+* **Scalable world sizes**: Presets starting at `64`-wide compact worlds up to `2048x48x2048`—including tall cubic compact arenas (`96x96x96` and `128x128x128`)—with bottom-up `FGridY`-anchored terrain heights and a transparent, material-colored minimap.
+* **Build tab props & symmetric army caps**: Dynamic subfolder scanning under `Models\` with live 3D ghost preview, middle-click rotation (`15°` steps), left-click placement on `TerrainY`, multiselect with bottom-bar `Destroy` / blast damage, and portable JSON export/import; **Settings** exposes a symmetric `Units/Side` cap (`100`, `200`, `256`, `500`, `750`, `1000`, default `256`) shared equally by player and enemy.
 * **Level progression & sandbox mode**: Clearing all enemy ground units, helicopters, and structures triggers a `VICTORY` banner and advances to a fresh seeded arena; **Only Build** turns off enemy AI, spawns, and incoming fire so you can experiment freely.
+
 
 <img height="300" alt="Wallpaper" src="https://github.com/user-attachments/assets/2ab00b3c-430d-423b-ab35-1633903c926e" />
 
 
 ### Units & Direct Control
-* **Shared RTS roster**: Select, box-select, move, and attack with **Catlings**, **Tanks**, and **Helicopters** from one list, spawn more anytime with **Catling +**, **Tank +**, and **Heli +**, and fight enemy forces that include **Ratlings** plus patrolling and reinforcing helicopters with 3D separation.
+* **Shared RTS roster & symmetric caps**: Select, Shift-select, or box-select any number of **Catlings**, **Tanks**, and **Helicopters** without a selection cap (the HUD header shows the true `SELECTED` total, displaying up to `12` individual HP bars plus a `+%d more` summary), spawn more anytime with **Catling +**, **Tank +**, and **Heli +**, and fight enemy forces with **Ratlings** plus patrolling and reinforcing helicopters with 3D separation under the shared `Units/Side` limit (`100`, `200`, `256`, `500`, `750`, or `1000`; default `256`).
 * **Catlings & Ratlings**: Loaded from `models\toon_cat_free.glb` and `models\Rat.glb` as solid shaded, depth-occluded splats with per-unit Catling coat colours (ginger, brown, slate grey, warm cream), tabby stripes, front eyes, procedural diagonal leg stride, subtle body bob, speed-scaled tail wag, diegetic glowing tail HP bars driven by `hpRamp(hpf)`, **Tactical Zoomies** speed bursts, and combat **Acid Hairballs**.
 * **Tanks**: Muted dark camo, chamfered side skirts, rear engine louvers, team-colored side shield plates, rotating turrets, rear spine health bars, terrain slope alignment (`pitch` and `roll`), dual track marks on sand, and a buried state—pile enough bulk material over a tank and it gets stuck until Catlings dig it free and tow it back onto level ground.
 * **Helicopters**: Fly straight over trenches, water, and sand piles without pathfinding detours, tilting forward in flight, casting angled searchlights at dusk and night, spinning a side-mounted vertical tail rotor, and showing damage on their rotor tint.
@@ -37,7 +47,8 @@ v0.4: https://youtu.be/YC0kA5TJYKI
 
 ### Digging, Rocket Silos & Mortars
 * **Dig & 3x3 sloped tunnels**: Short-click or dig close to a buried tank to send Catlings to excavate a rounded bowl pit, free trapped vehicles, and tow them onto open dry ground; click and drag to carve a clean `3x3` sloped bore (`TargetDepth = 5.0` voxels with smooth entry/exit ramps) so Catlings and Tanks travel along the tunnel floor beneath intact overhead roofs.
-* **Destructible rocket silos**: Each base has a rocket silo anchor on the ground rendered cleanly from oblique to overhead views. While your silo stands, **Mortar** launches sky-clamped parabolic arcs of **Blast**, **Sand**, **Water**, **Oil**, **Lava**, or **Nitro** with volumetric fire-and-smoke trails across the map at your crosshair; lose the silo and mortar fire locks (`SILO LOST`) until reset.
+* **Destructible rocket silos**: Each base has a rocket silo anchor on the ground rendered cleanly from oblique to overhead views. While your silo stands, **Mortar** launches sky-clamped parabolic arcs of **Blast**, **Sand**, **Water**, **Oil**, **Lava**, or **Nitro** with volumetric fire-and-smoke trails across the map at your crosshair (damaging and destroying units as well as placed Build-tab props within the blast radius); lose the silo and mortar fire locks (`SILO LOST`) until reset.
+
 
 <img height="300" alt="Unbenannt" src="https://github.com/user-attachments/assets/2ac5bad0-303e-4be8-ba61-64262c5c1515" />
 
@@ -46,23 +57,27 @@ v0.4: https://youtu.be/YC0kA5TJYKI
 * **Clouds, weather & Fog of War**: Multi-altitude drifting cloud decks visible from both top-down and upward views, `WeatherMode` (`Auto`, `Clear`, `Rain`, `Snow`), and Fog of War with dark mist banks that hide enemy overlays and minimap dots outside active sight.
 * **Sound effects & ambience**: Randomized explosion and payload-specific mortar impact sounds (`sfx\impact\`), looping unit movement sounds (`sfx\move\`) that stop on arrival or destruction, optional `rain.wav` and `farm.wav` ambience loops (`sfx\ambience\`), and match outcome cues (`sfx\menu\`).
 * **Selectable render styles**: Switch live between **Voxel** (crisp edges with rock strata on steep cliffs and softer neighborhood normals on natural ground), **Brick** (top-face studs and subtle plastic specular), and **Toon** (three-band cel shading with ink outlines).
-* **Context command bar, ground feedback & tabbed sidebar**: A semi-transparent dark rounded bottom-center command bar appears whenever friendly units are selected (with shared `Move`, `Stop`, `Control`, `Clear` plus unit-specific `Dig`, `Tunnel`, `Acid`, `Mortar`, `Hold`, `Attack`, and `Hover` buttons), alongside flat ground selection rings tinted by unit health (green to amber to red), hull wear and cracks, fading track marks and dust puffs, a compact semi-transparent HP stack for selected player units opposite the dockable sidebar, and **Play** / **Settings** tabs whose options persist across resets and new seeds (with the info/FPS overlay toggleable in **Settings**).
+* **Context command bar, ground feedback & tabbed sidebar**: A semi-transparent dark rounded bottom-center command bar appears whenever friendly units or placed Build-tab props are selected (showing `Move`, `Stop`, `Control`, `Clear` plus unit-specific `Dig`, `Tunnel`, `Trap`, `Acid`, `Mortar`, `Hold`, `Attack`, and `Hover` buttons for units, or batch actions starting with `Destroy` for selected props), alongside flat ground selection rings tinted by health (green to amber to red), hull wear and cracks, fading track marks and dust puffs, a compact semi-transparent HP stack opposite the dockable sidebar (showing the true `SELECTED` count, up to `12` individual bars, and `+%d more`), and **Play** / **Settings** / **Build** tabs whose options persist across resets and new seeds (with the info/FPS overlay toggleable in **Settings**).
+
 
 <img height="300" alt="1" src="https://github.com/user-attachments/assets/31119409-ef60-4ee8-b413-42f2464ad4bf" />
 
 
 ## Controls
 
-* **Left click / drag**: Paint the active material, fire the mortar in **Mortar** mode, box- or click-select in **Select** mode, or click near a spot or buried tank (hole / rescue dig) or drag (tunnel) in **Dig** mode.
-* **Right click**: Quick move or attack order in RTS mode; cancels **Dig** mode.
+* **Left click / drag**: Paint the active material, fire the mortar in **Mortar** mode, place the active **Build** prop preview on `TerrainY`, click-, Shift-, or box-select units and placed props in **Select** mode, or click near a spot or buried tank (hole / rescue dig) or drag (tunnel) in **Dig** mode.
+* **Right click**: Quick move or attack order in RTS mode; cancels **Dig** mode or active **Build** prop placement preview.
+* **Middle click**: Rotate the active **Build** prop ghost preview by `+15°` (drag to orbit camera).
 * **Right / middle mouse drag**: Orbit camera.
-* **Mouse wheel**: Cursor-anchored zoom toward the point under the pointer (or scroll the world-size list).
+* **Mouse wheel**: Cursor-anchored zoom toward the point under the pointer (or scroll the world-size and **Build** prop lists).
 * **WASD / Arrow keys**: Pan camera, or steer the controlled unit.
 * **G**: Dig ahead while in direct control.
 * **Q / E**: Adjust camera height, helicopter altitude, or catling actions in direct control.
-* **F / Esc**: Enter or exit direct control on the selected unit (or cancel an active pick mode).
+* **Delete**: Destroy currently selected **Build** props (also available via `Destroy` in the bottom-center action bar).
+* **F / Esc**: Enter or exit direct control on the selected unit (or cancel an active pick or **Build** placement mode).
 * **F1 – F4**: Build/RTS, Mortar, Heli, and Only Build modes.
 * **Home**: Reset camera view.
+
 
 ## Running
 
@@ -241,6 +256,14 @@ MIT
 - Added `4x4x4` brick occupancy skipping, dirty-brick wake tracking, compact local AO taps, and `0.75x` dynamic render scaling strictly during active camera movement
 
 <img height="500" alt="Unbenannt" src="https://github.com/user-attachments/assets/1c745e46-eeed-4611-8dba-b7f71110c4c4" />
+
+
+### Built From / Evolution
+*Catling Command* is the direct result and convergence of my previous Delphi / Skia / GPU experiments:
+
+- **[Skia-RTS-Game](https://github.com/LaMitaOne/Skia-RTS-Game)** (C&C-style RTS controls, A* pathfinding, AI skirmish combat, destructible environments & thread-safe particle physics)
+- **[Skia-Voxel-Comanche](https://github.com/LaMitaOne/Skia-Voxel-Comanche)** (dynamic terrain destruction, permanent bomb craters, helicopter flight physics & transparent water layer)
+- **[Skia-GPU-Powder-3D](https://github.com/LaMitaOne/Skia-GPU-Powder-3D)** (OpenGL 4.3 compute cellular-automata pipeline, race-free `atomicCompSwap` planning, 3D DDA raymarching & async PBO readback)
 
 
 ----
