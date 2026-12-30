@@ -1,4 +1,4 @@
-# Skia GPU Catling Command v0.7
+# Skia GPU Catling Command v0.71
 
 <img height="250" alt="CatlingCommand_Icon" src="https://github.com/user-attachments/assets/a1ac82a8-1318-4f69-b340-e91df3c2b3e8" />
 
@@ -74,6 +74,47 @@ MIT
 
 
 **latest Updates:**  
+
+## v0.71
+
+### Gameplay, Units & Physics
+
+- **Mortar flak, payload damage & dam crest hits (`uSkiaCatlingCommandGame.pas`):**
+  - Sampled all four surrounding height cells (`Floor`..`Ceil`) per projectile substep so arcing mortar rounds catch narrow dam crests instead of sinking inside.
+  - Applied scaled splash damage to all units on material mortar impacts (`Nitro 1.0`, `Lava 0.65`, `Oil 0.35`, `Sand 0.20`, `Water 0.10`), regardless of Fog of War.
+  - Added direct mid-air mortar flak hits on helicopter hulls and upward flame/blast plume reach (`14.0` voxels for Nitro, `7.0` for standard and lava mortar blasts) against low-hovering helicopters.
+- **Catling mid-air mortar interception (`uSkiaCatlingCommandGame.pas`):**
+  - Descending mortar rounds roll once per shell for a `22%` jump-catch by nearby Catlings (`4.5 s` cooldown, short vertical hop, crater cancelled, and scaled self-damage of `12%` standard, `25%` lava, or `35%` Nitro).
+- **One-way tank separation & deeper crater rescue (`uSkiaCatlingCommandGame.pas`):**
+  - Prevented lighter units from pushing tanks during idle separation, pathing, approach, or digging, and pinned buried or actively excavated tanks in place.
+  - Increased `TryCatlingDigStep` clearing from `3` to `6` cells per step while keeping `BT.BaseY` intact so rescued tanks never sink deeper.
+- **Heli flight collision, tree cleanup, unit limits & match states (`uSkiaCatlingCommandGame.pas`):**
+  - Added a 4-step terrain ridge sweep along direct-control helicopter movement so fast flight stops ahead of steep mountains.
+  - Removed `FTrees` records when lower trunks are hit by blasts or surrounding slope columns erode away.
+  - Raised `SBX_MAX_PLAYER_UNITS` to `112` and `SBX_MAX_ENEMY_UNITS` to `16`.
+  - Respawned enemy forces and cleared outcome timers when exiting `Only Build`, and added a `3.0 s` defeat countdown (`FLostTimer`) when the player silo and all player units are lost.
+
+### Controls, UI, Maps & Fog of War
+
+- **Skia intro, mode switching & helicopter direct control (`uSkiaCatlingCommand3D.pas`):**
+  - Integrated the Skia intro splash (`Yutani.SkiaIntro.pas`) on startup.
+  - Clicking a mortar charge activates Mortar mode directly, and clicking a material returns to Build mode while leaving `Only Build` active.
+  - Removed the separate helicopter interior button: pressing Direct Control once enters normal exterior view on the helicopter, pressing a second time switches to cockpit view (hiding the controlled helicopter hull and shadow), and pressing a third time exits Direct Control.
+- **Fog of War, targeting & maps (`uSkiaCatlingCommand3D.pas`):**
+  - Filtered unspotted enemy Ratling `.glb` models in `UploadModels` and enemy contact shadows in `UploadShadows` through `EnemyHiddenByFog`.
+  - Added a target crosshair over visible enemy units and bases when units are selected or Acid is armed, a `YOU LOST` banner matching `VICTORY`, compact and rectangular OpenRA-style map presets sorted by size (starting at `64x48x64` and `16:9`-like ratios, with `-` / `+` stopping at the smallest and largest entries without wrapping), and steady reservoir inflow after a dam breach.
+
+### Shaders, Audio & Performance
+
+- **Rotors, silos, shadows & atmosphere (`uSkiaCatlingCommand3DShaders.pas`, `uSkiaCatlingCommand3D.pas`):**
+  - Replaced filled rotor discs with slim two-blade spinning rotors (`17.3` main, `27.7` tail) featuring dark outer borders and full-span HP colour fills.
+  - Removed the floating Fog of War mist plane at `75%` grid height, dark silo smoke puffs, and the inner `dcap` disc inside `evalSiloSDF`.
+  - Anchored contact shadows directly under `(X, Z, groundSurfaceY)` so ellipses never jump across elevation changes.
+  - Reduced clear-weather cloud coverage (`covK = 0.14`), soft-compressed stacked beam/trail glow (`fxGlow`), gated headlights behind `gDusk > 0.15`, switched ground normals to `NEIGH6`, capped unit SDF traces at `56` steps, and lowered `MAX_MODEL_PTS` from `4000` to `2000`.
+- **Tank movement audio (`uSkiaCatlingCommandGame.pas`):**
+  - Raised the tank displacement threshold in `UpdateMovementSfx` from `0.0004` to `0.0225`, ignored buried tanks, shortened `FTankMoveHold` to `0.22 s`, and cached `FLastTankGain` / `FLastTankPan` (and heli equivalents) during hold decay.
+
+
 
 ## v0.7
 
