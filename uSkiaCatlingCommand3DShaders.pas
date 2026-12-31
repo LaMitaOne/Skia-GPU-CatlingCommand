@@ -37,31 +37,40 @@ interface
 
 function SRC_COMMANDS: AnsiString;
 // 3D explosion pass: applies queued blasts + queues fresh detonations.
+
 function SRC_DETONATE: AnsiString;
 // Movement intents + atomic destination claims.
+
 function SRC_PLAN: AnsiString;
 // Claim resolution into the ping-pong grid + receiver-side reactions.
+
 function SRC_PHYSICS: AnsiString;
 // Per-pixel 3D DDA raymarcher + mouse pick.
+
 function SRC_RENDER: AnsiString;
 // Point-splat pass of the optional local .glb soldier models: one thread
 // per model point / HP-strip segment, projected onto the render camera,
 // occluded by the voxel terrain through the heightmap image and blended
 // into the final image SRC_RENDER wrote.
+
 function SRC_MODELS: AnsiString;
 // Grounded contact shadows: one thread per living unit record, drawing a
 // soft dark ellipse onto the terrain surface under the unit (height-scaled
 // alpha and radius, offset against the sun direction, occlusion-checked
 // against the heightmap so tunnelled units never betray themselves).
+
 function SRC_SHADOWS: AnsiString;
 // One thread per (x,z) column: writes the topmost solid voxel (excluding
 // gases + unit armor) into an R8UI height texture, and the surface material
 // of that topmost voxel into a second R8UI texture (binding 3) - the minimap
 // colours itself with the REAL terrain materials instead of a flat ramp.
+
 function SRC_HEIGHTMAP: AnsiString;
 // One thread per 8x8x8 block: occupancy texture for the DDA empty-air skip.
+
 function SRC_OCCUPANCY: AnsiString;
 // Applies the CPU-side unit voxel stamps (clear phase + write phase).
+
 function SRC_UNITS: AnsiString;
 
 implementation
@@ -273,6 +282,7 @@ end;
     shell:  centerX centerZ y0 y1 outerRadius*4 innerRadius*4
     topo:   baseH, seed, waterLevel (0 = none), biome id
 ------------------------------------------------------------------------------}
+
 function SRC_COMMANDS: AnsiString;
 begin
   Result := '';
@@ -634,6 +644,7 @@ end;
   triples starting at element 1. Two queues ping-pong: the read queue was
   filled last frame, the write queue is filled now and read next frame.
 ------------------------------------------------------------------------------}
+
 function SRC_DETONATE: AnsiString;
 begin
   Result := '';
@@ -1030,6 +1041,7 @@ end;
   other) executes the exchange directly; without it such pairs would block
   each other forever.
 ------------------------------------------------------------------------------}
+
 function SRC_PHYSICS: AnsiString;
 begin
   Result := '';
@@ -1475,6 +1487,7 @@ end;
   - The invocation matching the mouse pixel writes the DDA pick result
     (mode / hit voxel / world hit / surface normal) into the pick SSBO.
 ------------------------------------------------------------------------------}
+
 function SRC_RENDER: AnsiString;
 begin
   Result := '';
@@ -2234,11 +2247,11 @@ begin
   Result := Result + 'vec3 projTrailGlow(vec3 roVox, vec3 rdVox) {'#10;
   Result := Result + '  vec3 sum = vec3(0.0);'#10;
   Result := Result + '  for (int i = 0; i < uProjCount; i++) {'#10;
-  Result := Result + '    float b = float(i) * 8.0;'#10;
-  Result := Result + '    vec3 pos = vec3(pj[int(b)], pj[int(b + 1.0)], pj[int(b + 2.0)]);'#10;
-  Result := Result + '    vec3 vel = vec3(pj[int(b + 3.0)], pj[int(b + 4.0)], pj[int(b + 5.0)]);'#10;
-  Result := Result + '    float kindv = pj[int(b + 6.0)];'#10;
-  Result := Result + '    float age = max(pj[int(b + 7.0)], 0.0);'#10;
+  Result := Result + '    int b = i * 8;'#10;
+  Result := Result + '    vec3 pos = vec3(pj[b], pj[b + 1], pj[b + 2]);'#10;
+  Result := Result + '    vec3 vel = vec3(pj[b + 3], pj[b + 4], pj[b + 5]);'#10;
+  Result := Result + '    float kindv = pj[b + 6];'#10;
+  Result := Result + '    float age = max(pj[b + 7], 0.0);'#10;
   Result := Result + '    bool enemy = (kindv - 8.0 * floor(kindv * 0.125)) >= 1.0;'#10;
   Result := Result + '    float kind = kindv - (enemy ? 8.0 : 0.0);'#10;
   Result := Result + '    if (length(vel) < 0.01) continue;'#10;
@@ -2255,7 +2268,6 @@ begin
   Result := Result + '      float t1 = span * (float(s + 1) / 12.0);'#10;
   Result := Result + '      vec3 p0 = pos - vel * t0 - vec3(0.0, 0.5 * grav * t0 * t0, 0.0);'#10;
   Result := Result + '      vec3 p1 = pos - vel * t1 - vec3(0.0, 0.5 * grav * t1 * t1, 0.0);'#10;
-
   Result := Result + '      vec3 seg = p1 - p0;'#10;
   Result := Result + '      vec3 mid = 0.5 * (p0 + p1);'#10;
   Result := Result + '      vec3 rayPt = roVox + rdVox * max(dot(mid - roVox, rdVox), 0.0);'#10;
@@ -2277,6 +2289,14 @@ begin
   Result := Result + '    vec3 headCol = mix(vec3(2.4, 2.1, 1.4), vec3(1.0, 0.42, 0.08), along);'#10;
   Result := Result + '    vec3 tailCol = mix(vec3(1.0, 0.42, 0.08), vec3(0.65, 0.12, 0.03), along);'#10;
   Result := Result + '    vec3 c = headCol * core + tailCol * halo * 0.60;'#10;
+  Result := Result + '    if (kind < 0.5) {'#10;
+  Result := Result + '      vec3 toHead = pos - roVox;'#10;
+  Result := Result + '      float hProj = max(dot(toHead, rdVox), 0.0);'#10;
+  Result := Result + '      float hDist2 = dot(toHead - rdVox * hProj, toHead - rdVox * hProj);'#10;
+  Result := Result + '      float hCore = exp(-hDist2 * 3.2);'#10;
+  Result := Result + '      float hBlur = exp(-hDist2 * 0.42);'#10;
+  Result := Result + '      c += vec3(1.8, 1.35, 0.65) * hCore * 0.45 + vec3(1.0, 0.46, 0.10) * hBlur * 0.42;'#10;
+  Result := Result + '    }'#10;
   Result := Result + '    if (enemy) c = mix(c, vec3(1.6, 0.30, 0.12) * (core + halo * 0.5), 0.45);'#10;
   Result := Result + '    sum += c * max(1.0 - along, 0.22);'#10;
   Result := Result + '  }'#10;
@@ -3347,8 +3367,8 @@ begin
   Result := Result + '    fill += vec3(0.14) * (1.0 - 0.5 * gDusk)'#10;
   Result := Result + '            * clamp(dot(n, -rd) * 0.5 + 0.5, 0.0, 1.0);'#10;
   Result := Result + '    vec3 hitVoxP = (hitPos - gBoxMin) / VOX_SIZE;'#10;
-  Result := Result + '    // radial flash light of explosions / shots / burning wrecks'#10;
-  Result := Result + '    fill += flashLightAt(hitVoxP);'#10;
+  Result := Result + '    vec3 hitFlash = flashLightAt(hitVoxP);'#10;
+
   Result := Result + '    // directional unit headlights: warm cones at dusk and night only -'#10;
   Result := Result + '    // daytime frames skip the per-pixel cone loop entirely'#10;
   Result := Result + '    if (gDusk > 0.15)'#10;
@@ -3633,6 +3653,7 @@ end;
   water depth above the supporting solid cell as imgHeight - imgBedY.
   Non-water columns store their own top Y there (depth 0).
 ------------------------------------------------------------------------------}
+
 function SRC_HEIGHTMAP: AnsiString;
 begin
   Result := '';
@@ -3689,6 +3710,7 @@ end;
   The DDA in SRC_RENDER skips whole empty blocks with one imageLoad, which
   removes the empty-air ray cost on the integrated GPU target.
 ------------------------------------------------------------------------------}
+
 function SRC_OCCUPANCY: AnsiString;
 begin
   Result := '';
@@ -3749,6 +3771,7 @@ end;
               the voxel, so the DDA 8^3 skip in SRC_RENDER can never hide a
               freshly stamped unit voxel between occupancy rebuilds.
 ------------------------------------------------------------------------------}
+
 function SRC_UNITS: AnsiString;
 begin
   Result := '';
@@ -3876,6 +3899,7 @@ end;
   fog of war; records flagged hidden (tunnel stealth) are skipped entirely
   - player models never hide.
 ------------------------------------------------------------------------------}
+
 function SRC_MODELS: AnsiString;
 begin
   Result := '';
@@ -4142,6 +4166,7 @@ end;
   airborne helis climb (1 / (1 + AGL * 0.14)), while the radius matches
   the unit footprint and widens slightly with height.
 ------------------------------------------------------------------------------}
+
 function SRC_SHADOWS: AnsiString;
 begin
   Result := '';

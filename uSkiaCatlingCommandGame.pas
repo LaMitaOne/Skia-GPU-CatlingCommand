@@ -444,6 +444,7 @@ type
   { Heli input state, filled by the host from the keyboard (worker thread);
     drives the FHeli respawn mirror (the unified direct control uses
     TSbxControlInput below). }
+
   TSbxHeliInput = record
     Fwd, Back, TurnLeft, TurnRight, Up, Down: Boolean;
     ThrottleUp, ThrottleDown, FireRocket: Boolean;
@@ -680,7 +681,7 @@ type
 
     { Resolved weather of the Settings tab (0 clear, 1 rain, 2 snow) - the
       sparse precipitation seeding of Update reads it. Set by the host. }
-    FWeather: Integer;
+      FWeather: Integer;
 
     FHeli: TSbxHeli;
     { Heli record kept for the cockpit / minimap (respawn state and
@@ -707,7 +708,7 @@ type
       the identical sound waits at least SBX_SFX_MIN_GAP seconds so nested
       loops (crushed cells, mass spawns) cannot stack dozens of overlapping
       voices in a single second. }
-    FLastCrunchTime: Single;
+      FLastCrunchTime: Single;
     FLastSpawnSfxTime: Single;
     FLastExplodeIdx: Integer;
     FLastImpactSfxTime: Double;
@@ -774,7 +775,7 @@ type
 
     { Defeat countdown: seconds left after losing the whole player force
       (and the player silo) until the arena rebuild is requested. }
-    FLostTimer: Single;
+      FLostTimer: Single;
     { Cached stereo mix (gain + pan) of the last live tank / heli movement
       loop sample - the hold tails keep playing at these values instead of
       jumping back to a fixed centre mix. }
@@ -786,7 +787,7 @@ type
       spatial mix of a one-shot / loop sound measures its distance and
       stereo pan against this position. The host refreshes it every frame
       from the render camera. }
-    FAudioCamX, FAudioCamY, FAudioCamZ: Single;
+      FAudioCamX, FAudioCamY, FAudioCamZ: Single;
     { Normalized horizontal RIGHT vector of the listener (pan projection). }
     FAudioRightX, FAudioRightZ: Single;
     procedure UpdateMovementSfx(Dt: Single);
@@ -2118,24 +2119,26 @@ end;
 
 function TSandboxGame.FloorAt(X, Z: Integer; RefY: Single): Integer;
 var
-  H, ScanTop: Integer;
+  H, ScanTop, RefI: Integer;
 begin
+  RefI := Max(2, Floor(RefY));
   if (X < 0) or (X >= FGridW) or (Z < 0) or (Z >= FGridZ) or (not FHeightValid) then
-    Exit(Max(1, Round(RefY)));
+    Exit(RefI);
   H := HeightAt(X, Z);
-  ScanTop := Min(FGridH - 2, Round(RefY) + 1);
-  { the column top sits below the scan start: it is the highest solid
-    voxel below the reference - falls of any depth follow it down }
+  ScanTop := Min(FGridH - 2, RefI + 1);
+  { open sky or lowered ground below the reference level: follow it down }
   if H < ScanTop then
+    Exit(Max(1, H + 1));
+  { only step up when the surrounding 3x3 columns are open sky too; a low
+    tunnel portal lip has a taller roof right beside it and must not pull
+    the unit upward onto the ceiling }
+  if (H + 1 <= RefI + SBX_MAX_STEP) and (HeightAt(X - 1, Z) <= RefI + SBX_MAX_STEP) and (HeightAt(X + 1, Z) <= RefI + SBX_MAX_STEP) and (HeightAt(X, Z - 1) <= RefI + SBX_MAX_STEP) and (HeightAt(X, Z + 1) <= RefI + SBX_MAX_STEP) then
     Exit(H + 1);
-  { step up onto the open surface: a walkable step of up to SBX_MAX_STEP
-    above the reference level climbs like the regular terrain follow }
-  if H + 1 <= Round(RefY) + SBX_MAX_STEP then
-    Exit(H + 1);
-  { cliff face / covered bore: the floor under the reference cannot be
-    read from the heightmap - the tracked reference level IS the dug floor }
-  Result := Max(2, Round(RefY));
+  Result := RefI;
 end;
+
+
+
 { Smooth alive mirror of the continuous health pool: the voxel count is
   the ceiling of the pool fraction while any health is left, so damage
   wear, HUD counts and the debris scatter all move with every hit. }
@@ -2723,6 +2726,7 @@ end;
   kind - a shell reads the target kind - and only a fully drained pool
   (HP <= 0) destroys the unit. The GPU carves the very same voxels out of
   the grid (applyBlast of SRC_DETONATE), both sides stay in sync. }
+
 procedure TSandboxGame.DamageAt(VX, VY, VZ, Radius, Force: Integer; AKind: TSbxProjKind; DmgScale: Single; PlumeHeight: Single);
 var
   I: Integer;
@@ -3517,6 +3521,7 @@ end;
   and any column whose terrain top rises above the ray (HeightAt >
   sample Y + 0.5) blocks the fire. Indirect high-arc mortar fire never
   runs through this gate. }
+
 function TSandboxGame.HasTerrainLineOfSight(SX, SY, SZ, TX, TY, TZ: Single): Boolean;
 var
   DX, DY, DZ, Len, T, Step, RX, RY, RZ: Single;
@@ -3557,6 +3562,7 @@ end;
   (topmost solid voxel of its column, armour and gases excluded) rises
   more than 3 voxels over the unit's standing level. Units inside a
   covered dug bore are hidden from the opposing side. }
+
 function TSandboxGame.IsUnitUnderTunnelRoof(const U: TSbxUnit): Boolean;
 begin
   Result := False;
@@ -3569,6 +3575,7 @@ end;
   two (at Target.PosY + 1.0, i.e. eye height inside the bore) pass
   through open air - the heightmap's topmost solid voxel of every sampled
   column lies below the sample, so no roof / wall stands between them. }
+
 function TSandboxGame.HasDirectPortalLineOfSight(const Observer, Target: TSbxUnit): Boolean;
 const
   PORTAL_DIST = 3.5;
@@ -3610,6 +3617,7 @@ end;
   bore is only visible to the opposing side through a DIRECT portal line
   of sight - an observer of that side standing close and level with the
   entrance. }
+
 function TSandboxGame.IsUnitSpottedBySide(const Target: TSbxUnit; ViewerSide: Integer): Boolean;
 var
   I: Integer;
@@ -6122,6 +6130,7 @@ end;
 { Spits one acid hairball: a short-range pkShell arc carrying the
   SBX_MAT_ACID_ID payload from the catling's mouth to the target cell
   (0.55 s flight, gravity solved backwards so it lands exactly there). }
+
 procedure TSandboxGame.SpitAcidHairball(U: TSbxUnit; TX, TY, TZ: Single);
 var
   P: TSbxProjectile;
@@ -6152,6 +6161,7 @@ end;
 { Impact of an acid hairball: stamps a compact MAT_ACID blob at the impact
   cell, deals 18.0 splash damage inside radius 2.2 with the usual radial
   falloff and flashes a green acid burst. }
+
 procedure TSandboxGame.AcidSplashDamage(VX, VY, VZ: Integer);
 const
   ACID_DMG = 10.0;
@@ -6224,6 +6234,7 @@ end;
   contributes up to SBX_STEAM_CATLING_NUDGE (<= 0.05 voxels / tick), falling
   off quadratically over the 2-voxel puff radius. 0.0 = no puff in reach -
   and tanks never call this at all (weight principle). }
+
 function TSandboxGame.SteamBreathAt(X, Z: Single): Single;
 var
   I: Integer;
@@ -6891,6 +6902,7 @@ end;
 { Full stop of the selection: every unit drops its path, flight target,
   attack target and dig order and releases its cover; a running zoomie
   burst of a catling ends with it. }
+
 procedure TSandboxGame.OrderSelectedStop;
 var
   I: Integer;
@@ -6926,6 +6938,7 @@ end;
 { Hold position of the tanks: the hulls stop driving (path and flight
   target cleared) while the explicit attack target and the auto-acquired
   fire stay armed - a dug-in tank keeps shooting. }
+
 procedure TSandboxGame.OrderSelectedHold;
 var
   I: Integer;
@@ -6946,6 +6959,7 @@ begin
 end;
 { Hover in place of the helis: the flight target clears so the machines
   hold their current spot in the air. }
+
 procedure TSandboxGame.OrderSelectedHover;
 var
   I: Integer;
@@ -6965,6 +6979,7 @@ end;
 { Combat acid hairball at a point: every selected catling whose acid
   cooldown has expired spits one arc at the target cell; not-ready
   catlings simply skip (their own cooldown keeps ticking). }
+
 procedure TSandboxGame.OrderSelectedAcid(TX, TY, TZ: Single);
 var
   I: Integer;
@@ -6984,6 +6999,7 @@ end;
 { Kind bitmask of the current selection (bit 0 catling, bit 1 tank,
   bit 2 heli) - the host derives the command bar button set from it and
   the bar hides completely at zero. }
+
 function TSandboxGame.SelectedKinds: Integer;
 var
   I: Integer;
@@ -7609,11 +7625,7 @@ begin
       TY := Round(FTrees[I].Y);
       TrunkTop := TY + Round(FTrees[I].TrunkH) - 1;
       ColTop := HeightAt(TX, TZ);
-      if (ColTop < TY - 1) or (ColTop < TY + (Round(FTrees[I].TrunkH) div 2) - 1)
-        or (FSurfaceValid and (FSurface[TX + FGridW * TZ] <> SBX_MAT_WOOD)
-          and not ((FSurface[TX + FGridW * TZ] = SBX_MAT_PLANT) and (ColTop > TrunkTop)))
-        or ((HeightAt(TX - 1, TZ) < TY - 1) and (HeightAt(TX + 1, TZ) < TY - 1)
-          and (HeightAt(TX, TZ - 1) < TY - 1) and (HeightAt(TX, TZ + 1) < TY - 1)) then
+      if (ColTop < TY - 1) or (ColTop < TY + (Round(FTrees[I].TrunkH) div 2) - 1) or (FSurfaceValid and (FSurface[TX + FGridW * TZ] <> SBX_MAT_WOOD) and not ((FSurface[TX + FGridW * TZ] = SBX_MAT_PLANT) and (ColTop > TrunkTop))) or ((HeightAt(TX - 1, TZ) < TY - 1) and (HeightAt(TX + 1, TZ) < TY - 1) and (HeightAt(TX, TZ - 1) < TY - 1) and (HeightAt(TX, TZ + 1) < TY - 1)) then
         FTrees.Delete(I);
     end;
 
@@ -7728,6 +7740,7 @@ end;
 { Audio listener mirror of the render camera (voxel coordinates + the
   normalized horizontal right vector). The host refreshes it every frame;
   CalcSpatialMix reads it for every spatialized sound. }
+
 procedure TSandboxGame.SetAudioListener(CamX, CamY, CamZ, RightX, RightZ: Single);
 var
   Len: Single;
@@ -7765,6 +7778,7 @@ end;
   the camera listener. Assumes the audio engine takes the pan as a third
   argument of PlaySoundEffect (mono / centered callers keep the plain
   two-argument call). }
+
 procedure TSandboxGame.PlaySfx3D(const Path: string; WX, WY, WZ: Single; BaseVol: Single);
 var
   Gain, Pan: Single;
