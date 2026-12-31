@@ -4647,10 +4647,8 @@ begin
     glDispatchCompute(FWorkX, FWorkY, FWorkZ);
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
   end;
-
   // ---- 8. UNITS pass (one-shot stamp list) --------------------------------
   RunUnitsPass(ClearCnt, WriteCnt);
-
   // ---- 9. DETONATE pass (0=Voxels, 1=BlastR, 2=BlastW, 3=CpuBlasts, 4=BrickOcc)
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FVoxels[FGridIndex]);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, FBlastQueue[FBlastIndex]);
@@ -4663,7 +4661,6 @@ begin
   glUniform3i(FLocDet_Grid, FGridX, FGridY, FGridZ);
   glDispatchCompute(FWorkX, FWorkY, FWorkZ);
   glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-
   // ---- 10. PLAN pass (0=Voxels, 1=Plans, 2=Claims, 3=BrickOcc) ------------
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FVoxels[FGridIndex]);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, FPlanBuf);
@@ -4676,7 +4673,6 @@ begin
   glUniform1i(FLocPlan_Water, FWaterLevel);
   glDispatchCompute(FWorkX, FWorkY, FWorkZ);
   glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-
   // ---- 11. PHYSICS pass (0=VoxelsA, 1=VoxelsB, 2=Plans, 3=Claims, 4=BrickOcc)
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FVoxels[FGridIndex]);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, FVoxels[FGridIndex xor 1]);
@@ -4701,7 +4697,6 @@ begin
     glUniform4fv(FLocPhys_FlashPosRad, FlashCnt, @FFlashPosRad[0]);
   glDispatchCompute(FWorkX, FWorkY, FWorkZ);
   glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-
   FGridIndex := FGridIndex xor 1;
   FBlastIndex := FBlastIndex xor 1;
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FVoxels[FGridIndex]);

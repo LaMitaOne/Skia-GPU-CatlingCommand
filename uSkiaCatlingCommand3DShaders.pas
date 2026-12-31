@@ -808,14 +808,14 @@ begin
   Result := Result + '#version 430'#10;
   Result := Result + 'layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;'#10;
   Result := Result + 'layout(std430, binding = 0) readonly buffer Voxels { uint vx[]; };'#10;
-  Result := Result + 'layout(std430, binding = 2) writeonly buffer Plans { uint pl[]; };'#10;
-  Result := Result + 'layout(std430, binding = 3) buffer Claims { uint cl[]; };'#10;
+  Result := Result + 'layout(std430, binding = 1) writeonly buffer Plans { uint pl[]; };'#10;
+  Result := Result + 'layout(std430, binding = 2) buffer Claims { uint cl[]; };'#10;
   Result := Result + 'uniform uint uFrame;'#10;
   Result := Result + '// Arena waterline; the reaction pass absorbs stray water above it.'#10;
   Result := Result + 'uniform int uWaterLevel;'#10;
   Result := Result + '// 4x4x4-voxel brick occupancy mask: PLAN marks the bricks of cells that'#10;
   Result := Result + '// plan a move (edits, blasts, digging, flowing liquids / powders).'#10;
-  Result := Result + 'layout(std430, binding = 14) buffer BrickOcc { uint brickOcc[]; };'#10;
+  Result := Result + 'layout(std430, binding = 3) buffer BrickOcc { uint brickOcc[]; };'#10;
   Result := Result + ''#10;
   Result := Result + GLSL_COMMON;
   Result := Result + ''#10;
