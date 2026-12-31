@@ -4633,25 +4633,13 @@ begin
   glClearBufferData(GL_SHADER_STORAGE_BUFFER, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, @ZeroVal);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
-  // ---- 6. Bind all SSBOs (0 = current grid, 1 = next grid, ...) -------------
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FVoxels[FGridIndex]);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, FVoxels[FGridIndex xor 1]);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, FPlanBuf);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, FClaimBuf);
-  if FCmdCount > 0 then
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, FCmdBuf);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, FBlastQueue[FBlastIndex]);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, FBlastQueue[FBlastIndex xor 1]);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, FPickBuf);
-  { Brick occupancy mask (binding 14): COMMANDS / DETONATE / PLAN / PHYSICS
-    keep it awake around every edited, blasted, moving or reacting cell -
-    SRC_RENDER then skips empty air bricks in a single read. }
-  if FBrickBuf <> 0 then
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BRICK_OCC_BINDING, FBrickBuf);
-
-  // ---- 7. COMMANDS pass (brush / clear / presets / AI walls) ----------------
+  // ---- 7. COMMANDS pass (0=Voxels, 1=Commands, 2=BrickOcc) ----------------
   if FCmdCount > 0 then
   begin
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FVoxels[FGridIndex]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, FCmdBuf);
+    if FBrickBuf <> 0 then
+      glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, FBrickBuf);
     glUseProgram(FCmdProgram);
     glUniform1ui(FLocCmd_Frame, FFrame);
     glUniform1i(FLocCmd_Count, FCmdCount);
@@ -4660,20 +4648,28 @@ begin
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
   end;
 
-  // ---- 8. UNITS pass (one-shot stamp list: team debris + wreck debris +
-  // payload balls + debris clears - living units stamp nothing, they
-  // are rendered by their procedural SDFs) ------------------------------
-  // The list is uploaded exactly ONCE per tick by UploadGameBuffers.
+  // ---- 8. UNITS pass (one-shot stamp list) --------------------------------
   RunUnitsPass(ClearCnt, WriteCnt);
 
-  // ---- 9. DETONATE pass (GPU chain queue + CPU-injected game blasts) -------
+  // ---- 9. DETONATE pass (0=Voxels, 1=BlastR, 2=BlastW, 3=CpuBlasts, 4=BrickOcc)
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FVoxels[FGridIndex]);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, FBlastQueue[FBlastIndex]);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, FBlastQueue[FBlastIndex xor 1]);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, FCpuBlastBuf);
+  if FBrickBuf <> 0 then
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, FBrickBuf);
   glUseProgram(FDetonateProgram);
   glUniform1ui(FLocDet_Frame, FFrame);
   glUniform3i(FLocDet_Grid, FGridX, FGridY, FGridZ);
   glDispatchCompute(FWorkX, FWorkY, FWorkZ);
   glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-  // ---- 10. PLAN pass (movement intents + atomic claims) ---------------------
+  // ---- 10. PLAN pass (0=Voxels, 1=Plans, 2=Claims, 3=BrickOcc) ------------
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FVoxels[FGridIndex]);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, FPlanBuf);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, FClaimBuf);
+  if FBrickBuf <> 0 then
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, FBrickBuf);
   glUseProgram(FPlanProgram);
   glUniform1ui(FLocPlan_Frame, FFrame);
   glUniform3i(FLocPlan_Grid, FGridX, FGridY, FGridZ);
@@ -4681,13 +4677,17 @@ begin
   glDispatchCompute(FWorkX, FWorkY, FWorkZ);
   glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-  // ---- 11. PHYSICS pass (resolves claims into the NEXT grid) ----------------
+  // ---- 11. PHYSICS pass (0=VoxelsA, 1=VoxelsB, 2=Plans, 3=Claims, 4=BrickOcc)
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FVoxels[FGridIndex]);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, FVoxels[FGridIndex xor 1]);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, FPlanBuf);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, FClaimBuf);
+  if FBrickBuf <> 0 then
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, FBrickBuf);
   glUseProgram(FPhysProgram);
   glUniform1ui(FLocPhys_Frame, FFrame);
   glUniform3i(FLocPhys_Grid, FGridX, FGridY, FGridZ);
   glUniform1i(FLocPhys_Water, FWaterLevel);
-  { Snow melt inputs: warm midday hours melt exposed snow, active blast
-    flashes vaporize it on contact. }
   FParamLock.Acquire;
   try
     glUniform1f(FLocPhys_TimeOfDay, FSettings.TimeOfDay);
@@ -4702,14 +4702,10 @@ begin
   glDispatchCompute(FWorkX, FWorkY, FWorkZ);
   glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-  // Ping-pong the voxel grids and the blast queues: the freshly written
-  // buffers become "current" for the RENDER pass and the next tick.
   FGridIndex := FGridIndex xor 1;
   FBlastIndex := FBlastIndex xor 1;
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FVoxels[FGridIndex]);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, FVoxels[FGridIndex xor 1]);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, FBlastQueue[FBlastIndex]);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, FBlastQueue[FBlastIndex xor 1]);
+
 
   // ---- 12. HEIGHTMAP pass (R8UI topmost solid voxel + surface material
   //      + water bed Y) -----------------------------------------------------
@@ -5027,7 +5023,17 @@ begin
     other three modes pin one fixed overlay. }
   WeatherV := ResolveWeather;
   glUniform1i(FLocR_Weather, WeatherV);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FVoxels[FGridIndex]);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, FPickBuf);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, FSdfUnitBuf);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, FFxBuf);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, FFogBuf);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, FTreeBuf);
+  if FBrickBuf <> 0 then
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, FBrickBuf);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, FProjTrailBuf);
   glDispatchCompute((SimW + 15) div 16, (SimH + 15) div 16, 1);
+
   glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT or GL_SHADER_STORAGE_BARRIER_BIT or GL_TEXTURE_FETCH_BARRIER_BIT);
   { GROUNDED CONTACT SHADOWS: the soft ellipses darken the finished image
     beneath every living unit (height-scaled alpha, offset against the
@@ -9428,13 +9434,12 @@ begin
   if FOccTex = 0 then
     Exit; // no world yet (the first tick creates the occupancy texture)
   glUseProgram(FUnitsProgram);
-  // the stamps always go onto the CURRENT page (binding 0)
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FVoxels[FGridIndex]);
-  // occupancy cells get marked in the same pass (image unit 1, writable)
-  glBindImageTexture(1, FOccTex, 0, 1, 0, GL_WRITE_ONLY, GL_R8UI);
-  // the brick occupancy mask wakes around every stamped cell as well
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, FUnitStampBuf);
   if FBrickBuf <> 0 then
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BRICK_OCC_BINDING, FBrickBuf);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, FBrickBuf);
+  glBindImageTexture(1, FOccTex, 0, 1, 0, GL_WRITE_ONLY, GL_R8UI);
+
   glUniform3i(FLocUnits_Grid, FGridX, FGridY, FGridZ);
   if ClearCnt > 0 then
   begin
@@ -10288,10 +10293,11 @@ begin
   { heightmap image: topmost solid voxel Y per column - the occlusion
     oracle of every splat (hills, walls, tree debris) }
   glBindImageTexture(2, FHeightTex, 0, 0, 0, GL_READ_ONLY, GL_R8UI);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, MODEL_PT_BINDING, FModelPtBuf);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, MODEL_XF_BINDING, FModelXfBuf);
   if FFogBuf <> 0 then
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 12, FFogBuf);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FFogBuf);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, FModelPtBuf);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, FModelXfBuf);
+
   glUniform2f(FLocM_Res, SimW, SimH);
   glUniform3f(FLocM_CamPos, Eye.X, Eye.Y, Eye.Z);
   glUniform3f(FLocM_CamFwd, Fwd.X, Fwd.Y, Fwd.Z);
@@ -10384,7 +10390,6 @@ begin
   Cz := (MinZ + MaxZ) * 0.5;
   ARadius := Max(Ex, Ez) * Scl * 0.5 + 0.25;
   Base := Slot * MAX_MODEL_PTS * MODEL_PT_FLOATS;
-
   APtCount := 0;
   for I := 0 to Min(N, MAX_MODEL_PTS) - 1 do
   begin
@@ -10395,7 +10400,6 @@ begin
       SrcIdx := (Int64(I) * N) div MAX_MODEL_PTS;
     RX := (Raw[SrcIdx].Position.X - Cx) * Scl;
     RY := (Raw[SrcIdx].Position.Y - MinY) * Scl + 1.05;
-
     RZ := (Raw[SrcIdx].Position.Z - Cz) * Scl;
     { colour unpack ($AARRGGBB): the loader packs RGBA into one cardinal;
       near-white untextured samples receive a height-shaded stone tone }
@@ -10752,7 +10756,8 @@ begin
   { heightmap image: topmost solid voxel Y per column - the occlusion
     oracle of every shadow (hills, walls, debris between eye and ground) }
   glBindImageTexture(2, FHeightTex, 0, 0, 0, GL_READ_ONLY, GL_R8UI);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, SHADOW_BINDING, FShadowBuf);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FShadowBuf);
+
   glUniform2f(FLocS_Res, SimW, SimH);
   glUniform3f(FLocS_CamPos, Eye.X, Eye.Y, Eye.Z);
   glUniform3f(FLocS_CamFwd, Fwd.X, Fwd.Y, Fwd.Z);
