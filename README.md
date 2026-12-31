@@ -51,8 +51,8 @@ v0.4: https://youtu.be/YC0kA5TJYKI
 <img height="150" alt="Unbenannt" src="https://github.com/user-attachments/assets/274e1b06-30d0-40d0-8601-bd36079437e5" />   
 <br>    
 <em>Rare picture of a flooded hidden Catling attack tunnel (most who saw it never came back).</em>    
-   
-   
+
+<br><br>
     
 * **Destructible rocket silos**: Each base has a rocket silo anchor on the ground rendered cleanly from oblique to overhead views. While your silo stands, **Mortar** launches sky-clamped parabolic arcs of **Blast**, **Sand**, **Water**, **Oil**, **Lava**, or **Nitro** with volumetric fire-and-smoke trails across the map at your crosshair (damaging and destroying units as well as placed Build-tab props within the blast radius); lose the silo and mortar fire locks (`SILO LOST`) until reset.
 
