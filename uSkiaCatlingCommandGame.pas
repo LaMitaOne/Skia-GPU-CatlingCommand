@@ -1,5 +1,5 @@
 {*******************************************************************************
-  uSkiaCatlingCommandGame v0.71 (Sandbox Battle Logic - pure simulation, no GL / Skia)
+  uSkiaCatlingCommandGame v0.72 (Sandbox Battle Logic - pure simulation, no GL / Skia)
 ********************************************************************************
   Gameplay layer for the uSkiaCatlingCommando3D voxel sandbox
   ("Catling Command"):
@@ -43,11 +43,11 @@
       after firing (two-stage beam glow in SRC_RENDER), measured CurSpeed,
       bounded ring buffers for tracks (96 entries) and flat dust puffs
       (32 entries) that never touch the heightmap, pathfinding or weights.
-    - Minimal enemy AI: spawns up to SBX_MAX_PLAYER_UNITS on free sand via
-      spiral search, sends units across and fires occasional mortar shells
-      ("Only Build" disables AI and enemy fire completely). MAT_STEAM (id
-      12) never counts as ground: tanks ignore it completely and catlings
-      feel at most <= 0.05 voxels/tick lateral drift.
+    - Minimal enemy AI: reinforces its side up to the shared MaxUnitsPerSide
+      cap on free sand via spiral search, sends units across and fires
+      occasional mortar shells ("Only Build" disables AI and enemy fire
+      completely). MAT_STEAM (id 12) never counts as ground: tanks ignore it
+      completely and catlings feel at most <= 0.05 voxels/tick lateral drift.
   The host (uSkiaCatlingCommando3D) calls, once per fixed tick (25 Hz):
   SetWorld / SetHeightmap / SetSurfaceMap / Update(Dt, HeliInput,
   ControlInput) and drains the produced Blasts, Walls, DugCells and
@@ -55,7 +55,8 @@
   state is owned by the worker thread; the host submits user intents via
   locked pending flags.
   Author:  Lara Miriam Tamy Reschke
-  License: MIT
+  License: Apache 2.0
+  SPDX-License-Identifier: Apache-2.0
 *******************************************************************************}
 
 
@@ -109,11 +110,20 @@ const
   SBX_SOLDIER_CD = 2.0;
   SBX_TANK_SPEED = 6.0;
   SBX_SOLDIER_SPEED = 8.0;
-  { Player army limit - catlings, tanks and helis can be spawned freely at
-    any time; the player may field up to SBX_MAX_PLAYER_UNITS units while
-    the enemy army never exceeds SBX_MAX_ENEMY_UNITS. }
+  { Per-side army limit: catlings, tanks and helis can be spawned freely at
+    any time, but BOTH sides share the same live cap MaxUnitsPerSide
+    (100..1000, default 256, Settings tab "Units/Side") - the player spawn
+    buttons of the host and the enemy AI reinforcement gates measure against
+    it. The two legacy constants below only keep their ids reserved. }
   SBX_MAX_PLAYER_UNITS = 112;
   SBX_MAX_ENEMY_UNITS = 16;
+  { Bounds and default of the symmetric per-side unit cap (SetMaxUnitsPerSide
+    clamps into this range). Lowering the cap at runtime never removes
+    existing alive units - only new spawns wait until the side drops below
+    the limit again. }
+  SBX_UNIT_CAP_MIN = 100;
+  SBX_UNIT_CAP_MAX = 1000;
+  SBX_UNIT_CAP_DEFAULT = 256;
   { Compact unit clusters: a tank is exactly 10 voxels (a FULL 2x3 bottom
     tub of 6 voxels + the 2x2 turret centred on top), a catling exactly
     2 voxels (a flat 2x1x1 silhouette lying lengthwise at ground level).
@@ -400,6 +410,7 @@ type
     RenderStyle: Integer;         // 0 voxel, 1 brick, 2 clay
     WeatherMode: Integer;         // 0 auto, 1 clear, 2 rain, 3 snow
     FpsCap: Integer;              // render rate limit: 30/45/60/90/120/240
+    MaxUnitsPerSide: Integer;     // symmetric army cap, 100..1000 (default 256)
   end;
 
   TSbxProjectile = record
@@ -711,6 +722,13 @@ type
     FOnlyBuildCleanup: Boolean; // pending enemy removal (run inside Update)
     FMortarPayload: Integer;  // 0 = blast, else SBX_MAT_* ball charge
     FBaseH: Integer;          // arena ground line (module cores sit on it)
+    { Symmetric per-side unit cap (SBX_UNIT_CAP_MIN..SBX_UNIT_CAP_MAX,
+      default SBX_UNIT_CAP_DEFAULT): the enemy AI spawn / reinforcement gates
+      measure against it and the host forwards the Settings tab value every
+      tick via SetMaxUnitsPerSide, so both sides always share the exact same
+      active limit. Lowering the cap at runtime keeps the alive units
+      untouched - only new spawns wait until the side drops below it again. }
+    FMaxUnitsPerSide: Integer;
     { Per-side ground line: the dam arena raises the reservoir-side base
     onto a dry shoreline terrace, so that half's modules and spawns use
     their own ground height instead of the global arena line. }
@@ -1002,10 +1020,27 @@ type
     function PlayerBaseX: Integer;
     function EnemyBaseX: Integer;
     procedure SetOnlyBuild(Value: Boolean);
+    { Stores the symmetric per-side unit cap (clamped to
+      SBX_UNIT_CAP_MIN..SBX_UNIT_CAP_MAX). The enemy AI reinforcement gates
+      of UpdateAI and the host's player spawn buttons both measure against
+      this single live limit; existing alive units stay untouched when the
+      cap is lowered at runtime. }
+    procedure SetMaxUnitsPerSide(Value: Integer);
     procedure RemoveEnemyArmy;
     { Resolved weather of the Settings tab (0 clear, 1 rain, 2 snow) - drives
       the sparse precipitation seeding inside Update. }
     procedure SetWeather(AWeather: Integer);
+    { Public burst helpers for the host's Build-tab prop destruction: one
+      flat dust veil at a voxel position (render ring buffer, never touches
+      the grid) and one CPU blast request that carves a small crater through
+      the regular FBlasts queue of the next tick. }
+    procedure SpawnDustPuff(X, Y, Z, Radius, MaxAge: Single);
+    procedure TriggerBlast(VX, VY, VZ, Radius, Force: Integer);
+    { Dug-cell list access for the map save / load of the host: Clear empties
+      the pending list, Add enqueues one carved cell that the host's command
+      build frees with an eraser command exactly like a live dig step. }
+    procedure ClearDugCells;
+    procedure AddDugCell(X, Y, Z: Integer);
 
     { Fixed-tick simulation step (host passes TICK dt + the unified direct
     control input; HeliInput stays for the sbmHeli special case, which only
@@ -1187,6 +1222,8 @@ type
     { 0 = real powder explosion, else SBX_MAT_* material ball charge }
     property MortarPayload: Integer read FMortarPayload write FMortarPayload;
     property OnlyBuild: Boolean read FOnlyBuild;
+    { Symmetric per-side unit cap both armies share (see SetMaxUnitsPerSide). }
+    property MaxUnitsPerSide: Integer read FMaxUnitsPerSide;
     { Ground line of the arena (module cores are placed on top of it) }
     property ArenaGround: Integer read FBaseH;
     { Level progression: the completed level counter (banner text), the
@@ -1496,6 +1533,7 @@ begin
   FAudio.SetMasterVolume(0.0);
 
   FOnlyBuild := False;
+  FMaxUnitsPerSide := SBX_UNIT_CAP_DEFAULT;  // symmetric army cap (Settings tab)
   FMortarPayload := 0;      // Blast is the default mortar charge
   FNextSerial := 1;
   FControlledUnitIdx := -1; // start in the normal RTS camera mode
@@ -1920,6 +1958,41 @@ begin
       FUnits[FUnits.Count - 1].PosY := EnsureRange(SideBaseH(1) + SBX_HELI_HOVER, 4, FGridH - 6);
     end;
   end;
+end;
+{ Stores the symmetric per-side unit cap (clamped to SBX_UNIT_CAP_MIN..
+  SBX_UNIT_CAP_MAX): the enemy reinforcement gates of UpdateAI and the
+  host's player spawn buttons share this single live limit. Alive units are
+  never removed when the value drops - only new spawns wait until their
+  side falls below the cap again. }
+
+procedure TSandboxGame.SetMaxUnitsPerSide(Value: Integer);
+begin
+  FMaxUnitsPerSide := EnsureRange(Value, SBX_UNIT_CAP_MIN, SBX_UNIT_CAP_MAX);
+end;
+
+procedure TSandboxGame.SpawnDustPuff(X, Y, Z, Radius, MaxAge: Single);
+begin
+  DropDustPuff(X, Y, Z, Radius, MaxAge);
+end;
+
+procedure TSandboxGame.TriggerBlast(VX, VY, VZ, Radius, Force: Integer);
+begin
+  EmitBlast(VX, VY, VZ, Radius, Force);
+end;
+
+procedure TSandboxGame.ClearDugCells;
+begin
+  FDugCells.Clear;
+end;
+
+procedure TSandboxGame.AddDugCell(X, Y, Z: Integer);
+var
+  D: TSBXDugCell;
+begin
+  D.X := X;
+  D.Y := Y;
+  D.Z := Z;
+  FDugCells.Add(D);
 end;
 { Stores the resolved weather (0 clear, 1 rain, 2 snow) for the precipitation
   seeding of Update. }
@@ -6471,12 +6544,14 @@ begin
   // ---- reinforce lost helicopters alongside the ground units -------------
   // The enemy heli patrol starts with one or two machines (BeginBattle);
   // the production loop below rebuilds them while the enemy heli pad core
-  // stands, so clearing the air force needs the pad shot down too.
+  // stands, so clearing the air force needs the pad shot down too. The
+  // reinforcement counts against the SAME symmetric MaxUnitsPerSide cap the
+  // player spawn buttons use.
   Helis := 0;
   for I := 0 to FUnits.Count - 1 do
     if (not FUnits[I].Dying) and FUnits[I].IsEnemy and (FUnits[I].Kind = sukHeli) then
       Inc(Helis);
-  if (Helis < 2) and (CountTeam(True) < SBX_MAX_ENEMY_UNITS) and ModuleIntact(1, smkPad) then
+  if (Helis < 2) and (CountTeam(True) < FMaxUnitsPerSide) and ModuleIntact(1, smkPad) then
     SpawnHeliUnit(True, EnemyBaseX, SideBaseZ(1));
 
   // ---- spawn a standard tank or catling at the AI base --------------------
@@ -6484,7 +6559,7 @@ begin
   if FAISpawnT <= 0 then
   begin
     FAISpawnT := 16.0 + SBXRnd * 8.0;
-    if CountTeam(True) < SBX_MAX_ENEMY_UNITS then
+    if CountTeam(True) < FMaxUnitsPerSide then
     begin
       // the tank ramp core must stand - without it the AI can only field
       // catlings until the ramp is rebuilt
@@ -7454,8 +7529,9 @@ var
   I: Integer;
   U: TSbxUnit;
   FX, FZ: Single;
-  { Tree anchor column of the per-tick trunk support check. }
-  TX, TZ: Integer;
+  { Tree anchor cell of the per-tick trunk support check: root level,
+    trunk top and the anchor column's top solid height. }
+  TX, TZ, TY, TrunkTop, ColTop: Integer;
 begin
   if Dt > 0.05 then
     Dt := 0.05;   // clamp the frame step - no teleports on hitches
@@ -7512,6 +7588,35 @@ begin
   if (not FGameStarted) and FHeightValid and FAwaitingTerrain then
     BeginBattle;
 
+  { Tree anchor upkeep - runs as soon as real heightmap data exists, so a
+    record whose predicted ground never matched the generated terrain
+    drops on the very first tick instead of rendering a floating crown.
+    A crown renders only while its anchor column still carries the
+    trunk: at least the LOWER HALF of the trunk must stand, the column
+    top must expose trunk WOOD or the tree's OWN foliage (plant strictly
+    ABOVE the trunk span - plant at or below the trunk top is grass
+    crust, never a standing trunk), the supporting surface must sit
+    flush under the root level (the column top stays at the root line or
+    inside the trunk span above it), and the cardinal neighbours must
+    not all fall below the root level. Palms root only their lower half
+    in the anchor column, so the wood rule keeps their leaning crowns
+    standing while the anchor column holds. }
+  if FHeightValid then
+    for I := FTrees.Count - 1 downto 0 do
+    begin
+      TX := Round(FTrees[I].X);
+      TZ := Round(FTrees[I].Z);
+      TY := Round(FTrees[I].Y);
+      TrunkTop := TY + Round(FTrees[I].TrunkH) - 1;
+      ColTop := HeightAt(TX, TZ);
+      if (ColTop < TY - 1) or (ColTop < TY + (Round(FTrees[I].TrunkH) div 2) - 1)
+        or (FSurfaceValid and (FSurface[TX + FGridW * TZ] <> SBX_MAT_WOOD)
+          and not ((FSurface[TX + FGridW * TZ] = SBX_MAT_PLANT) and (ColTop > TrunkTop)))
+        or ((HeightAt(TX - 1, TZ) < TY - 1) and (HeightAt(TX + 1, TZ) < TY - 1)
+          and (HeightAt(TX, TZ - 1) < TY - 1) and (HeightAt(TX, TZ + 1) < TY - 1)) then
+        FTrees.Delete(I);
+    end;
+
   if FGameStarted then
   begin
     FGameTime := FGameTime + Dt;
@@ -7531,20 +7636,6 @@ begin
     UpdateUnits(Dt);
     UpdateFlashes;          // decay the radial point flash pool
     SeedPrecipitation;      // sparse rain / snow drips from the open sky
-    { Tree anchor upkeep: a crown renders only while its anchor column
-      still carries at least the LOWER HALF of the trunk and exposes wood
-      or foliage at its top. A trunk cut anywhere below that drops the
-      soft SDF crown at once (it never keeps hovering over a stump);
-      palms root only their lower half in the anchor column, so the
-      half-trunk rule keeps their leaning crowns standing while the
-      anchor column holds. }
-    for I := FTrees.Count - 1 downto 0 do
-    begin
-      TX := Round(FTrees[I].X);
-      TZ := Round(FTrees[I].Z);
-      if (HeightAt(TX, TZ) < Round(FTrees[I].Y) + (Round(FTrees[I].TrunkH) div 2) - 1) or (FSurfaceValid and (FSurface[TX + FGridW * TZ] <> SBX_MAT_PLANT) and (FSurface[TX + FGridW * TZ] <> SBX_MAT_WOOD)) or ((HeightAt(TX - 1, TZ) < Round(FTrees[I].Y) - 1) and (HeightAt(TX + 1, TZ) < Round(FTrees[I].Y) - 1) and (HeightAt(TX, TZ - 1) < Round(FTrees[I].Y) - 1) and (HeightAt(TX, TZ + 1) < Round(FTrees[I].Y) - 1)) then
-        FTrees.Delete(I);
-    end;
     UpdateSteamPuffs(Dt);   // age out the catling-breath puff markers
     UpdatePickup;            // T-1000 loose-part collection
     UpdateMerging;           // T-1000 wreck merging

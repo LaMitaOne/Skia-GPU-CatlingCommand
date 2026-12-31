@@ -1,5 +1,5 @@
 {*******************************************************************************
-  TSkiaCatlingCommand3D v0.71 (Skia4Delphi + OpenGL 4.3 Compute Shader Hybrid)
+  TSkiaCatlingCommand3D v0.72 (Skia4Delphi + OpenGL 4.3 Compute Shader Hybrid)
 ********************************************************************************
   Real-time 3D voxel falling-sand RTS ("Catling Command") rendered inside an
   FMX Skia4Delphi control (TSkiaCustomThreadedBase derivative), visually
@@ -61,7 +61,8 @@
     - F / Esc     : toggle direct control on selected unit / exit or deselect.
     - F1..F4      : Build/RTS, Mortar, Heli, Only Build. Home resets view.
   Author:  Lara Miriam Tamy Reschke
-  License: MIT
+  License: Apache 2.0
+  SPDX-License-Identifier: Apache-2.0
 *******************************************************************************}
 
 unit uSkiaCatlingCommand3D;
@@ -72,9 +73,11 @@ interface
 
 uses
   System.SysUtils, System.Types, System.Classes, System.Math, System.UITypes,
-  System.IOUtils, System.Generics.Collections,
+  System.IOUtils, System.Generics.Collections, System.JSON, System.ZLib,
+  System.NetEncoding,
   System.SyncObjs, Winapi.Windows, Winapi.ShellAPI, FMX.Types, FMX.Controls,
-  FMX.Skia, FMX.Dialogs, System.Skia, Yutani.MeshLoader, uSkiaCustomThreadedBase,
+  FMX.Forms, FMX.Skia, FMX.Dialogs, System.Skia, Yutani.MeshLoader,
+  uSkiaCustomThreadedBase,
   uSkiaCatlingCommand3DShaders, uSkiaCatlingCommandGame, uOpenRAMapLoader;
 
 const
@@ -154,8 +157,9 @@ const
     The two ROCKET SILOS ride along as extra records (kindflags bit 5)
     while they stand - uploaded every render frame after the CPU
     prefilter. kindflags bit 6 marks a SELECTED player unit (the ground
-    selection ring of SRC_RENDER). }
-  MAX_SDF_UNITS = 144;
+    selection ring of SRC_RENDER). The capacity covers the full symmetric
+    per-side cap (2000 units) plus the two silo records. }
+  MAX_SDF_UNITS = 2002;
   SDF_UNIT_FLOATS = 15;
   { Active projectile trail buffer (binding 15) - one record of 8 floats
     per live projectile of the game layer: position xyz, velocity xyz
@@ -182,7 +186,7 @@ const
     against the voxel terrain after SRC_RENDER wrote the image. }
   MAX_MODEL_PTS = 2000;         // point budget per side (decimated above)
   MODEL_PT_FLOATS = 8;
-  MAX_MODEL_UNITS = 128;        // living modelled soldiers per frame
+  MAX_MODEL_UNITS = 2000;       // living modelled soldiers per frame
   MODEL_XF_FLOATS = 16;
   MODEL_PT_BINDING = 16;
   MODEL_XF_BINDING = 17;
@@ -190,8 +194,9 @@ const
     living unit (X, Z, ground-surface Y, AGL, footprint radius, kind,
     spare, spare) rides the ShadowBuf SSBO (binding 18); the pass blends
     a soft dark ellipse onto the terrain surface under each unit before
-    the model splats draw. }
-  MAX_SHADOW_RECS = 144;
+    the model splats draw. The capacity mirrors the SDF unit buffer so
+    every unit of the full symmetric per-side cap keeps its shadow. }
+  MAX_SHADOW_RECS = 2002;
   SHADOW_REC_FLOATS = 8;
   SHADOW_BINDING = 18;
   { Render scale while the camera moves: 0.75x per axis strictly during
@@ -309,7 +314,48 @@ const
   BTN_LOAD_OPENRA = 180;          // Play toolbar: cycle + import next map
   BTN_SET_DOWNLOAD_OPENRA = 181;  // Settings: open https://resource.openra.net/maps/
   BTN_SET_LOAD_OPENRA = 182;      // Settings: cycle + import next map
+  { Symmetric per-side unit cap stepper of the Settings tab: [-] / [+] walk
+    the preset ladder UNIT_CAP_VALUES, the centered label between the two
+    buttons shows the active value ("Units/Side %d"). Both armies (player
+    spawn buttons and enemy AI reinforcements) share this single limit. }
+  BTN_SET_MAXUNITS_MINUS = 183;   // units-per-side cap one preset down
+  BTN_SET_MAXUNITS_PLUS = 184;    // units-per-side cap one preset up
+  { Fullscreen toggle of the Settings tab: flips the host form between
+    windowed and borderless full-screen (via OnFullscreenToggle so the
+    control stays decoupled from uMainForm; without a handler the control
+    switches its own parent form). }
+  BTN_SET_FULLSCREEN = 185;       // toggle the parent form fullscreen state
+  { Build tab map + prop persistence: Save exports the live voxel grid and
+    every alive placed prop as one zlib+base64 JSON file, Load restores it. }
+  BTN_SET_SAVE = 186;             // Build tab: export map + props (JSON)
+  BTN_SET_LOAD = 187;             // Build tab: import map + props (JSON)
+  { Bottom-centre prop bar slots (Build tab placement + selection actions).
+    The slot list maps sequentially onto these ids; 193..195 stay open for
+    future batch actions (e.g. a Landing Pad). }
+  BTN_PROPBAR_FIRST = 188;        // first prop bar slot id
+  BTN_PROPBAR_LAST = 195;         // last reserved prop bar slot id
   FPS_CAP_VALUES: array[0..5] of Integer = (30, 45, 60, 90, 120, 240);
+  { Preset ladder of the symmetric per-side unit cap (default 256). The
+    stepper resolves the current value to the nearest preset and moves one
+    slot; TSandboxGame.SetMaxUnitsPerSide clamps into 100..1000. }
+  UNIT_CAP_VALUES: array[0..5] of Integer = (100, 200, 256, 500, 750, 1000);
+  { Bytes per voxel of the ping-pong voxel SSBOs (one uint32: material |
+    life | velocity | tap-spawn | integrity) - the save / load readback and
+    upload size the whole grid through this element size. }
+  VOXEL_ELEM_SIZE = 4;
+  { Cached prop point clouds: every unique .glb the Build tab places occupies
+    one slot of MAX_MODEL_PTS points inside the shared ModelPts SSBO (behind
+    the two side models at slots 0 / 1). A round-robin allocator replaces
+    the least recently filled slot when more unique models are used. }
+  PROP_CLOUD_SLOTS = 32;
+  { Prop cloud normalization: the largest horizontal extent maps to
+    PROP_TARGET_EXTENT voxels and the height stays proportional but capped,
+    so any authored model unit lands at a placeable building footprint. }
+  PROP_TARGET_EXTENT = 7.0;
+  PROP_MAX_HEIGHT = 18.0;
+  { Upper bound of alive placed props (the transform record buffer caps the
+    render anyway; the export only lists alive entries). }
+  MAX_PLACED_PROPS = 256;
   { BUTTON ID UNIQUENESS TABLE (verified - no duplicate ids anywhere):
       0..16        17 material buttons (ID = index into MATERIAL_BUTTONS)
       100 BTN_BRUSH_MINUS, 101 BTN_BRUSH_PLUS, 102 BTN_RESET
@@ -328,6 +374,13 @@ const
       180          BTN_LOAD_OPENRA (Play toolbar map import)
       181..182     BTN_SET_DOWNLOAD_OPENRA / BTN_SET_LOAD_OPENRA
                    (Settings tab OpenRA rows)
+      183..184     BTN_SET_MAXUNITS_MINUS / BTN_SET_MAXUNITS_PLUS
+                   (Settings tab units-per-side stepper)
+      185          BTN_SET_FULLSCREEN (Settings tab fullscreen toggle)
+      186..187     BTN_SET_SAVE / BTN_SET_LOAD (Build tab map + prop files)
+      188..195     BTN_PROPBAR_FIRST..BTN_PROPBAR_LAST
+                   (bottom prop bar: 188 Rotate, 189 Place, 190 Abort,
+                   191 Repair, 192 Destroy, 193..195 reserved)
       200..211     bottom command bar buttons (BTN_CMD_MOVE..BTN_CMD_HOVER)
       1000+i       rows of the open world combo dropdown
     ComputeToolbar, HitTestToolbar, ToolbarClicked and DrawHUD all share
@@ -418,14 +471,48 @@ type
     ID: Integer;      // BTN_CMD_* id
     Caption: string;  // short label drawn centred in the rect
     Rect: TRectF;     // screen rect of the button inside the bar
+    Dim: Boolean;     // action currently unavailable (grey caption)
   end;
-  { Full layout of the command bar - a pure function of (W, H, selected
-    kinds) so the drawing (worker thread) and the hit-testing (main thread)
-    always agree on the exact rects. }
+  { Full layout of the command bar. The button set derives from the shared
+    prop state (placement preview / selected props, both guarded by
+    FParamLock) and the passed selected-unit kinds, so the drawing (worker
+    thread) and the hit-testing (main thread) always agree on the exact
+    rects. }
   TCmdBarLayout = record
     BarRect: TRectF;   // the rounded background rect (empty when hidden)
     Count: Integer;    // live buttons (0 = bar hidden, no selection)
+    { centred caption above the bar (active prop label or the selected
+      prop summary); stays empty for the plain unit command bar }
+    LabelTxt: string;
     Buttons: array[0..CMD_BAR_BTN_MAX - 1] of TCmdBarButton;
+  end;
+  { Actions of the bottom-centre prop bar. The slot list maps sequentially
+    onto BTN_PROPBAR_FIRST..BTN_PROPBAR_LAST: 188 Rotate, 189 Place,
+    190 Abort, 191 Repair, 192 Destroy. }
+  TPropBarAction = (paRotate, paPlace, paAbort, paRepair, paDestroy);
+
+const
+  { Prop bar slot ids: BTN_PROPBAR_FIRST + Ord(TPropBarAction). }
+  BTN_PROPBAR_ROTATE = BTN_PROPBAR_FIRST + 0;   // 188
+  BTN_PROPBAR_PLACE = BTN_PROPBAR_FIRST + 1;    // 189
+  BTN_PROPBAR_ABORT = BTN_PROPBAR_FIRST + 2;    // 190
+  BTN_PROPBAR_REPAIR = BTN_PROPBAR_FIRST + 3;   // 191
+  BTN_PROPBAR_DESTROY = BTN_PROPBAR_FIRST + 4;  // 192
+
+type
+  { One placed Build-tab prop instance. Positions and yaw are voxel-space
+    Singles (yaw in degrees); Radius is the XZ bounding radius of the
+    normalized cloud; dead entries leave the array on the next pack. }
+  TPlacedProp = record
+    ID: Integer;
+    ModelPath: string;   // absolute path of the source .glb
+    LabelName: string;   // browser entry caption of the model
+    X, Y, Z: Single;     // anchor position (voxel coordinates)
+    Yaw: Single;         // heading around Y (degrees)
+    Radius: Single;      // XZ bounding radius of the cloud (voxels)
+    HP, MaxHP: Single;
+    Selected: Boolean;
+    Alive: Boolean;
   end;
   { Material toolbar entry (18 materials, same order as the buttons) }
   TMaterialButtonDef = record
@@ -837,6 +924,14 @@ type
       guarded by FParamLock; the worker applies it live every frame. }
     FPage: Integer;
     FSettings: TCommandSettings;
+    { Fullscreen mirror of the Settings toggle: flipped on the MAIN thread
+      by the BTN_SET_FULLSCREEN click (resynced from the live host form
+      first), read by the Settings page painter. The actual window switch
+      happens through OnFullscreenToggle so the control stays decoupled
+      from uMainForm; without a handler the control toggles its own parent
+      form directly. }
+    FFullscreenOn: Boolean;
+    FOnFullscreenToggle: TNotifyEvent;
     { Build tab catalogue: flat list of teal category headers and sorted
       .glb entries scanned once from Models\<folder>. }
     FPropIsHeader: array of Boolean;
@@ -845,6 +940,50 @@ type
     FPropScroll: Integer;
     FSelectedPropPath: string;
     FSelectedPropPts: TArray<TMeshParticlePoint>;
+    { Caption of the picked browser entry (mirror of FSelectedPropPath's
+      label for the placement bar). }
+    FSelectedPropLabel: string;
+    { ---- Build tab prop placement (shared state, guarded by FParamLock) -- }
+    { Current placement yaw in degrees; picking a DIFFERENT browser entry
+      resets it to 0, consecutive placements of the same prop keep it. }
+    FPropPlaceYaw: Single;
+    { Cached prop point clouds: one slot of MAX_MODEL_PTS points per unique
+      .glb behind the two side models of the shared ModelPts SSBO. The
+      registry + flat data are written under FParamLock (main thread pick,
+      worker placement / import), FPropCloudDirty tells the GL thread to
+      re-upload the prop section. }
+    FPropCloudPath: array[0..PROP_CLOUD_SLOTS - 1] of string;
+    FPropCloudPts: array[0..PROP_CLOUD_SLOTS - 1] of Integer;
+    FPropCloudRadius: array[0..PROP_CLOUD_SLOTS - 1] of Single;
+    FPropCloudNext: Integer;              // round-robin slot allocator
+    FPropCloudDirty: Boolean;             // GL re-upload of the prop section
+    FPropCloudData: TArray<Single>;       // PROP_CLOUD_SLOTS * MAX_MODEL_PTS * MODEL_PT_FLOATS
+    { ---- placed prop instances (worker thread only) ---------------------- }
+    { Alive placed props of the session; every mutation (place, rotate,
+      repair, destroy, ground re-seat, damage) runs on the worker, the main
+      thread only sees the published selection mirrors below. }
+    FPlacedProps: array of TPlacedProp;
+    FNextPropID: Integer;
+    { Map provenance of the active terrain for the JSON export: 'preset',
+      'oramap' or 'custom' (imported save), its display name and the
+      relative path under OpenRAMaps\ when an .oramap was loaded. }
+    FMapSource: string;
+    FMapExportName: string;
+    FOpenRARelPath: string;
+    { Pending prop intents (main thread sets, worker drains). }
+    FPendingPropPlace: Boolean;           // LMB / Place button at the pick
+    FPendingPropRotate: Boolean;          // R key or Rotate button
+    FPendingPropDestroy: Boolean;         // Delete key or Destroy button
+    FPendingPropDeselect: Boolean;        // Ctrl+A unit select-all clears props
+    FPendingPropSave: Boolean;            // export map + props to JSON
+    FPendingPropLoad: Boolean;            // import map + props from JSON
+    FPendingPropSavePath: string;
+    FPendingPropLoadPath: string;
+    { Published prop selection summary (worker writes each frame under
+      FParamLock, the main-thread command bar layout reads it). }
+    FSharedPropSelCount: Integer;
+    FSharedPropSelLabel: string;
+    FSharedPropSelRepair: Boolean;
 
     { Settings change notification for the worker (set by the main thread). }
     FSettingsDirty: Boolean;
@@ -967,6 +1106,64 @@ type
     { Binds the model buffers + the render camera + the gait clock and
       dispatches the SRC_MODELS splat pass over the final image. }
     procedure RunModelSplatPass(const Eye, Fwd, Right, Up: TVec3; SimW, SimH: Integer; FogOn: Integer; ATime: Double);
+    { ---- Build tab prop placement (shared parts guarded by FParamLock) --- }
+    { Loads one prop .glb into the normalized flat cloud layout (side-0
+      Z-up -> Y-up mapping, XZ centred, min Y at 0, uniform scale to
+      PROP_TARGET_EXTENT / PROP_MAX_HEIGHT) and returns its point count
+      plus the XZ bounding radius. }
+    function LoadPropCloudPoints(const APath: string; Slot: Integer; out APtCount: Integer; out ARadius: Single): Boolean;
+    { Returns the cache slot of a model path, filling the next round-robin
+      slot (disk load + dirty flag) when the path is not cached yet; -1
+      when the file is missing or degenerate. Caller holds FParamLock. }
+    function PropCloudSlotFor(const APath: string): Integer;
+    { Lookup-only variant: the slot of an already cached path, -1 when the
+      model has no slot yet. Caller holds FParamLock. }
+    function FindPropCloudSlot(const APath: string): Integer;
+    { GL-thread upload of the cached prop cloud section into the ModelPts
+      SSBO behind the two side models (runs once after any slot fill). }
+    procedure UploadPropClouds;
+    { Appends the transform records of the placement ghost and every alive
+    placed prop to FModelXfData after the soldier records. }
+    procedure AppendPropModelRecords(var Cnt: Integer);
+    { Resolves the current worker pick into a terrain anchor for the
+      placement preview / placement itself; False while no pick exists or
+      the heightmap has not arrived yet. }
+    function ResolvePropAnchor(out AX, AY, AZ: Single): Boolean;
+    { Places one instance of the picked browser prop at the current anchor
+      with FPropPlaceYaw (worker thread). }
+    procedure PlacePropAtAnchor;
+    { Closest alive placed prop under a click (screen projection plus the
+      picked cell's XZ distance against Radius); -1 when none matches. }
+    function PickClickableProp(const Click: TPointF): Integer;
+    { Prop selection helpers (worker thread): plain click clears units and
+      every other prop, Shift toggles; ClearPropSelection drops all. }
+    procedure ApplyPropClickSelect(Idx: Integer; ShiftHeld: Boolean);
+    procedure ClearPropSelection;
+    procedure RotateSelectedProps(Deg: Single);
+    procedure RepairSelectedProps;
+    { Burst (dust from the rotated points + a small crater impulse) of one
+      entry without touching the array; the caller flags it dead and packs. }
+    procedure DestroyPropAt(I: Integer);
+    { Compacts the dead entries out of FPlacedProps. }
+    procedure PackDeadProps;
+    procedure DestroySelectedProps;
+    { Eases the Y of every alive prop onto the live terrain surface when
+      the column below it shifted (craters, digs, collapses). }
+    procedure UpdatePlacedPropsGround;
+    { Splash damage of the CPU blast queue against alive props; entries
+      reaching HP <= 0 burst apart exactly like an explicit destroy. }
+    procedure DamagePlacedPropsInRadius(X, Y, Z, Radius, Damage: Single);
+    { ---- map + prop JSON persistence (worker thread, GL context held) --- }
+    { Synchronous readback of the ACTIVE voxel SSBO into a fresh byte
+      buffer sized gridX * gridY * gridZ * VOXEL_ELEM_SIZE. }
+    procedure ReadActiveVoxels(out Raw: TBytes);
+    { Writes the restored voxel payload into BOTH ping-pong SSBOs, wakes
+      the brick occupancy mask and re-runs the heightmap / occupancy
+      passes plus their PBO readback queue exactly like a tick, so the
+      CPU-side maps refresh on the next tick. }
+    procedure UploadRestoredVoxels(const Raw: TBytes);
+    function SaveMapToFile(const APath: string): Boolean;
+    procedure LoadMapFromFile(const APath: string);
     { ---- grounded contact shadows (SRC_SHADOWS) ---------------------------- }
     { Fills one shadow record per living unit the player side can see
       (tunnelled / unspotted units get none - a roof above the head or a
@@ -1026,6 +1223,14 @@ type
     function HitTestToolbar(X, Y, W, H: Single): Integer;
     function HitTestWorldCombo(X, Y, W, H: Single; Fallback: Integer): Integer;
     procedure ToolbarClicked(ID: Integer);
+    { Steps the symmetric per-side unit cap through the preset ladder
+      UNIT_CAP_VALUES one slot up / down (Dir = -1 / +1): the current value
+      resolves to the nearest preset first, the ladder ends clamp. }
+    function StepUnitCap(Value, Dir: Integer): Integer;
+    { Walks the FMX parent chain up to the hosting form (nil while the
+      control is not parented yet); the fullscreen fallback path switches
+      its FullScreen property directly. Main thread only. }
+    function HostForm: TForm;
     { Pure layout of the bottom-centre unit command bar from the viewport
       size and the selected-kind bitmask - drawing and hit-testing both
       call it, so their rects always agree. }
@@ -1042,6 +1247,10 @@ type
       not actively sighted (visibility value below 2) - the overlay marks
       and the minimap dots of such units stay hidden. }
     function EnemyHiddenByFog(const U: TSbxUnit): Boolean;
+    { Position-based core of the same sight test (voxel X / Z): the enemy
+      rocket silo and every other non-unit marker filter through the
+      identical fog rule the units use. }
+    function EnemyPosHiddenByFog(X, Z: Single): Boolean;
     { Same sight test for an enemy projectile tracer position. }
     function EnemyProjHiddenByFog(const P: TSbxProjectile): Boolean;
     function MinimapRect(W, H: Single): TRectF;
@@ -1089,13 +1298,21 @@ type
 
     function GetMaterialName(MatType: TMaterialType): string;
     procedure SetMasterVolume(Value: Single);
-
     property RealFPS: Integer read GetRealFPS;
     property SelectedMaterial: TMaterialType read FSelectedMaterial write SetSelectedMaterial;
     property BrushRadius: Integer read FBrushRadius write SetBrushRadius;
     property GroundLevel: Integer read FGroundLevel write SetGroundLevel;
     { Toolbar/sidebar side: True = right (default), False = left }
     property SidebarRight: Boolean read FSidebarRight write SetSidebarRight;
+    { Fired on the MAIN thread whenever the Settings fullscreen toggle
+      flips: the host form (uMainForm) applies its own FullScreen property
+      inside the handler and can read the requested state from
+      FullscreenOn, keeping the control fully decoupled from the form.
+      Without a handler the control toggles its parent form itself. }
+    property OnFullscreenToggle: TNotifyEvent read FOnFullscreenToggle write FOnFullscreenToggle;
+    { Mirror of the fullscreen state the Settings toggle maintains (False =
+      windowed); the OnFullscreenToggle handler reads the new value. }
+    property FullscreenOn: Boolean read FFullscreenOn;
   end;
 
 implementation
@@ -1307,6 +1524,8 @@ type
 
   PFNGLBUFFERDATAPROC = procedure(target: Cardinal; size: NativeInt; data: Pointer; usage: Cardinal); stdcall;
 
+  PFNGLBUFFERSUBDATAPROC = procedure(target: Cardinal; offset: NativeInt; size: NativeInt; data: Pointer); stdcall;
+
   PFNGLCOPYBUFFERSUBDATAPROC = procedure(readTarget, writeTarget: Cardinal; readOffset, writeOffset, size: NativeInt); stdcall;
 
   PFNGLMAPBUFFERRANGEPROC = function(target: Cardinal; offset: NativeInt; length: NativeInt; access: Cardinal): Pointer; stdcall;
@@ -1381,6 +1600,7 @@ var
   glDeleteBuffers: PFNGLDELETEBUFFERSPROC;
   glBindBuffer: PFNGLBINDBUFFERPROC;
   glBufferData: PFNGLBUFFERDATAPROC;
+  glBufferSubData: PFNGLBUFFERSUBDATAPROC;
   glCopyBufferSubData: PFNGLCOPYBUFFERSUBDATAPROC;
   glMapBufferRange: PFNGLMAPBUFFERRANGEPROC;
   glUnmapBuffer: PFNGLUNMAPBUFFERPROC;
@@ -1391,6 +1611,15 @@ var
   glBindImageTexture: PFNGLBINDIMAGETEXTUREPROC;
   glActiveTexture: PFNGLACTIVETEXTUREPROC;
   glGetInteger64v: PFNGLGETINTEGER64VPROC;
+
+
+var
+  { Invariant '.' decimal settings for the JSON export floats - built once
+    in the initialization below so a German / French OS locale never leaks
+    a comma into the file. }
+  GInvFS: TFormatSettings;
+
+
 { Small math helpers (kept local to avoid depending on System.Math.Vector) }
 
 function IsLightColor(C: TAlphaColor): Boolean;
@@ -1532,6 +1761,8 @@ end;
 { TSkiaCatlingCommando3D }
 
 constructor TSkiaCatlingCommando3D.Create(AOwner: TComponent);
+var
+  I: Integer;
 begin
   inherited;
   FParamLock := TCriticalSection.Create;
@@ -1656,6 +1887,37 @@ begin
   LoadSideModels;
   FPropScroll := 0;
   FSelectedPropPath := '';
+  FSelectedPropLabel := '';
+  { placement + instance state: no prop picked yet, empty cloud cache and
+    no placed entries; the map provenance starts at the default preset }
+  FPropPlaceYaw := 0;
+  for I := 0 to PROP_CLOUD_SLOTS - 1 do
+  begin
+    FPropCloudPath[I] := '';
+    FPropCloudPts[I] := 0;
+    FPropCloudRadius[I] := 0;
+  end;
+  FPropCloudNext := 0;
+  FPropCloudDirty := False;
+  SetLength(FPropCloudData, PROP_CLOUD_SLOTS * MAX_MODEL_PTS * MODEL_PT_FLOATS);
+  if Length(FPropCloudData) > 0 then
+    FillChar(FPropCloudData[0], Length(FPropCloudData) * SizeOf(Single), 0);
+  SetLength(FPlacedProps, 0);
+  FNextPropID := 1;
+  FMapSource := 'preset';
+  FMapExportName := '';
+  FOpenRARelPath := '';
+  FPendingPropPlace := False;
+  FPendingPropRotate := False;
+  FPendingPropDestroy := False;
+  FPendingPropDeselect := False;
+  FPendingPropSave := False;
+  FPendingPropLoad := False;
+  FPendingPropSavePath := '';
+  FPendingPropLoadPath := '';
+  FSharedPropSelCount := 0;
+  FSharedPropSelLabel := '';
+  FSharedPropSelRepair := False;
   ScanBuildPropFolders;
   FMode := sbmBuild;
 
@@ -1745,6 +2007,15 @@ begin
   FSettings.RenderStyle := 0;
   FSettings.WeatherMode := 0;
   FSettings.FpsCap := 60;   // default render rate limit (Settings tab)
+  FSettings.MaxUnitsPerSide := 256;   // symmetric army cap (Settings tab)
+  { Fullscreen mirror starts windowed; the toggle flips it on the main
+    thread and the host form follows through OnFullscreenToggle. }
+  FFullscreenOn := False;
+  FOnFullscreenToggle := nil;
+  { Startup forward of the symmetric unit cap - the worker refresh below
+    re-applies it every tick, so later Settings changes arrive on their
+    own (SetMaxUnitsPerSide clamps into 100..1000). }
+  FGame.SetMaxUnitsPerSide(FSettings.MaxUnitsPerSide);
   FSettingsDirty := False;
   FCameraMoving := False;
   FCameraLastMove := 0;
@@ -2001,6 +2272,7 @@ begin
     glDeleteBuffers := wglGetProcAddress('glDeleteBuffers');
     glBindBuffer := wglGetProcAddress('glBindBuffer');
     glBufferData := wglGetProcAddress('glBufferData');
+    glBufferSubData := wglGetProcAddress('glBufferSubData');
     glCopyBufferSubData := wglGetProcAddress('glCopyBufferSubData');
     glMapBufferRange := wglGetProcAddress('glMapBufferRange');
     glUnmapBuffer := wglGetProcAddress('glUnmapBuffer');
@@ -2178,14 +2450,16 @@ begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FProjTrailBuf);
     glBufferData(GL_SHADER_STORAGE_BUFFER, MAX_PROJ_TRAILS * PROJ_TRAIL_FLOATS * 4, nil, GL_DYNAMIC_COPY);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 15, FProjTrailBuf);
-    // Optional .glb soldier models: the point clouds (8 floats per point,
-    // both sides in one buffer, binding 16) + the per-frame transform
-    // records (14 floats per modelled soldier, binding 17). The static
-    // point data rides this one full upload - the loader resolved both
-    // sides at startup.
+    // Optional .glb soldier models: the point clouds (8 floats per point)
+    // live in one shared buffer (binding 16) - the two side clouds at
+    // slots 0 / 1 (static, resolved at startup) and the cached Build-tab
+    // prop clouds behind them (re-uploaded on demand through the dirty
+    // flag, see UploadPropClouds). The per-frame transform records of
+    // soldiers + props ride the ModelXf SSBO (binding 17).
     glGenBuffers(1, @FModelPtBuf);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FModelPtBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, 2 * MAX_MODEL_PTS * MODEL_PT_FLOATS * 4, @FModelPtData[0], GL_DYNAMIC_COPY);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, (2 + PROP_CLOUD_SLOTS) * MAX_MODEL_PTS * MODEL_PT_FLOATS * 4, nil, GL_DYNAMIC_COPY);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 2 * MAX_MODEL_PTS * MODEL_PT_FLOATS * 4, @FModelPtData[0]);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, MODEL_PT_BINDING, FModelPtBuf);
     glGenBuffers(1, @FModelXfBuf);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FModelXfBuf);
@@ -2512,6 +2786,8 @@ var
   Side, SideH, BaseX, BaseZ, MX, MY, MZ, SX0, SX1: Integer;
   { Actor props: grid position + class lookup }
   GX, GZ, TreesDone: Integer;
+  { Top solid height of the imported terrain under a tree anchor. }
+  H: Integer;
   TrunkH: Integer;
   TreeRec: TSBXTree;
   { True when the actor's source cell is locally flat, dry ground. }
@@ -2987,19 +3263,31 @@ begin
         Break;
       if not PropCellOK(A.CellX, A.CellY) then
         Continue;
-      TrunkH := 2 + ((A.CellX + A.CellY) mod 2);
-      AddBoxCmd(GX, GX, BaseH, BaseH + TrunkH - 1, GZ, GZ, TMaterialType.mtWood);
-      AddBoxCmd(GX - 1, GX + 1, BaseH + TrunkH, BaseH + TrunkH, GZ - 1, GZ + 1, TMaterialType.mtPlant);
-      AddBoxCmd(GX, GX, BaseH + TrunkH + 1, BaseH + TrunkH + 1, GZ, GZ, TMaterialType.mtPlant);
-      TreeRec.X := GX + 0.5;
-      TreeRec.Y := BaseH + 0.0;
-      TreeRec.Z := GZ + 0.5;
-      TreeRec.CrownR := 1.6 + ((A.CellX * 7 + A.CellY * 3) mod 10) * 0.1;
-      TreeRec.TrunkH := TrunkH;
-      TreeRec.Phase := ((A.CellX * 31 + A.CellY * 17) mod 628) * 0.01;
-      TreeRec.Palm := False;
-      FGame.AddTree(TreeRec);
-      Inc(TreesDone);
+      { keep the trunk + crown footprint (GX +/- 1) inside the writable
+        field with margin on both axes }
+      GX := EnsureRange(GX, 4, FGridX - 5);
+      GZ := EnsureRange(GZ, 4, FGridZ - 5);
+      { the trunk may only root where the imported terrain is locally
+        flat and dry: the anchor column and all 4 cardinal neighbours
+        expose the exact same top solid height H (BandHeight reports -1
+        for water columns and cells outside the field) }
+      H := BandHeight(GX, GZ);
+      if (H >= 0) and (BandHeight(GX + 1, GZ) = H) and (BandHeight(GX - 1, GZ) = H) and (BandHeight(GX, GZ + 1) = H) and (BandHeight(GX, GZ - 1) = H) then
+      begin
+        TrunkH := 2 + ((A.CellX + A.CellY) mod 2);
+        AddBoxCmd(GX, GX, H + 1, H + TrunkH, GZ, GZ, TMaterialType.mtWood);
+        AddBoxCmd(GX - 1, GX + 1, H + TrunkH + 1, H + TrunkH + 1, GZ - 1, GZ + 1, TMaterialType.mtPlant);
+        AddBoxCmd(GX, GX, H + TrunkH + 2, H + TrunkH + 2, GZ, GZ, TMaterialType.mtPlant);
+        TreeRec.X := GX + 0.5;
+        TreeRec.Y := H + 1.0;
+        TreeRec.Z := GZ + 0.5;
+        TreeRec.CrownR := 1.6 + ((A.CellX * 7 + A.CellY * 3) mod 10) * 0.1;
+        TreeRec.TrunkH := TrunkH;
+        TreeRec.Phase := ((A.CellX * 31 + A.CellY * 17) mod 628) * 0.01;
+        TreeRec.Palm := False;
+        FGame.AddTree(TreeRec);
+        Inc(TreesDone);
+      end;
     end
     else if (Copy(A.ActorType, 1, 4) = 'fenc') or (Copy(A.ActorType, 1, 4) = 'barb') then
     begin
@@ -3080,10 +3368,10 @@ var
   TreeTarget, TreesDone, TreeN, TrunkH, Half, CrownX, CrownZ, OffX, OffZ: Integer;
   CrownY, CrownDX, CrownDZ: Integer;
   TX, TZ, SurY, Attempt: Integer;
-  { Local slope test of the tree anchor: the tallest flattened cardinal
-    neighbour column (the trunk must start strictly above it) and the
-    flatness verdict of all 4 neighbours. }
-  MaxNeighborY, TrunkBase: Integer;
+  { Local slope test of the tree anchor: the trunk base (first air voxel
+    above the anchor crust) and the exact-flatness verdict of all 4
+    cardinal neighbours. }
+  TrunkBase: Integer;
   SlopeOK: Boolean;
   FailTries: Integer;
   Found: Boolean;
@@ -3356,26 +3644,28 @@ var
     on the natural crest sinks into the graded fill of a neighbouring pad. }
   function TopoFlatHeight(X, Z: Integer): Single;
   var
-    H, D, XQ, DX, DZ, ZC, Curve, Slope, X0, X1: Single;
+    H, DPad, DMod, D, XQ, DX, DZ, ZC, Curve, Slope, X0, X1: Single;
     RI, S: Integer;
     PBXF, CZF, MZ0, MZ1, MZ2, BX: Single;
   begin
     H := TopoWave(X, Z);
-    PBXF := Max(6.0, FGridX / 12.0);
+    PBXF := Max(6, Floor(FGridX / 12.0));
     CZF := Floor(FGridZ * 0.5);
     MZ0 := Floor(FGridZ / 6.0);
     MZ1 := Floor(FGridZ / 3.0);
     MZ2 := Floor((5.0 * FGridZ) / 6.0);
     // distance to the two flattened base pads around the ring castles
-    D := 1e9;
+    DPad := 1e9;
     DX := Max(PBXF - 6.0 - X, Max(X - (PBXF + 6.0), 0.0));
     DZ := Max(CZF - 6.0 - Z, Max(Z - (CZF + 6.0), 0.0));
-    if Hypot(DX, DZ) < D then
-      D := Hypot(DX, DZ);
+    if Hypot(DX, DZ) < DPad then
+      DPad := Hypot(DX, DZ);
     DX := Max((FGridX - 1.0 - PBXF) - 6.0 - X, Max(X - (FGridX - 1.0 - PBXF + 6.0), 0.0));
-    if Hypot(DX, DZ) < D then
-      D := Hypot(DX, DZ);
+    DZ := Max(CZF - 6.0 - Z, Max(Z - (CZF + 6.0), 0.0));
+    if Hypot(DX, DZ) < DPad then
+      DPad := Hypot(DX, DZ);
     // distance to the small module pads (both sides, three Z rows each)
+    DMod := 1e9;
     for S := 0 to 1 do
     begin
       if S = 0 then
@@ -3384,17 +3674,22 @@ var
         BX := FGridX - 1.0 - PBXF;
       DX := Max(BX - 6.0 - X, Max(X - (BX + 6.0), 0.0));
       DZ := Max(MZ0 - 3.0 - Z, Max(Z - (MZ0 + 3.0), 0.0));
-      if Hypot(DX, DZ) < D then
-        D := Hypot(DX, DZ);
+      if Hypot(DX, DZ) < DMod then
+        DMod := Hypot(DX, DZ);
       DZ := Max(MZ1 - 3.0 - Z, Max(Z - (MZ1 + 3.0), 0.0));
-      if Hypot(DX, DZ) < D then
-        D := Hypot(DX, DZ);
+      if Hypot(DX, DZ) < DMod then
+        DMod := Hypot(DX, DZ);
       DZ := Max(MZ2 - 3.0 - Z, Max(Z - (MZ2 + 3.0), 0.0));
-      if Hypot(DX, DZ) < D then
-        D := Hypot(DX, DZ);
+      if Hypot(DX, DZ) < DMod then
+        DMod := Hypot(DX, DZ);
     end;
-    if D < 6.0 then
-      H := BaseH + 1.0 + (H - (BaseH + 1.0)) * EnsureRange(D / 6.0, 0.0, 1.0);
+    { shoulder blends exactly as topoFlatten in SRC_COMMANDS: the base
+      pads ease back into the natural shape over 8 voxels, the module
+      pads over 6 - separate distances, separate radii }
+    if DPad < 8.0 then
+      H := BaseH + 1.0 + (H - (BaseH + 1.0)) * EnsureRange(DPad / 8.0, 0.0, 1.0);
+    if DMod < 6.0 then
+      H := BaseH + 1.0 + (H - (BaseH + 1.0)) * EnsureRange(DMod / 6.0, 0.0, 1.0);
     // graded road shoulders of the seed-driven segments
     for RI := 0 to RoadCount - 1 do
     begin
@@ -3843,31 +4138,23 @@ begin
       Found := False;
       for Attempt := 0 to 19 do
       begin
-        TX := 4 + ArenaRandom(Max(1, FGridX - 8));
-        TZ := 4 + ArenaRandom(Max(1, FGridZ - 8));
+        TX := 6 + ArenaRandom(Max(1, FGridX - 12));
+        TZ := 6 + ArenaRandom(Max(1, FGridZ - 12));
         SurY := TopoSurface(TX, TZ);
         { Only natural, unflattened columns take a tree: the raw wave height
           must match the flattened surface, so trunks and SDF canopies sit
-          flush on top of the terrain instead of sinking into slopes. The
-          4 CARDINAL neighbours of the trunk footprint must sit within
-          1 voxel of the anchor (flat local ground) and the flattened
-          surface must match the raw wave, so no trunk ever roots on the
-          flank of a topoMountains cone where a higher neighbour column
-          would bury the lower trunk inside the slope. }
-        MaxNeighborY := TopoSurface(TX + 1, TZ);
-        if TopoSurface(TX - 1, TZ) > MaxNeighborY then
-          MaxNeighborY := TopoSurface(TX - 1, TZ);
-        if TopoSurface(TX, TZ + 1) > MaxNeighborY then
-          MaxNeighborY := TopoSurface(TX, TZ + 1);
-        if TopoSurface(TX, TZ - 1) > MaxNeighborY then
-          MaxNeighborY := TopoSurface(TX, TZ - 1);
-        SlopeOK := (Abs(TopoSurface(TX + 1, TZ) - SurY) <= 1) and (Abs(TopoSurface(TX - 1, TZ) - SurY) <= 1) and (Abs(TopoSurface(TX, TZ + 1) - SurY) <= 1) and (Abs(TopoSurface(TX, TZ - 1) - SurY) <= 1);
-        { the trunk starts strictly above the tallest neighbour column of
-          the footprint, so a crown edge or palm lean never pierces a
-          higher neighbouring slope }
-        TrunkBase := MaxNeighborY + 1;
-        if TrunkBase < SurY + 1 then
-          TrunkBase := SurY + 1;
+          flush on top of the terrain instead of sinking into slopes. All
+          4 CARDINAL neighbours must sit at EXACTLY the anchor height -
+          perfectly flat local ground - so the 1x1 trunk never roots on
+          the flank of a topoMountains cone where a higher neighbour
+          column would bury it or a lower one leave it hanging over an
+          edge. The candidates stay >= 6 voxels inside both map axes, so
+          border mountain boosts can never push a tree onto the rim. }
+        SlopeOK := (TopoSurface(TX + 1, TZ) = SurY) and (TopoSurface(TX - 1, TZ) = SurY) and (TopoSurface(TX, TZ + 1) = SurY) and (TopoSurface(TX, TZ - 1) = SurY);
+        { the trunk roots flush on the anchor column: its base is the
+          first air voxel above the crust, level with all four
+          neighbours }
+        TrunkBase := SurY + 1;
         if (not InArea(TX, TZ, 2)) and (not TreeTooClose(TX, TZ)) and (not OnRoad(TX, TZ)) and (SurY >= WaterLevel + 2) and SlopeOK and (Floor(TopoWave(TX, TZ) + 0.5) - 1 = SurY) then
         begin
           { The tallest crown (CrownR up to 3.5 + trunk 5) must stay inside
@@ -3886,15 +4173,11 @@ begin
       end;
       FailTries := 0;
       // ---- build the tree (2..4 box commands) --------------------------
-      // compact trunk of 2..4 voxels, rarely a taller one (5), rooted at
-      // TrunkBase = the tallest cardinal neighbour column + 1, so no part
-      // of the trunk sits buried inside a steeper neighbouring slope
+      // compact trunk of 2..4 voxels, rarely a taller one (5), rooted
+      // flush on the anchor column surface (TrunkBase = SurY + 1)
       TrunkH := 2 + ArenaRandom(3);
       if ArenaRandom(9) = 0 then
         TrunkH := 5;
-      TrunkH := TrunkH + (TrunkBase - SurY - 1);
-      if TrunkH < 2 then
-        TrunkH := 2;
       CrownX := TX;
       CrownZ := TZ;
       if (ArenaRandom(10) < 4) and (TrunkH >= 4) then
@@ -3940,10 +4223,11 @@ begin
           end;
       { hybrid SDF canopy mirror: the soft crown renders above the intact
         trunk anchor (CrownR / TrunkH / sway phase / palm lean flag). The
-        anchor rides flush with the top of the crust voxel at SurY, so the
-        SDF canopy sits on top of the terrain. }
+        anchor rides at TrunkBase - the first air voxel above the crust -
+        so the voxel trunk and the SDF canopy share the exact same ground
+        contact height. }
       TreeRec.X := TX + 0.5;
-      TreeRec.Y := SurY + 1.0;
+      TreeRec.Y := TrunkBase;
       TreeRec.Z := TZ + 0.5;
       if ArenaRandom(5) = 0 then
         TreeRec.CrownR := 2.6 + ArenaRandom(10) * 0.1
@@ -4137,6 +4421,7 @@ var
   CI: TSbxControlInput;
   ClearCnt, WriteCnt, FlashCnt: Integer;
   ArenaReset: Boolean;
+  UnitsCap: Integer;
 begin
   wglMakeCurrent(FDummyDC, FGLContext);
 
@@ -4250,6 +4535,16 @@ begin
   { Resolved weather drives both the shader overlays and the sparse physical
     precipitation seeding of the game layer. }
   FGame.SetWeather(ResolveWeather);
+  { Symmetric per-side unit cap: the Settings stepper writes the record on
+    the main thread, the worker forwards the live value here every tick so
+    the enemy AI reinforcement gates follow a changed cap at once. }
+  FParamLock.Acquire;
+  try
+    UnitsCap := FSettings.MaxUnitsPerSide;
+  finally
+    FParamLock.Release;
+  end;
+  FGame.SetMaxUnitsPerSide(UnitsCap);
   FGame.Update(TICK_INTERVAL, HI, CI);
   FGame.UpdateAmbienceSfx(FMapBiome, False, 0.30);
   FParamLock.Acquire;
@@ -4591,8 +4886,14 @@ begin
     MM := MinimapRect(ViewW, ViewH);
   { The command bar rect deactivates the 3D pick while the cursor hovers
     it, exactly like the sidebar - a release over the bar never resolves a
-    stale field pick. }
-  CmdL := ComputeCmdBar(ViewW, ViewH, CmdKinds);
+    stale field pick. The layout reads the shared prop bar mirrors, so the
+    call runs under the param lock. }
+  FParamLock.Acquire;
+  try
+    CmdL := ComputeCmdBar(ViewW, ViewH, CmdKinds);
+  finally
+    FParamLock.Release;
+  end;
   { Hidden banner = no hit blocking: its rect stops swallowing field
     clicks while the info panel is switched off. }
   FOverUI := (MX < 0) or (MY < 0) or (MX > ViewW) or (MY > ViewH) or TB.BarRect.Contains(PointF(MX, MY)) or (FShowInfoPanel and InfoRect.Contains(PointF(MX, MY))) or ((MM.Width > 0) and MM.Contains(PointF(MX, MY))) or ((CmdL.Count > 0) and CmdL.BarRect.Contains(PointF(MX, MY)));
@@ -4799,48 +5100,77 @@ const
   EDGE_CLEAR = 8.0;    // minimum clearance from the sidebar edge
 var
   IDs: array[0..CMD_BAR_BTN_MAX - 1] of Integer;
+  Slots: array[0..2] of TPropBarAction;
   N, I: Integer;
   Play: TRectF;
   AvailW, BarW, BarH, BW, X, Y: Single;
 begin
   Result.Count := 0;
   Result.BarRect := RectF(0, 0, 0, 0);
-  if SelKinds = 0 then
-    Exit;   // no selection - the bar hides completely
-  { button set of the selection (union when mixed) }
-  N := 0;
-  IDs[N] := BTN_CMD_MOVE;
-  Inc(N);
-  IDs[N] := BTN_CMD_STOP;
-  Inc(N);
-  IDs[N] := BTN_CMD_CONTROL;
-  Inc(N);
-  IDs[N] := BTN_CMD_CLEAR;
-  Inc(N);
-  if (SelKinds and 1) <> 0 then
+  Result.LabelTxt := '';
+  { The prop bar outranks the unit command bar: while a Build-tab entry is
+    picked the placement slots [Rotate / Place / Abort] show, with an alive
+    prop selection the [Rotate / Repair / Destroy] slots. Both states and
+    the selection mirrors are shared fields - the caller holds FParamLock. }
+  if (FPage = 2) and (FSelectedPropPath <> '') then
   begin
-    IDs[N] := BTN_CMD_DIG;
-    Inc(N);
-    IDs[N] := BTN_CMD_TUNNEL;
-    Inc(N);
-    IDs[N] := BTN_CMD_TRAP;
-    Inc(N);
-    IDs[N] := BTN_CMD_ACID;
-    Inc(N);
-  end;
-  if (SelKinds and 2) <> 0 then
+    Slots[0] := paRotate;
+    Slots[1] := paPlace;
+    Slots[2] := paAbort;
+    N := 3;
+    for I := 0 to N - 1 do
+      IDs[I] := BTN_PROPBAR_FIRST + Ord(Slots[I]);
+    Result.LabelTxt := FSelectedPropLabel;
+  end
+  else if FSharedPropSelCount > 0 then
   begin
-    IDs[N] := BTN_CMD_MORTAR;
-    Inc(N);
-    IDs[N] := BTN_CMD_HOLD;
-    Inc(N);
-  end;
-  if (SelKinds and 4) <> 0 then
+    Slots[0] := paRotate;
+    Slots[1] := paRepair;
+    Slots[2] := paDestroy;
+    N := 3;
+    for I := 0 to N - 1 do
+      IDs[I] := BTN_PROPBAR_FIRST + Ord(Slots[I]);
+    Result.LabelTxt := FSharedPropSelLabel;
+  end
+  else if SelKinds = 0 then
+    Exit   // no selection of any kind - the bar hides completely
+  else
   begin
-    IDs[N] := BTN_CMD_ATTACK;
+    { button set of the unit selection (union when mixed) }
+    N := 0;
+    IDs[N] := BTN_CMD_MOVE;
     Inc(N);
-    IDs[N] := BTN_CMD_HOVER;
+    IDs[N] := BTN_CMD_STOP;
     Inc(N);
+    IDs[N] := BTN_CMD_CONTROL;
+    Inc(N);
+    IDs[N] := BTN_CMD_CLEAR;
+    Inc(N);
+    if (SelKinds and 1) <> 0 then
+    begin
+      IDs[N] := BTN_CMD_DIG;
+      Inc(N);
+      IDs[N] := BTN_CMD_TUNNEL;
+      Inc(N);
+      IDs[N] := BTN_CMD_TRAP;
+      Inc(N);
+      IDs[N] := BTN_CMD_ACID;
+      Inc(N);
+    end;
+    if (SelKinds and 2) <> 0 then
+    begin
+      IDs[N] := BTN_CMD_MORTAR;
+      Inc(N);
+      IDs[N] := BTN_CMD_HOLD;
+      Inc(N);
+    end;
+    if (SelKinds and 4) <> 0 then
+    begin
+      IDs[N] := BTN_CMD_ATTACK;
+      Inc(N);
+      IDs[N] := BTN_CMD_HOVER;
+      Inc(N);
+    end;
   end;
   { geometry: centred inside the free play field with the edge clearance;
     the button width shrinks (never below 30 px) when the row would not fit }
@@ -4868,6 +5198,7 @@ begin
   for I := 0 to N - 1 do
   begin
     Result.Buttons[I].ID := IDs[I];
+    Result.Buttons[I].Dim := False;
     case IDs[I] of
       BTN_CMD_MOVE:
         Result.Buttons[I].Caption := 'Move';
@@ -4891,6 +5222,21 @@ begin
         Result.Buttons[I].Caption := 'Hold';
       BTN_CMD_ATTACK:
         Result.Buttons[I].Caption := 'Attack';
+      BTN_PROPBAR_ROTATE:
+        Result.Buttons[I].Caption := 'Rotate';
+      BTN_PROPBAR_PLACE:
+        Result.Buttons[I].Caption := 'Place';
+      BTN_PROPBAR_ABORT:
+        Result.Buttons[I].Caption := 'Abort';
+      BTN_PROPBAR_REPAIR:
+        begin
+          Result.Buttons[I].Caption := 'Repair';
+          { nothing selected is damaged - the action stays visible but
+            greyed until a blast or shell dents one of the props }
+          Result.Buttons[I].Dim := not FSharedPropSelRepair;
+        end;
+      BTN_PROPBAR_DESTROY:
+        Result.Buttons[I].Caption := 'Destroy';
     else
       Result.Buttons[I].Caption := 'Hover';
     end;
@@ -4924,6 +5270,7 @@ var
   U: TSbxUnit;
   TValid: Boolean;
   TSX, TSY, TSZ: Integer;
+  PropPlacing: Boolean;
 begin
   if ID = 0 then
     Exit;
@@ -4940,6 +5287,46 @@ begin
       FGame.OrderSelectedHold;
     BTN_CMD_HOVER:
       FGame.OrderSelectedHover;
+    BTN_PROPBAR_ROTATE:
+      begin
+        { placement mode steps the shared preview yaw; a prop selection
+          turns every selected instance }
+        FParamLock.Acquire;
+        try
+          PropPlacing := (FPage = 2) and (FSelectedPropPath <> '');
+          if PropPlacing then
+          begin
+            FPropPlaceYaw := FPropPlaceYaw + 15.0;
+            if FPropPlaceYaw >= 360.0 then
+              FPropPlaceYaw := FPropPlaceYaw - 360.0;
+          end;
+        finally
+          FParamLock.Release;
+        end;
+        if not PropPlacing then
+          RotateSelectedProps(15.0);
+      end;
+    BTN_PROPBAR_PLACE:
+      PlacePropAtAnchor;
+    BTN_PROPBAR_ABORT:
+      begin
+        { the picked entry drops - the field clicks return to the regular
+          tools, the browser keeps its highlight-free state }
+        FParamLock.Acquire;
+        try
+          FSelectedPropPath := '';
+          FSelectedPropLabel := '';
+          FSelectedPropPts := nil;
+        finally
+          FParamLock.Release;
+        end;
+      end;
+    BTN_PROPBAR_REPAIR:
+      { a no-op while nothing selected is damaged (the button renders
+        dimmed through the published mirror) }
+      RepairSelectedProps;
+    BTN_PROPBAR_DESTROY:
+      DestroySelectedProps;
   else
     begin
       { pick-mode order: resolve the target cell from the current 3D pick }
@@ -5153,8 +5540,14 @@ begin
 
   if Result.Page = 2 then
   begin
+    { two compact full-width action rows (map + prop JSON export / import)
+      sit above the prop browser; the browser keeps the remaining rows }
     RowH := Max(16.0, (Result.BarRect.Bottom - INNER_PAD - Y) / BUILD_VISIBLE_ROWS - 1.0);
-    for I := 0 to BUILD_VISIBLE_ROWS - 1 do
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_SAVE, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+    Y := Y + RowH + 1.0;
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_LOAD, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+    Y := Y + RowH + 1.0;
+    for I := 0 to BUILD_VISIBLE_ROWS - 3 do
     begin
       if Y + RowH > Result.BarRect.Bottom - INNER_PAD then
         Break;
@@ -5169,10 +5562,12 @@ begin
   begin
     { ---- SETTINGS page --------------------------------------------------
       Live settings bound to TCommandSettings: the three inversion toggles,
-      the camera speed row, the clouds / fog of war toggles, the time of day
-      row with its four preset buttons, the three render style selector
-      buttons (Voxel / Brick / Clay) and the four weather mode selector
-      buttons (Auto / Clear / Rain / Snow). }
+      the camera speed row, the clouds / fog of war toggles, the
+      units-per-side cap stepper row, the time of day row with its four
+      preset buttons, the three render style selector buttons (Voxel /
+      Brick / Clay), the four weather mode selector buttons (Auto / Clear /
+      Rain / Snow), the FPS selector, the info banner toggle and the
+      fullscreen toggle. }
     RowH := 24.0;
     // inversion toggles
     AddButton(TPowderButtonKind.bkSetting, BTN_SET_INVX, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
@@ -5190,6 +5585,11 @@ begin
     Y := Y + RowH + GAP;
     AddButton(TPowderButtonKind.bkSetting, BTN_SET_FOW, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP + 4;
+    { units-per-side cap row: [-] value [+] stepping the preset ladder
+      (100..1000); both armies share this symmetric limit }
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_MAXUNITS_MINUS, RectF(ContentX, Y, ContentX + BRUSH_BTN_W, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_MAXUNITS_PLUS, RectF(ContentX + ContentW - BRUSH_BTN_W, Y, ContentX + ContentW, Y + RowH));
+    Y := Y + RowH + GAP;
     // time of day row: [-] value [+], then the four preset buttons
     AddButton(TPowderButtonKind.bkSetting, BTN_SET_TOD_MINUS, RectF(ContentX, Y, ContentX + BRUSH_BTN_W, Y + RowH));
     AddButton(TPowderButtonKind.bkSetting, BTN_SET_TOD_PLUS, RectF(ContentX + ContentW - BRUSH_BTN_W, Y, ContentX + ContentW, Y + RowH));
@@ -5226,6 +5626,10 @@ begin
     Y := Y + RowH + GAP;
     // info / FPS banner toggle (full-width row, ON = the banner is drawn)
     AddButton(TPowderButtonKind.bkSetting, BTN_SET_INFOPANEL, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
+    Y := Y + RowH + GAP;
+    { fullscreen toggle (full-width row): switches the host form between
+      windowed and borderless via the OnFullscreenToggle callback }
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_FULLSCREEN, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP + 4;
     { OpenRA block: the DOWNLOAD link row sits directly above the map
       loading row - the link opens the OpenRA maps catalogue
@@ -5411,7 +5815,11 @@ var
   { OpenRA import (main thread): the file dialog and the resolved map
     path handed to the worker thread (.oramap archive or map folder). }
   Dlg: TOpenDialog;
+  { Save dialog of the map + prop export (separate FMX dialog class). }
+  SaveDlg: TSaveDialog;
   OpenRAPath: string;
+  { Host form of the fullscreen toggle (main thread parent chain walk). }
+  Frm: TForm;
 begin
   if ID = -2 then
   begin
@@ -5574,10 +5982,60 @@ begin
       and (FPropScroll + (ID - BTN_PROP_FIRST) < Length(FPropPath))
       and (not FPropIsHeader[FPropScroll + (ID - BTN_PROP_FIRST)]) then
     begin
+      { picking a DIFFERENT model restarts the placement yaw; re-picking
+        the same entry keeps it, so consecutive placements stay rotated }
+      if not SameText(FPropPath[FPropScroll + (ID - BTN_PROP_FIRST)], FSelectedPropPath) then
+        FPropPlaceYaw := 0;
       FSelectedPropPath := FPropPath[FPropScroll + (ID - BTN_PROP_FIRST)];
+      FSelectedPropLabel := FPropLabel[FPropScroll + (ID - BTN_PROP_FIRST)];
       FSelectedPropPts := TYutaniMeshLoader.LoadFromFile(FSelectedPropPath, TMeshLoadOptions.Default).Points;
-      SetOpenRAStatus('prop: ' + FPropLabel[FPropScroll + (ID - BTN_PROP_FIRST)]
+      { register the cloud in the shared cache so the worker-side ghost
+        preview and the placements share one loaded point set }
+      PropCloudSlotFor(FSelectedPropPath);
+      { a prop pick owns the field clicks - an armed unit pick mode ends }
+      FCmdBarPick := 0;
+      SetOpenRAStatus('prop: ' + FSelectedPropLabel
         + format(' (%d pts)', [Length(FSelectedPropPts)]));
+    end;
+    FPainting := False;
+  end
+  else if ID = BTN_SET_SAVE then
+  begin
+    { map + prop export: the dialog runs on the main thread, the worker
+      performs the voxel readback and writes the JSON file }
+    SaveDlg := TSaveDialog.Create(nil);
+    try
+      SaveDlg.Title := 'Save Map + Props';
+      SaveDlg.Filter := 'Catling Command Map (*.ccmap.json)|*.ccmap.json|JSON (*.json)|*.json';
+      if FMapExportName <> '' then
+        SaveDlg.FileName := ChangeFileExt(FMapExportName, '') + '.ccmap.json'
+      else
+        SaveDlg.FileName := 'map.ccmap.json';
+      if SaveDlg.Execute then
+      begin
+        FPendingPropSavePath := SaveDlg.FileName;
+        FPendingPropSave := True;
+      end;
+    finally
+      SaveDlg.Free;
+    end;
+    FPainting := False;
+  end
+  else if ID = BTN_SET_LOAD then
+  begin
+    { map + prop import: the picked file is validated + applied by the
+      worker on the GL thread (voxel upload, heightmap rebuild, props) }
+    Dlg := TOpenDialog.Create(nil);
+    try
+      Dlg.Title := 'Load Map + Props';
+      Dlg.Filter := 'Catling Command Map (*.ccmap.json;*.json)|*.ccmap.json;*.json|All Files (*.*)|*.*';
+      if Dlg.Execute then
+      begin
+        FPendingPropLoadPath := Dlg.FileName;
+        FPendingPropLoad := True;
+      end;
+    finally
+      Dlg.Free;
     end;
     FPainting := False;
   end
@@ -5637,6 +6095,30 @@ begin
   else if ID = BTN_SET_INFOPANEL then
     // show / hide the info + FPS banner (hidden by default at startup)
     FShowInfoPanel := not FShowInfoPanel
+  else if ID = BTN_SET_MAXUNITS_MINUS then
+    // units-per-side cap: one preset slot down the ladder (100..1000)
+    FSettings.MaxUnitsPerSide := StepUnitCap(FSettings.MaxUnitsPerSide, -1)
+  else if ID = BTN_SET_MAXUNITS_PLUS then
+    // units-per-side cap: one preset slot up the ladder (100..1000)
+    FSettings.MaxUnitsPerSide := StepUnitCap(FSettings.MaxUnitsPerSide, 1)
+  else if ID = BTN_SET_FULLSCREEN then
+  begin
+    { FULLSCREEN TOGGLE (main thread): the mirror first resyncs with the
+      live window state - the form may have been switched elsewhere - then
+      flips. The host form follows through the decoupled OnFullscreenToggle
+      callback when uMainForm assigned one (it reads the new state from
+      FullscreenOn); without a handler the control switches its own parent
+      form directly. The Settings label reads the plain Boolean mirror, so
+      no cross-thread pending flag is needed. }
+    Frm := HostForm;
+    if Frm <> nil then
+      FFullscreenOn := Frm.FullScreen;
+    FFullscreenOn := not FFullscreenOn;
+    if Assigned(FOnFullscreenToggle) then
+      FOnFullscreenToggle(Self)
+    else if Frm <> nil then
+      Frm.FullScreen := FFullscreenOn;
+  end
   { ---- OpenRA map import (Play toolbar + Settings row share the dialog) -- }
   else if (ID = BTN_LOAD_OPENRA) or (ID = BTN_SET_LOAD_OPENRA) then
   begin
@@ -5676,6 +6158,39 @@ begin
     FPainting := False;
   end;
 end;
+
+function TSkiaCatlingCommando3D.StepUnitCap(Value, Dir: Integer): Integer;
+var
+  I, Best, BestD: Integer;
+begin
+  { resolve the current value to the NEAREST preset slot (values from the
+    ladder always match exactly; the nearest search keeps a custom value
+    inside the ladder too), then move one slot in the requested direction }
+  Best := 0;
+  BestD := MaxInt;
+  for I := 0 to High(UNIT_CAP_VALUES) do
+    if Abs(UNIT_CAP_VALUES[I] - Value) < BestD then
+    begin
+      BestD := Abs(UNIT_CAP_VALUES[I] - Value);
+      Best := I;
+    end;
+  Best := EnsureRange(Best + Dir, 0, High(UNIT_CAP_VALUES));
+  Result := UNIT_CAP_VALUES[Best];
+end;
+
+function TSkiaCatlingCommando3D.HostForm: TForm;
+var
+  P: TFmxObject;
+begin
+  Result := nil;
+  P := Parent;
+  while P <> nil do
+  begin
+    if P is TForm then
+      Exit(TForm(P));
+    P := P.Parent;
+  end;
+end;
 { =============================================================================
   PAGECONTROL (right-hand panel): Play / Settings tabs
   The tab strip hosts the existing Play controls on tab 1; the Settings tab
@@ -5684,29 +6199,46 @@ end;
 ============================================================================= }
 
 procedure TSkiaCatlingCommando3D.ScanBuildPropFolders;
-const
-  FOLDERS: array[0..3] of string = ('Buildings', 'streets', 'Nature', 'cave');
 var
-  BaseDir, FolderPath, F: string;
-  Files: TArray<string>;
-  N: Integer;
+  BaseDir, FolderName, F, Tmp: string;
+  Folders, Files: TArray<string>;
+  N, I, J: Integer;
 begin
   SetLength(FPropIsHeader, 0);
   SetLength(FPropLabel, 0);
   SetLength(FPropPath, 0);
   BaseDir := ExtractFilePath(ParamStr(0)) + 'Models\';
-  for FolderPath in FOLDERS do
+  if not TDirectory.Exists(BaseDir) then
+    Exit;
+  { every subfolder of Models\ joins the browser automatically; the list is
+    sorted case-insensitively by folder name so the categories keep a
+    stable alphabetical order whatever the file system reports }
+  Folders := TDirectory.GetDirectories(BaseDir);
+  for I := 1 to Length(Folders) - 1 do
   begin
+    Tmp := Folders[I];
+    J := I - 1;
+    while (J >= 0) and (AnsiCompareText(Folders[J], Tmp) > 0) do
+    begin
+      Folders[J + 1] := Folders[J];
+      Dec(J);
+    end;
+    Folders[J + 1] := Tmp;
+  end;
+  for I := 0 to Length(Folders) - 1 do
+  begin
+    FolderName := ExtractFileName(ExcludeTrailingPathDelimiter(Folders[I]));
+    { empty folders (no .glb at all) never reach the browser }
+    Files := TDirectory.GetFiles(Folders[I], '*.glb');
+    if Length(Files) = 0 then
+      Continue;
     N := Length(FPropLabel);
     SetLength(FPropIsHeader, N + 1);
     SetLength(FPropLabel, N + 1);
     SetLength(FPropPath, N + 1);
     FPropIsHeader[N] := True;
-    FPropLabel[N] := FolderPath;
+    FPropLabel[N] := FolderName;
     FPropPath[N] := '';
-    if not TDirectory.Exists(BaseDir + FolderPath) then
-      Continue;
-    Files := TDirectory.GetFiles(BaseDir + FolderPath, '*.glb');
     TArray.Sort<string>(Files);
     for F in Files do
     begin
@@ -5728,6 +6260,8 @@ var
   Font: ISkFont;
   I, Idx: Integer;
   Btn: TPowderButton;
+  Txt: string;
+  TW: Single;
 begin
   TB := ComputeToolbar(ViewW, ViewH);
   Paint := TSkPaint.Create(TSkPaintStyle.Fill);
@@ -5738,6 +6272,21 @@ begin
     Btn := TB.Buttons[I];
     if Btn.Kind <> TPowderButtonKind.bkSetting then
       Continue;
+    if (Btn.ID = BTN_SET_SAVE) or (Btn.ID = BTN_SET_LOAD) then
+    begin
+      { compact full-width persistence rows above the browser }
+      Paint.Style := TSkPaintStyle.Fill;
+      Paint.Color := $FF123B42;
+      ACanvas.DrawRoundRect(Btn.Rect, 3, 3, Paint);
+      Paint.Color := $FF5CE1E6;
+      if Btn.ID = BTN_SET_SAVE then
+        Txt := 'Save Map + Props'
+      else
+        Txt := 'Load Map + Props';
+      TW := Font.MeasureText(Txt);
+      ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 8) * 0.5, Font, Paint);
+      Continue;
+    end;
     Idx := FPropScroll + (Btn.ID - BTN_PROP_FIRST);
     if (Idx < 0) or (Idx >= Length(FPropLabel)) then
       Continue;
@@ -5940,6 +6489,11 @@ begin
           Txt := '';
           Val := '';
         end;
+      BTN_SET_MAXUNITS_MINUS, BTN_SET_MAXUNITS_PLUS:
+        begin
+          Txt := '';
+          Val := '';
+        end;
       BTN_SET_TOD_MORNING:
         Txt := 'Morning';
       BTN_SET_TOD_DAY:
@@ -5980,6 +6534,14 @@ begin
           if FShowInfoPanel then
             Val := 'ON';
         end;
+      BTN_SET_FULLSCREEN:
+        begin
+          Txt := 'Fullscreen';
+          if FFullscreenOn then
+            Val := 'ON'
+          else
+            Val := 'OFF';
+        end;
       BTN_SET_DOWNLOAD_OPENRA:
         Txt := 'Download OpenRA Maps';
       BTN_SET_LOAD_OPENRA:
@@ -5991,13 +6553,13 @@ begin
       Paint.Color := $FFF2F6FC
     else
       Paint.Color := $FFE6ECF5;
-    if (Btn.ID = BTN_SET_CAMSPEED_MINUS) or (Btn.ID = BTN_SET_TOD_MINUS) then
+    if (Btn.ID = BTN_SET_CAMSPEED_MINUS) or (Btn.ID = BTN_SET_TOD_MINUS) or (Btn.ID = BTN_SET_MAXUNITS_MINUS) then
     begin
       Txt := '-';
       TW := Font.MeasureText(Txt);
       ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 10) * 0.5, Font, Paint);
     end
-    else if (Btn.ID = BTN_SET_CAMSPEED_PLUS) or (Btn.ID = BTN_SET_TOD_PLUS) then
+    else if (Btn.ID = BTN_SET_CAMSPEED_PLUS) or (Btn.ID = BTN_SET_TOD_PLUS) or (Btn.ID = BTN_SET_MAXUNITS_PLUS) then
     begin
       Txt := '+';
       TW := Font.MeasureText(Txt);
@@ -6034,9 +6596,10 @@ begin
       ACanvas.DrawSimpleText(Val, Btn.Rect.Right - TW - 8, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
     end;
   end;
-  { Value labels centred between the +/- buttons of the two slider rows:
-    camera speed (0.4..1.6) and the time of day (0..24 h). The rows are
-    located through their button ids. }
+  { Value labels centred between the +/- buttons of the three slider rows:
+    camera speed (0.4..1.6), the time of day (0..24 h) and the symmetric
+    units-per-side cap (100..1000). The rows are located through their
+    button ids. }
   for I := 0 to TB.Count - 1 do
   begin
     Btn := TB.Buttons[I];
@@ -6050,6 +6613,15 @@ begin
     else if Btn.ID = BTN_SET_TOD_MINUS then
     begin
       Txt := format('Time %.1f h', [S.TimeOfDay]);
+      TW := SmallFont.MeasureText(Txt);
+      Paint.Color := $FFE6ECF5;
+      ACanvas.DrawSimpleText(Txt, Btn.Rect.Right + 4, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
+    end
+    else if Btn.ID = BTN_SET_MAXUNITS_MINUS then
+    begin
+      { symmetric army cap: the same live limit gates the player spawn
+        buttons and the enemy AI reinforcements }
+      Txt := format('Units/Side %d', [S.MaxUnitsPerSide]);
       TW := SmallFont.MeasureText(Txt);
       Paint.Color := $FFE6ECF5;
       ACanvas.DrawSimpleText(Txt, Btn.Rect.Right + 4, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
@@ -6095,6 +6667,10 @@ var
     running stack geometry and the normalized health fraction of a row. }
   U2: TSbxUnit;
   HPShown: Integer;
+  { True selection total of the game layer (the stack itself draws at most
+    12 bars - the header reports the real count and the "+N more" line the
+    difference). }
+  SelTotal: Integer;
   HPCornerLeft: Single;
   HPTop, HPBottom, HPFrac: Single;
   HPRect: TRectF;
@@ -6108,6 +6684,10 @@ var
   CmdPick: Integer;
   CmdSelKinds: Integer;
   CmdBtn: TCmdBarButton;
+  { Placed-prop selection summary of this frame (published mirrors). }
+  PropSel: Integer;
+  PropDamaged: Boolean;
+  PropLabel: string;
 begin
   FParamLock.Acquire;
   try
@@ -6125,6 +6705,26 @@ begin
       live selection for the main-thread hit test of the command bar. }
     CmdSelKinds := FGame.SelectedKinds;
     FSharedSelKinds := CmdSelKinds;
+    { Prop selection summary for the main-thread command bar: the caption
+      names the single selected prop with its HP or counts the selection,
+      the repair flag lights when any selected entry is damaged. }
+    PropSel := 0;
+    PropDamaged := False;
+    PropLabel := '';
+    for I := 0 to High(FPlacedProps) do
+      if FPlacedProps[I].Alive and FPlacedProps[I].Selected then
+      begin
+        Inc(PropSel);
+        if FPlacedProps[I].HP < FPlacedProps[I].MaxHP then
+          PropDamaged := True;
+        if PropSel = 1 then
+          PropLabel := format('%s  HP %d/%d', [FPlacedProps[I].LabelName, Round(FPlacedProps[I].HP), Round(FPlacedProps[I].MaxHP)]);
+      end;
+    if PropSel > 1 then
+      PropLabel := format('%d props', [PropSel]);
+    FSharedPropSelCount := PropSel;
+    FSharedPropSelLabel := PropLabel;
+    FSharedPropSelRepair := PropDamaged;
     { The Dig button glows while the dig TOOL target mode is the active mode
       (waiting for the click / drag) or while any selected catling is
       actively digging right now. }
@@ -6314,14 +6914,17 @@ begin
   HPBottom := ViewH - 10.0;
   HPTop := HPBottom;
   HPShown := 0;
+  SelTotal := FGame.SelectedCount;
   for I := 0 to FGame.UnitCount - 1 do
   begin
     U2 := FGame.Units[I];
     if U2.Dying or U2.IsEnemy or (not U2.Selected) then
       Continue;
-    Inc(HPShown);
-    if HPShown > 12 then
+    { the stack never grows past the first 12 bars - the header reports the
+      TRUE selection total and the "+N more" line the difference }
+    if HPShown >= 12 then
       Break;
+    Inc(HPShown);
     HPTop := HPTop - 15.0;
     HPRect := RectF(HPCornerLeft, HPTop, HPCornerLeft + 144.0, HPTop + 12.0);
     { semi-transparent card background of one stack row - the 3D field
@@ -6353,12 +6956,14 @@ begin
   end;
   if HPShown > 0 then
   begin
-    { section header above the stack }
+    { section header above the stack: the TRUE total of the selection (the
+      stack below draws at most 12 individual bars) }
     Paint.Style := TSkPaintStyle.Fill;
     Paint.Color := $DCB8C4D8;
-    ACanvas.DrawSimpleText(format('SELECTED %d', [HPShown]), HPCornerLeft + 8, HPTop - 4.0, SmallFont, Paint);
-    { the stack never grows past the first 12 selected units; the count
-      header reports anything beyond }
+    ACanvas.DrawSimpleText(format('SELECTED %d', [SelTotal]), HPCornerLeft + 8, HPTop - 4.0, SmallFont, Paint);
+    { compact overflow line: everything beyond the 12 drawn bars }
+    if SelTotal > 12 then
+      ACanvas.DrawSimpleText(format('+%d more', [SelTotal - 12]), HPCornerLeft + 8, HPTop - 16.0, SmallFont, Paint);
   end;
   Paint.Style := TSkPaintStyle.Fill;
 
@@ -6873,10 +7478,17 @@ begin
   end;
 
   // ---- bottom-centre unit command bar --------------------------------------
-  // Visible while at least one own unit is selected; hidden completely
-  // otherwise. The layout is the same pure function the main-thread hit
-  // test uses, so button rects never diverge between the two threads.
-  CmdL := ComputeCmdBar(ViewW, ViewH, CmdSelKinds);
+  // Visible while at least one own unit is selected, while a Build-tab
+  // prop placement is armed, or while placed props are selected; hidden
+  // completely otherwise. The layout is the same function the main-thread
+  // hit test uses (both under the param lock), so button rects never
+  // diverge between the two threads.
+  FParamLock.Acquire;
+  try
+    CmdL := ComputeCmdBar(ViewW, ViewH, CmdSelKinds);
+  finally
+    FParamLock.Release;
+  end;
   if CmdL.Count > 0 then
   begin
     { rounded dark background (alpha ~208 keeps the 3D field faintly
@@ -6889,6 +7501,14 @@ begin
     Paint.Color := $60FFFFFF;
     ACanvas.DrawRoundRect(CmdL.BarRect, 8, 8, Paint);
     Paint.Style := TSkPaintStyle.Fill;
+    { prop bar caption above the buttons: the active placement label or the
+      selected-prop summary (the plain unit bar carries no caption) }
+    if CmdL.LabelTxt <> '' then
+    begin
+      Paint.Color := $FFE6C87A;
+      TW := SmallFont.MeasureText(CmdL.LabelTxt);
+      ACanvas.DrawSimpleText(CmdL.LabelTxt, CmdL.BarRect.Left + (CmdL.BarRect.Width - TW) * 0.5, CmdL.BarRect.Top - 3.0, SmallFont, Paint);
+    end;
     for I := 0 to CmdL.Count - 1 do
     begin
       CmdBtn := CmdL.Buttons[I];
@@ -6914,10 +7534,12 @@ begin
         ACanvas.DrawRoundRect(CmdBtn.Rect, 4, 4, Paint);
       end;
       { crisp centred caption (the small font fits the shrunk button width
-        of narrow viewports) }
+        of narrow viewports); a dimmed action greys out }
       Paint.Style := TSkPaintStyle.Fill;
       if CmdBtn.ID = CmdPick then
         Paint.Color := $FF7FE0FF
+      else if CmdBtn.Dim then
+        Paint.Color := $FF7A8698
       else
         Paint.Color := $FFE6ECF5;
       TW := SmallFont.MeasureText(CmdBtn.Caption);
@@ -7175,6 +7797,15 @@ begin
           FPendingControlFire := True;
           ShouldFocus := True;
         end
+        else if (FPage = 2) and (FSelectedPropPath <> '') then
+        begin
+          { PROP PLACEMENT owns the field press while a Build-tab browser
+            entry is picked: the worker resolves the current pick into the
+            terrain anchor and drops the ghost there. No box select, paint
+            or mode dispatch runs while the preview is armed. }
+          FPendingPropPlace := True;
+          ShouldFocus := True;
+        end
         else if FCmdBarPick <> 0 then
         begin
           { A COMMAND-BAR PICK MODE owns the field press: the regular tool
@@ -7345,6 +7976,7 @@ procedure TSkiaCatlingCommando3D.MouseUp(Button: TMouseButton; Shift: TShiftStat
 var
   CX, CY: Single;
   CmdL: TCmdBarLayout;
+  PropPlacing: Boolean;
 begin
   inherited;
   FParamLock.Acquire;
@@ -7397,7 +8029,18 @@ begin
       // Right CLICK (no orbit drag) = quick order for the selected units:
       // move to the ground pick, or attack when the pick is an enemy unit /
       // inside the enemy base zone (the worker resolves the 3D pick).
-      if (FMode in [sbmBuild, sbmOnlyBuild]) and (FOrbitMoved < 6) then
+      PropPlacing := (FPage = 2) and (FSelectedPropPath <> '');
+      if (Button = TMouseButton.mbRight) and PropPlacing and (FOrbitMoved < 6) then
+      begin
+        { a clean right click during the prop placement rotates the ghost
+          by one 15 degree step and consumes the click - the quick order /
+          deselect / mode handlers below stay off. A right DRAG keeps the
+          camera orbit. }
+        FPropPlaceYaw := FPropPlaceYaw + 15.0;
+        if FPropPlaceYaw >= 360.0 then
+          FPropPlaceYaw := FPropPlaceYaw - 360.0;
+      end
+      else if (FMode in [sbmBuild, sbmOnlyBuild]) and (FOrbitMoved < 6) then
       begin
         { an armed command-bar pick mode is cancelled by the right click
           BEFORE a quick order can fire - back to normal selection }
@@ -7410,7 +8053,7 @@ begin
           FPendingMoveZ := -1;
         end;
       end;
-      if (FMode = sbmDig) and (FOrbitMoved < 6) then
+      if (FMode = sbmDig) and (FOrbitMoved < 6) and (not PropPlacing) then
       begin
         FPendingGameMode := 0;   // back to sbmBuild
         FDigDragUI := False;
@@ -7439,7 +8082,8 @@ begin
         Dec(FPropScroll, 3)
       else if WheelDelta < 0 then
         Inc(FPropScroll, 3);
-      FPropScroll := ClampI(FPropScroll, 0, Max(0, Length(FPropLabel) - BUILD_VISIBLE_ROWS));
+      { the two persistence rows above shrink the browser by two rows }
+      FPropScroll := ClampI(FPropScroll, 0, Max(0, Length(FPropLabel) - (BUILD_VISIBLE_ROWS - 2)));
       Handled := True;
       Exit;
     end;
@@ -7589,8 +8233,11 @@ begin
     else if (VK = vkA) and (ssCtrl in Shift) then
     begin
       // Ctrl+A = Select All - tanks, catlings AND helis of
-      // the player side share one selection (identical orders for all).
+      // the player side share one selection (identical orders for all);
+      // the worker also drops the placed-prop selection so the two never
+      // share the bottom bar.
       FGame.SelectAllOwn;
+      FPendingPropDeselect := True;
       Handled := True;
     end
     else if Key = vkF1 then
@@ -7615,12 +8262,23 @@ begin
     end
     else if Key = vkEscape then
     begin
-      { an armed command-bar pick mode is cancelled FIRST - back to the
-        normal selection without deselecting anything }
-      if FCmdBarPick <> 0 then
-        FCmdBarPick := 0
+      { the prop placement aborts FIRST: the picked browser entry drops and
+        the field clicks return to the regular tools, nothing deselects }
+      if (FPage = 2) and (FSelectedPropPath <> '') then
+      begin
+        FSelectedPropPath := '';
+        FSelectedPropLabel := '';
+        FSelectedPropPts := nil;
+      end
       else
-        FPendingDeselect := True;
+      begin
+        { an armed command-bar pick mode is cancelled FIRST - back to the
+          normal selection without deselecting anything }
+        if FCmdBarPick <> 0 then
+          FCmdBarPick := 0
+        else
+          FPendingDeselect := True;
+      end;
       // Esc leaves the direct control at once from any cycle state (the
       // selection stays)
       if FControlledActive then
@@ -7633,6 +8291,22 @@ begin
         FPendingDigRelease := False;
       end;
       Handled := True;
+    end
+    else if ((VK = vkR) or (VK = vkDelete)) and (ModeL <> sbmHeli) and (not FControlledActive) then
+    begin
+      { R rotates the placement ghost (placement mode) or every selected
+        placed prop by one 15 degree step; Delete destroys the selected
+        props like the Destroy button of the prop bar. The worker applies
+        the action on the next tick; outside the prop bar states and in
+        the heli / direct-control modes the keys pass through untouched. }
+      if ((FPage = 2) and (FSelectedPropPath <> '')) or (FSharedPropSelCount > 0) then
+      begin
+        if VK = vkR then
+          FPendingPropRotate := True
+        else
+          FPendingPropDestroy := True;
+        Handled := True;
+      end;
     end
     else if FControlledActive then
     begin
@@ -7836,9 +8510,22 @@ var
   { OpenRA import request drained from the pending flags. }
   OpenRALoad: Boolean;
   OpenRAPath, OpenRAErr: string;
+  { OpenRAMaps folder prefix of the exe path (relative path export). }
+  OraPrefix: string;
+  { Symmetric per-side unit cap snapshot (Settings tab) gating the player
+    spawn buttons - both sides share the exact same live limit. }
+  UnitsCap: Integer;
   { Command bar: immediate button action + pick-mode order drained from
     the pending flags and forwarded to the game layer. }
   CmdAction, CmdPick: Integer;
+  { Build tab prop intents drained from the pending flags: placement /
+    rotation / destruction requests, the JSON export / import paths and
+    the prop-side deselect of Ctrl+A. }
+  PropPlace, PropRotate, PropDestroy: Boolean;
+  PropSave, PropLoad, PropDeselect: Boolean;
+  PropSavePath, PropLoadPath: string;
+  { Closest placed prop under the short Select click. }
+  HitProp: Integer;
   { Resolves the current 3D pick into a unit order: clicking an enemy unit
     (or the enemy base zone) becomes an attack order, anything else is a
     plain A* move. Returns True when an order was issued. }
@@ -7883,7 +8570,8 @@ var
   { Applies the single-click selection of a friendly unit: without Shift the
     previous selection is cleared and the clicked unit marked selected;
     with Shift held the clicked unit toggles in / out of the selection (all
-    other selected units stay). }
+    other selected units stay). Any unit selection drops the whole placed
+    prop selection - the two never share a bar. }
   procedure ApplyClickSelect(U: TSbxUnit);
   begin
     if (U = nil) or U.IsEnemy or U.Dying then
@@ -7892,6 +8580,39 @@ var
       U.Selected := not U.Selected
     else
       FGame.SelectSingle(U);
+    ClearPropSelection;
+  end;
+  { Ground / miss fallback of the short click: a placed prop under the
+    cursor selects next, a plain click onto open ground clears an active
+    prop selection (no move order fires - no unit is selected), anything
+    else resolves the regular ground order of the selected units. }
+  procedure PropAwareFallback;
+  var
+    PI: Integer;
+    AnyProp: Boolean;
+  begin
+    HitProp := PickClickableProp(ClickPt);
+    if HitProp >= 0 then
+    begin
+      ApplyPropClickSelect(HitProp, SelectShift);
+      Exit;
+    end;
+    AnyProp := False;
+    for PI := 0 to High(FPlacedProps) do
+      if FPlacedProps[PI].Alive and FPlacedProps[PI].Selected then
+      begin
+        AnyProp := True;
+        Break;
+      end;
+    if AnyProp then
+    begin
+      { props are selected and nothing else was hit: a plain click drops
+        the prop selection, Shift keeps it }
+      if not SelectShift then
+        ClearPropSelection;
+      Exit;
+    end;
+    ResolvePickOrder;
   end;
 
 begin
@@ -7911,6 +8632,23 @@ begin
     DigRelease := FPendingDigRelease;
     CmdAction := FPendingCmdAction;
     CmdPick := FPendingCmdPick;
+    UnitsCap := FSettings.MaxUnitsPerSide;
+    PropPlace := FPendingPropPlace;
+    PropRotate := FPendingPropRotate;
+    PropDestroy := FPendingPropDestroy;
+    PropDeselect := FPendingPropDeselect;
+    PropSave := FPendingPropSave;
+    PropLoad := FPendingPropLoad;
+    PropSavePath := FPendingPropSavePath;
+    PropLoadPath := FPendingPropLoadPath;
+    FPendingPropPlace := False;
+    FPendingPropRotate := False;
+    FPendingPropDestroy := False;
+    FPendingPropDeselect := False;
+    FPendingPropSave := False;
+    FPendingPropLoad := False;
+    FPendingPropSavePath := '';
+    FPendingPropLoadPath := '';
     FPendingWorldSize := -1;
     FPendingGameMode := -1;
     FPendingSpawnUnit := 0;
@@ -7979,9 +8717,10 @@ begin
 
   if SpawnUnit <> 0 then
   begin
-    { The tank ramp core does not gate "Tank +" - catlings, tanks and helis can
-      be spawned freely at any time; the game layer caps the army at
-      SBX_MAX_PLAYER_UNITS = 48. }
+    { The tank ramp core does not gate "Tank +" - catlings, tanks and helis
+      can be spawned freely at any time; the army caps at the SYMMETRIC
+      per-side limit of the Settings tab (100..1000, default 256), the same
+      live cap the enemy AI reinforcements measure against. }
     { The spawn ALWAYS anchors at the static side-0 base coordinates - the
       cursor pick is NEVER used for spawn coordinates: clicking a sidebar
       button leaves the last field hover pick pointing into the middle of
@@ -7995,7 +8734,7 @@ begin
     SZ := FGame.SideBaseZ(0);
     SX := ClampI(SX, 2, FGridX - 3);
     SZ := ClampI(SZ, 2, FGridZ - 3);
-    if FGame.PlayerUnitCount < SBX_MAX_PLAYER_UNITS then
+    if FGame.PlayerUnitCount < UnitsCap then
     begin
       if SpawnUnit = 1 then
         FGame.SpawnUnitAtBase(sukTank, False, SX, SZ)
@@ -8049,7 +8788,7 @@ begin
         if HitU <> nil then
           ApplyClickSelect(HitU)
         else
-          ResolvePickOrder // terrain hit: move / attack by position
+          PropAwareFallback // terrain / prop hit: select / clear / order
       end;
     end
     else
@@ -8061,8 +8800,8 @@ begin
       if HitU <> nil then
         ApplyClickSelect(HitU)
       else
-        // ground (or miss): send the already selected units via A* / attack
-        ResolvePickOrder;
+        // ground (or miss): prop select / clear, else A* / attack order
+        PropAwareFallback;
     end;
   end;
 
@@ -8184,6 +8923,18 @@ begin
       FHeightValid := False;
       FMinimapImage := nil;
       FMinimapDirty := True;
+      { provenance of the new terrain for the JSON export }
+      OraPrefix := ExtractFilePath(ParamStr(0)) + 'OpenRAMaps\';
+      FParamLock.Acquire;
+      try
+        FMapSource := 'oramap';
+        FMapExportName := ChangeFileExt(ExtractFileName(OpenRAPath), '');
+        FOpenRARelPath := '';
+        if (Length(OpenRAPath) > Length(OraPrefix)) and SameText(Copy(OpenRAPath, 1, Length(OraPrefix)), OraPrefix) then
+          FOpenRARelPath := StringReplace(Copy(OpenRAPath, Length(OraPrefix) + 1, MaxInt), '\', '/', [rfReplaceAll]);
+      finally
+        FParamLock.Release;
+      end;
       { the status line names the map (its yaml title when present) }
       if FOpenRAMapData.Title <> '' then
         SetOpenRAStatus('imported: ' + FOpenRAMapData.Title)
@@ -8193,6 +8944,59 @@ begin
     else
       SetOpenRAStatus('invalid map: ' + OpenRAErr);
   end;
+
+  { ---- BUILD TAB PROP INTENTS (worker thread) ----------------------------
+    Placement / rotation / destruction requests, the JSON export / import
+    and the per-tick ground re-seat of the placed instances. }
+  if PropDeselect then
+    ClearPropSelection;
+  if PropPlace then
+  begin
+    FParamLock.Acquire;
+    try
+      PropPlace := (FPage = 2) and (FSelectedPropPath <> '');
+    finally
+      FParamLock.Release;
+    end;
+    if PropPlace then
+      PlacePropAtAnchor;
+  end;
+  if PropRotate then
+  begin
+    FParamLock.Acquire;
+    try
+      PropRotate := (FPage = 2) and (FSelectedPropPath <> '');
+    finally
+      FParamLock.Release;
+    end;
+    if PropRotate then
+    begin
+      { placement mode: the preview yaw steps 15 degrees (the shared value
+        the ghost reads directly); otherwise every selected prop turns }
+      FParamLock.Acquire;
+      try
+        FPropPlaceYaw := FPropPlaceYaw + 15.0;
+        if FPropPlaceYaw >= 360.0 then
+          FPropPlaceYaw := FPropPlaceYaw - 360.0;
+      finally
+        FParamLock.Release;
+      end;
+    end
+    else
+      RotateSelectedProps(15.0);
+  end;
+  if PropDestroy then
+    DestroySelectedProps;
+  UpdatePlacedPropsGround;
+  if PropSave and (PropSavePath <> '') then
+  begin
+    if SaveMapToFile(PropSavePath) then
+      SetOpenRAStatus('saved: ' + ExtractFileName(PropSavePath))
+    else
+      SetOpenRAStatus('save failed');
+  end;
+  if PropLoad and (PropLoadPath <> '') then
+    LoadMapFromFile(PropLoadPath);
 end;
 { Points the orbit camera onto the ground surface of the player base: the
   base column is PBX = Max(6, FGridX div 12), PBZ = FGridZ div 2, and the
@@ -8432,6 +9236,10 @@ begin
   FParamLock.Acquire;
   try
     FPendingPreset := 1 + Ord(TPowder3DPreset.pdArena);
+    { the fresh preset terrain becomes the provenance of the JSON export }
+    FMapSource := 'preset';
+    FMapExportName := WORLD_CAPTIONS[APreset];
+    FOpenRARelPath := '';
   finally
     FParamLock.Release;
   end;
@@ -8508,6 +9316,18 @@ var
   B: TSBXBlast;
   CCnt, WCnt: Integer;
 begin
+  { Splash the placed props with the blasts the simulation produced THIS
+    tick (mortars, rockets, shells) BEFORE the upload: a destroyed prop
+    appends its own collapse blast to the same queue, and the re-read
+    count below carries it into this tick's GPU upload - the game layer
+    clears the list at the start of the next Update, so appending after
+    the upload would silently drop it. }
+  Cnt := FGame.BlastCount;
+  for I := 0 to Cnt - 1 do
+  begin
+    B := FGame.Blasts[I];
+    DamagePlacedPropsInRadius(B.VX + 0.5, B.VY + 0.5, B.VZ + 0.5, B.Radius, 30.0 + B.Force * 6.0);
+  end;
   Cnt := FGame.BlastCount;
   if Cnt > MAX_CPU_BLASTS then
     Cnt := MAX_CPU_BLASTS;
@@ -8871,13 +9691,19 @@ begin
     index) is exactly the continuous height of its bottom face - the
     surface the anchor rests on. The ring wraps the anchor's lower half
     and never sinks into the sand / soil beneath it; without heightmap
-    data yet the silo ground line + 1 is the fallback. }
+    data yet the silo ground line + 1 is the fallback. FOG OF WAR: the
+    ENEMY silo never uploads while its cell is outside active sight (the
+    same EnemyPosHiddenByFog rule the enemy units filter through), so its
+    ring / hatch / glow disappear like any hidden unit; the friendly silo
+    always stays visible. }
   for S := 0 to 1 do
   begin
     if Cnt >= MAX_SDF_UNITS then
       Break;
     if FGame.SiloIntact(S) and FGame.SiloPos(S, MX, MY, MZ) then
     begin
+      if (S = 1) and EnemyPosHiddenByFog(MX + 0.5, MZ + 0.5) then
+        Continue;
       FSdfUnitData[Cnt * 15] := MX + 0.5;
       if FGame.HeightValid then
         FSdfUnitData[Cnt * 15 + 1] := FGame.TerrainY(MX, MZ)
@@ -9360,18 +10186,18 @@ var
 begin
   Cnt := 0;
   FModelSplatTotal := 0;
-  if (not FModelSide[0]) and (not FModelSide[1]) then
-    Exit;
-  for I := 0 to FGame.UnitCount - 1 do
-  begin
-    if Cnt >= MAX_MODEL_UNITS then
-      Break;
-    U := FGame.Units[I];
-    if U.Dying or (U.Kind <> sukSoldier) then
-      Continue;
-    S := U.Side;
-    if (not FModelSide[S]) then
-      Continue;
+  UploadPropClouds;
+  if FModelSide[0] or FModelSide[1] then
+    for I := 0 to FGame.UnitCount - 1 do
+    begin
+      if Cnt >= MAX_MODEL_UNITS then
+        Break;
+      U := FGame.Units[I];
+      if U.Dying or (U.Kind <> sukSoldier) then
+        Continue;
+      S := U.Side;
+      if (not FModelSide[S]) then
+        Continue;
     { fog of war: enemy Ratling models stay hidden outside active sight,
       exactly like their SDF markers and minimap dots }
     if U.IsEnemy and EnemyHiddenByFog(U) then
@@ -9437,7 +10263,9 @@ begin
     FModelXfData[Cnt * MODEL_XF_FLOATS + 15] := U.CurSpeed;
     FModelSplatTotal := FModelSplatTotal + FModelPtCount[S] + 10;
     Inc(Cnt);
-  end;
+    end;
+  { placement ghost + alive placed props ride the same record buffer }
+  AppendPropModelRecords(Cnt);
   FModelXfCount := Cnt;
   if Cnt > 0 then
   begin
@@ -9485,6 +10313,345 @@ begin
   glDispatchCompute((FModelSplatTotal + 63) div 64, 1, 1);
   glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
   glUseProgram(0);
+end;
+{ =============================================================================
+  BUILD TAB PROPS - placement preview, placed instances, cloud cache
+  The ghost and every alive placed instance ride the regular SRC_MODELS
+  record buffer (bit5 of the flags marks a prop record so the shader
+  skips the catling coat / eyes / tail blocks). Point clouds live in the
+  shared ModelPts SSBO behind the two side models; one cache slot per
+  unique .glb, round-robin replaced past PROP_CLOUD_SLOTS.
+============================================================================= }
+
+function TSkiaCatlingCommando3D.LoadPropCloudPoints(const APath: string; Slot: Integer; out APtCount: Integer; out ARadius: Single): Boolean;
+var
+  Opts: TMeshLoadOptions;
+  Raw: TArray<TMeshParticlePoint>;
+  I, N, Base: Integer;
+  MinX, MaxX, MinY, MaxY, MinZ, MaxZ, Ex, Ey, Ez, Scl, Cx, Cz: Single;
+  RX, RY, RZ: Single;
+  Col: Cardinal;
+  CR, CG, CB, CA: Single;
+  Skip: Integer;
+begin
+  Result := False;
+  APtCount := 0;
+  ARadius := 0;
+  if (APath = '') or (not FileExists(APath)) then
+    Exit;
+  { ---- Yutani.MeshLoader call -------------------------------------------- }
+  Opts := TMeshLoadOptions.Default;
+  Opts.Step := 1;                 // keep every sampled point
+  Opts.FlipY := False;            // the Z-up conversion below handles up
+  Opts.ExcludeKeywords := nil;    // no keyword filtering
+  Opts.DetectBodyParts := False;  // plain point cloud
+  Opts.RecomputeNormals := True;  // normals only matter inside the loader
+  Raw := TYutaniMeshLoader.LoadFromFile(APath, Opts).Points;
+  { ------------------------------------------------------------------------ }
+  N := Length(Raw);
+  if N < 8 then
+    Exit;   // degenerate set - the entry keeps out of the cache
+  Skip := (N + MAX_MODEL_PTS - 1) div MAX_MODEL_PTS;
+  if Skip < 1 then
+    Skip := 1;
+  { Same Z-up -> Y-up mapping as the side-0 cloud (x' = export Y,
+    y' = -export Z, z' = -export X): nose along +X, loader up axis
+    upright, XZ centred, min Y resting at 0. }
+  MinX := 1e9;
+  MaxX := -1e9;
+  MinY := 1e9;
+  MaxY := -1e9;
+  MinZ := 1e9;
+  MaxZ := -1e9;
+  for I := 0 to N - 1 do
+  begin
+    RX := Raw[I].Position.Y;
+    RY := -Raw[I].Position.Z;
+    RZ := -Raw[I].Position.X;
+    if RX < MinX then
+      MinX := RX;
+    if RX > MaxX then
+      MaxX := RX;
+    if RY < MinY then
+      MinY := RY;
+    if RY > MaxY then
+      MaxY := RY;
+    if RZ < MinZ then
+      MinZ := RZ;
+    if RZ > MaxZ then
+      MaxZ := RZ;
+  end;
+  Ex := Max(MaxX - MinX, 0.001);
+  Ey := Max(MaxY - MinY, 0.001);
+  Ez := Max(MaxZ - MinZ, 0.001);
+  { uniform scale: the largest horizontal extent maps to the prop target
+    footprint, the proportional height caps at PROP_MAX_HEIGHT so tall
+    towers still fit under the grid ceiling }
+  Scl := Min(PROP_TARGET_EXTENT / Max(Ex, Ez), PROP_MAX_HEIGHT / Ey);
+  Cx := (MinX + MaxX) * 0.5;
+  Cz := (MinZ + MaxZ) * 0.5;
+  ARadius := Max(Ex, Ez) * Scl * 0.5 + 0.25;
+  Base := (2 + Slot) * MAX_MODEL_PTS * MODEL_PT_FLOATS;
+  APtCount := 0;
+  for I := 0 to N - 1 do
+  begin
+    if (I mod Skip) <> 0 then
+      Continue;
+    if APtCount >= MAX_MODEL_PTS then
+      Break;
+    RX := (Raw[I].Position.Y - Cx) * Scl;
+    RY := (-Raw[I].Position.Z - MinY) * Scl;
+    RZ := (-Raw[I].Position.X - Cz) * Scl;
+    { colour unpack ($AARRGGBB): the loader packs RGBA into one cardinal;
+      prop samples keep their own colours, the shader adds its directional
+      shading for volume }
+    Col := Raw[I].Color;
+    CR := ((Col shr 16) and $FF) / 255.0;
+    CG := ((Col shr 8) and $FF) / 255.0;
+    CB := (Col and $FF) / 255.0;
+    CA := ((Col shr 24) and $FF) / 255.0;
+    FPropCloudData[Base + APtCount * MODEL_PT_FLOATS] := RX;
+    FPropCloudData[Base + APtCount * MODEL_PT_FLOATS + 1] := RY;
+    FPropCloudData[Base + APtCount * MODEL_PT_FLOATS + 2] := RZ;
+    FPropCloudData[Base + APtCount * MODEL_PT_FLOATS + 3] := CR;
+    FPropCloudData[Base + APtCount * MODEL_PT_FLOATS + 4] := CG;
+    FPropCloudData[Base + APtCount * MODEL_PT_FLOATS + 5] := CB;
+    FPropCloudData[Base + APtCount * MODEL_PT_FLOATS + 6] := CA;
+    FPropCloudData[Base + APtCount * MODEL_PT_FLOATS + 7] := 0;
+    Inc(APtCount);
+  end;
+  Result := APtCount > 0;
+end;
+
+function TSkiaCatlingCommando3D.FindPropCloudSlot(const APath: string): Integer;
+var
+  I: Integer;
+begin
+  Result := -1;
+  for I := 0 to PROP_CLOUD_SLOTS - 1 do
+    if (FPropCloudPath[I] <> '') and SameText(FPropCloudPath[I], APath) then
+      Exit(I);
+end;
+
+function TSkiaCatlingCommando3D.PropCloudSlotFor(const APath: string): Integer;
+var
+  Cnt: Integer;
+  Rad: Single;
+begin
+  { self-locking (the critical section re-enters the owning thread, so a
+    caller that already holds the lock is safe): the registry is written
+    from the main-thread browser pick and from the worker placement /
+    import alike }
+  FParamLock.Acquire;
+  try
+    Result := FindPropCloudSlot(APath);
+    if Result >= 0 then
+      Exit;
+    if (APath = '') or (not FileExists(APath)) then
+      Exit(-1);
+    Result := FPropCloudNext;
+    FPropCloudNext := (FPropCloudNext + 1) mod PROP_CLOUD_SLOTS;
+    Cnt := 0;
+    Rad := 0;
+    if not LoadPropCloudPoints(APath, Result, Cnt, Rad) then
+    begin
+      { a failed load leaves the slot empty so the next model reuses it }
+      FPropCloudPath[Result] := '';
+      FPropCloudPts[Result] := 0;
+      FPropCloudRadius[Result] := 0;
+      Exit(-1);
+    end;
+    FPropCloudPath[Result] := APath;
+    FPropCloudPts[Result] := Cnt;
+    FPropCloudRadius[Result] := Rad;
+    FPropCloudDirty := True;
+  finally
+    FParamLock.Release;
+  end;
+end;
+
+procedure TSkiaCatlingCommando3D.UploadPropClouds;
+begin
+  FParamLock.Acquire;
+  try
+    if (not FPropCloudDirty) or (FModelPtBuf = 0) then
+      Exit;
+    FPropCloudDirty := False;
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, FModelPtBuf);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 2 * MAX_MODEL_PTS * MODEL_PT_FLOATS * 4, PROP_CLOUD_SLOTS * MAX_MODEL_PTS * MODEL_PT_FLOATS * 4, @FPropCloudData[0]);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+  finally
+    FParamLock.Release;
+  end;
+end;
+
+function TSkiaCatlingCommando3D.ResolvePropAnchor(out AX, AY, AZ: Single): Boolean;
+var
+  CX, CZ: Integer;
+begin
+  Result := False;
+  { without a pick or live heightmap data there is no anchor - the preview
+    and the placement simply idle instead of snapping to the origin }
+  if (FPickMode <> 1) and (FPickMode <> 2) then
+    Exit;
+  if not FHeightValid then
+    Exit;
+  if FPickMode = 1 then
+  begin
+    CX := FPickX;
+    CZ := FPickZ;
+  end
+  else
+  begin
+    CX := FPickGX;
+    CZ := FPickGZ;
+  end;
+  { keep the whole cloud footprint inside the writable field }
+  if (CX < 1) or (CX > FGridX - 2) or (CZ < 1) or (CZ > FGridZ - 2) then
+    Exit;
+  AX := CX + 0.5;
+  AZ := CZ + 0.5;
+  AY := FGame.TerrainY(CX, CZ);
+  Result := True;
+end;
+
+procedure TSkiaCatlingCommando3D.PlacePropAtAnchor;
+var
+  N, Slot: Integer;
+  AX, AY, AZ, YawDeg: Single;
+  SelPath, SelLabel: string;
+begin
+  FParamLock.Acquire;
+  try
+    SelPath := FSelectedPropPath;
+    SelLabel := FSelectedPropLabel;
+    YawDeg := FPropPlaceYaw;
+  finally
+    FParamLock.Release;
+  end;
+  if (SelPath = '') or (Length(FPlacedProps) >= MAX_PLACED_PROPS) then
+    Exit;
+  if not ResolvePropAnchor(AX, AY, AZ) then
+    Exit;
+  Slot := PropCloudSlotFor(SelPath);
+  if Slot < 0 then
+    Exit;
+  N := Length(FPlacedProps);
+  SetLength(FPlacedProps, N + 1);
+  FPlacedProps[N].ID := FNextPropID;
+  Inc(FNextPropID);
+  FPlacedProps[N].ModelPath := SelPath;
+  FPlacedProps[N].LabelName := SelLabel;
+  FPlacedProps[N].X := AX;
+  FPlacedProps[N].Y := AY;
+  FPlacedProps[N].Z := AZ;
+  FPlacedProps[N].Yaw := YawDeg;
+  FParamLock.Acquire;
+  try
+    FPlacedProps[N].Radius := FPropCloudRadius[Slot];
+  finally
+    FParamLock.Release;
+  end;
+  { bigger props soak more damage before they burst }
+  FPlacedProps[N].MaxHP := 80.0 + FPlacedProps[N].Radius * 24.0;
+  FPlacedProps[N].HP := FPlacedProps[N].MaxHP;
+  FPlacedProps[N].Selected := False;
+  FPlacedProps[N].Alive := True;
+end;
+
+procedure TSkiaCatlingCommando3D.AppendPropModelRecords(var Cnt: Integer);
+var
+  I, K, Slot: Integer;
+  Placing: Boolean;
+  SelPath: string;
+  AX, AY, AZ: Single;
+  Flags, HPFrac: Single;
+begin
+  if Cnt >= MAX_MODEL_UNITS then
+    Exit;
+  FParamLock.Acquire;
+  try
+    { placement ghost: the picked entry renders as a cyan-tinted cloud at
+      the live pick anchor, rotated by the current placement yaw }
+    Placing := (FPage = 2) and (FSelectedPropPath <> '');
+    if Placing then
+    begin
+      SelPath := FSelectedPropPath;
+      Slot := -1;
+      for I := 0 to PROP_CLOUD_SLOTS - 1 do
+        if (FPropCloudPath[I] <> '') and SameText(FPropCloudPath[I], SelPath) then
+        begin
+          Slot := I;
+          Break;
+        end;
+      if (Slot >= 0) and (Cnt < MAX_MODEL_UNITS) and ResolvePropAnchor(AX, AY, AZ) then
+      begin
+        FModelXfData[Cnt * MODEL_XF_FLOATS] := AX;
+        FModelXfData[Cnt * MODEL_XF_FLOATS + 1] := AY;
+        FModelXfData[Cnt * MODEL_XF_FLOATS + 2] := AZ;
+        FModelXfData[Cnt * MODEL_XF_FLOATS + 3] := DegToRad(FPropPlaceYaw);
+        FModelXfData[Cnt * MODEL_XF_FLOATS + 4] := 1.0;
+        FModelXfData[Cnt * MODEL_XF_FLOATS + 5] := 0.30;
+        FModelXfData[Cnt * MODEL_XF_FLOATS + 6] := 0.85;
+        FModelXfData[Cnt * MODEL_XF_FLOATS + 7] := 1.00;
+        FModelXfData[Cnt * MODEL_XF_FLOATS + 8] := 0.55;
+        FModelXfData[Cnt * MODEL_XF_FLOATS + 9] := (2 + Slot) * MAX_MODEL_PTS;
+        FModelXfData[Cnt * MODEL_XF_FLOATS + 10] := FPropCloudPts[Slot];
+        FModelXfData[Cnt * MODEL_XF_FLOATS + 11] := 1.0;
+        FModelXfData[Cnt * MODEL_XF_FLOATS + 12] := 32.0;   // bit5 prop record
+        FModelXfData[Cnt * MODEL_XF_FLOATS + 13] := 0;
+        FModelXfData[Cnt * MODEL_XF_FLOATS + 14] := 0;
+        FModelXfData[Cnt * MODEL_XF_FLOATS + 15] := 0;
+        FModelSplatTotal := FModelSplatTotal + FPropCloudPts[Slot] + 10;
+        Inc(Cnt);
+      end;
+    end;
+    { alive placed instances: their cached cloud rotated by the saved yaw;
+      a selected entry lifts in brightness exactly like a selected unit }
+    for I := 0 to High(FPlacedProps) do
+    begin
+      if Cnt >= MAX_MODEL_UNITS then
+        Break;
+      if not FPlacedProps[I].Alive then
+        Continue;
+      Slot := -1;
+      for K := 0 to PROP_CLOUD_SLOTS - 1 do
+        if (FPropCloudPath[K] <> '') and SameText(FPropCloudPath[K], FPlacedProps[I].ModelPath) then
+        begin
+          Slot := K;
+          Break;
+        end;
+      if (Slot < 0) or (FPropCloudPts[Slot] <= 0) then
+        Continue;   // cache slot not registered - placement / import fills it
+      if FPlacedProps[I].MaxHP > 0 then
+        HPFrac := ClampF(FPlacedProps[I].HP / FPlacedProps[I].MaxHP, 0.0, 1.0)
+      else
+        HPFrac := 1.0;
+      Flags := 32.0;   // bit5 prop record
+      if FPlacedProps[I].Selected then
+        Flags := Flags + 4.0;
+      FModelXfData[Cnt * MODEL_XF_FLOATS] := FPlacedProps[I].X;
+      FModelXfData[Cnt * MODEL_XF_FLOATS + 1] := FPlacedProps[I].Y;
+      FModelXfData[Cnt * MODEL_XF_FLOATS + 2] := FPlacedProps[I].Z;
+      FModelXfData[Cnt * MODEL_XF_FLOATS + 3] := DegToRad(FPlacedProps[I].Yaw);
+      FModelXfData[Cnt * MODEL_XF_FLOATS + 4] := 1.0;
+      FModelXfData[Cnt * MODEL_XF_FLOATS + 5] := 0.30;
+      FModelXfData[Cnt * MODEL_XF_FLOATS + 6] := 0.85;
+      FModelXfData[Cnt * MODEL_XF_FLOATS + 7] := 1.00;
+      FModelXfData[Cnt * MODEL_XF_FLOATS + 8] := 0.0;   // natural colours
+      FModelXfData[Cnt * MODEL_XF_FLOATS + 9] := (2 + Slot) * MAX_MODEL_PTS;
+      FModelXfData[Cnt * MODEL_XF_FLOATS + 10] := FPropCloudPts[Slot];
+      FModelXfData[Cnt * MODEL_XF_FLOATS + 11] := HPFrac;
+      FModelXfData[Cnt * MODEL_XF_FLOATS + 12] := Flags;
+      FModelXfData[Cnt * MODEL_XF_FLOATS + 13] := 0;
+      FModelXfData[Cnt * MODEL_XF_FLOATS + 14] := FPlacedProps[I].ID;
+      FModelXfData[Cnt * MODEL_XF_FLOATS + 15] := 0;
+      FModelSplatTotal := FModelSplatTotal + FPropCloudPts[Slot] + 10;
+      Inc(Cnt);
+    end;
+  finally
+    FParamLock.Release;
+  end;
 end;
 { Fills one contact-shadow record per living unit the player side can
   currently see (soldiers, tanks and helis alike): the record carries the
@@ -10014,6 +11181,233 @@ begin
   end;
   Result := Best;
 end;
+{ Closest alive placed prop under a click: the prop's world mid-height
+  point projects onto the view and the match radius is the larger of the
+  fixed pixel radius and the projected XZ bounding radius, so clicking a
+  big building needs no pixel-perfect aim. Returns the array index or -1. }
+function TSkiaCatlingCommando3D.PickClickableProp(const Click: TPointF): Integer;
+const
+  CLICK_PX = 22.0;    // minimum clickable radius (pixels)
+var
+  I: Integer;
+  W3: TVec3;
+  Pt: TPointF;
+  D, BestD, Dep, Ppxu, Rad, DX, DY, DZ: Single;
+begin
+  Result := -1;
+  BestD := 1e9;
+  if (FViewW <= 0) or (Abs(FCamTanX) < 1e-4) then
+    Exit;
+  for I := 0 to High(FPlacedProps) do
+  begin
+    if not FPlacedProps[I].Alive then
+      Continue;
+    { clickable centre: the anchor lifted to roughly half the cloud height
+      (the bounding radius doubles as the height estimate of the
+      normalized footprint) }
+    W3 := VoxelToWorld(Trunc(FPlacedProps[I].X), Trunc(FPlacedProps[I].Y + FPlacedProps[I].Radius * 0.6), Trunc(FPlacedProps[I].Z));
+    Pt := WorldToView(W3);
+    if (Pt.X < 0) or (Pt.Y < 0) then
+      Continue;
+    D := Hypot(Pt.X - Click.X, Pt.Y - Click.Y);
+    { projected bounding radius: pixels-per-voxel at the prop distance }
+    DX := W3.X - FCamEye.X;
+    DY := W3.Y - FCamEye.Y;
+    DZ := W3.Z - FCamEye.Z;
+    Dep := Max(DX * FCamFwd.X + DY * FCamFwd.Y + DZ * FCamFwd.Z, 0.02);
+    Ppxu := (FViewW * 0.5 * VOXEL_WORLD) / Max(Dep * FCamTanX, 1e-4);
+    Rad := Max(CLICK_PX, FPlacedProps[I].Radius * Ppxu);
+    if (D <= Rad) and (D < BestD) then
+    begin
+      BestD := D;
+      Result := I;
+    end;
+  end;
+end;
+
+procedure TSkiaCatlingCommando3D.ApplyPropClickSelect(Idx: Integer; ShiftHeld: Boolean);
+var
+  I: Integer;
+begin
+  if (Idx < 0) or (Idx > High(FPlacedProps)) or (not FPlacedProps[Idx].Alive) then
+    Exit;
+  if ShiftHeld then
+    FPlacedProps[Idx].Selected := not FPlacedProps[Idx].Selected
+  else
+  begin
+    { plain click: the clicked prop becomes the whole selection - every
+      unit and every other prop drops out (units and props never share a
+      selection) }
+    FGame.ClearSelection;
+    for I := 0 to High(FPlacedProps) do
+      FPlacedProps[I].Selected := (I = Idx);
+  end;
+end;
+
+procedure TSkiaCatlingCommando3D.ClearPropSelection;
+var
+  I: Integer;
+begin
+  for I := 0 to High(FPlacedProps) do
+    FPlacedProps[I].Selected := False;
+end;
+
+procedure TSkiaCatlingCommando3D.RotateSelectedProps(Deg: Single);
+var
+  I: Integer;
+begin
+  for I := 0 to High(FPlacedProps) do
+    if FPlacedProps[I].Alive and FPlacedProps[I].Selected then
+    begin
+      FPlacedProps[I].Yaw := FPlacedProps[I].Yaw + Deg;
+      while FPlacedProps[I].Yaw >= 360.0 do
+        FPlacedProps[I].Yaw := FPlacedProps[I].Yaw - 360.0;
+      while FPlacedProps[I].Yaw < 0.0 do
+        FPlacedProps[I].Yaw := FPlacedProps[I].Yaw + 360.0;
+    end;
+end;
+
+procedure TSkiaCatlingCommando3D.RepairSelectedProps;
+var
+  I: Integer;
+begin
+  for I := 0 to High(FPlacedProps) do
+    if FPlacedProps[I].Alive and FPlacedProps[I].Selected and (FPlacedProps[I].HP < FPlacedProps[I].MaxHP) then
+      FPlacedProps[I].HP := FPlacedProps[I].MaxHP;
+end;
+
+{ Dust burst + crater impulse of ONE entry: the puffs spawn from the
+  rotated cloud points (up to 24 samples spread over the set), a small
+  blast carves the ground under the anchor. No array mutation happens
+  here - the caller flags the entry dead and packs afterwards. }
+procedure TSkiaCatlingCommando3D.DestroyPropAt(I: Integer);
+var
+  K, Slot, Step, Puffs, Src: Integer;
+  H, C, S, LX, LY, LZ, WX, WY, WZ: Single;
+begin
+  if (I < 0) or (I > High(FPlacedProps)) or (not FPlacedProps[I].Alive) then
+    Exit;
+  FParamLock.Acquire;
+  try
+    Slot := FindPropCloudSlot(FPlacedProps[I].ModelPath);
+    if (Slot >= 0) and (FPropCloudPts[Slot] > 0) then
+    begin
+      { the world point of a cloud sample: pos + fwd*lx + up*ly + rgt*lz
+        (the same basis the splat shader applies) }
+      H := DegToRad(FPlacedProps[I].Yaw);
+      C := Cos(H);
+      S := Sin(H);
+      Src := (2 + Slot) * MAX_MODEL_PTS * MODEL_PT_FLOATS;
+      Step := Max(1, FPropCloudPts[Slot] div 24);
+      Puffs := 0;
+      K := 0;
+      while (K < FPropCloudPts[Slot]) and (Puffs < 24) do
+      begin
+        LX := FPropCloudData[Src + K * MODEL_PT_FLOATS];
+        LY := FPropCloudData[Src + K * MODEL_PT_FLOATS + 1];
+        LZ := FPropCloudData[Src + K * MODEL_PT_FLOATS + 2];
+        WX := FPlacedProps[I].X + C * LX - S * LZ;
+        WY := FPlacedProps[I].Y + LY;
+        WZ := FPlacedProps[I].Z + S * LX + C * LZ;
+        FGame.SpawnDustPuff(WX, WY, WZ, 1.0 + ArenaRandom(10) * 0.12, 0.7 + ArenaRandom(10) * 0.08);
+        Inc(Puffs);
+        Inc(K, Step);
+      end;
+    end
+    else
+    begin
+      { cache slot evicted: a plain ring of puffs around the anchor }
+      for K := 0 to 5 do
+        FGame.SpawnDustPuff(FPlacedProps[I].X + Cos(K * 1.047) * FPlacedProps[I].Radius * 0.6, FPlacedProps[I].Y + 0.5, FPlacedProps[I].Z + Sin(K * 1.047) * FPlacedProps[I].Radius * 0.6, 1.4, 0.9);
+    end;
+  finally
+    FParamLock.Release;
+  end;
+  { small crater impulse through the regular CPU blast queue - the next
+    tick's drain feeds it back through DamagePlacedPropsInRadius with a
+    small force, so collapsed neighbours can chain but never loop }
+  FGame.TriggerBlast(Trunc(FPlacedProps[I].X), Trunc(FPlacedProps[I].Y), Trunc(FPlacedProps[I].Z), 2, 2);
+end;
+
+procedure TSkiaCatlingCommando3D.PackDeadProps;
+var
+  I, K: Integer;
+begin
+  K := 0;
+  for I := 0 to High(FPlacedProps) do
+    if FPlacedProps[I].Alive then
+    begin
+      if K <> I then
+        FPlacedProps[K] := FPlacedProps[I];
+      Inc(K);
+    end;
+  SetLength(FPlacedProps, K);
+end;
+
+procedure TSkiaCatlingCommando3D.DestroySelectedProps;
+var
+  I: Integer;
+begin
+  for I := High(FPlacedProps) downto 0 do
+    if FPlacedProps[I].Alive and FPlacedProps[I].Selected then
+    begin
+      DestroyPropAt(I);
+      FPlacedProps[I].Alive := False;
+      FPlacedProps[I].Selected := False;
+    end;
+  PackDeadProps;
+end;
+
+procedure TSkiaCatlingCommando3D.UpdatePlacedPropsGround;
+var
+  I: Integer;
+  TY, D: Single;
+begin
+  if not FHeightValid then
+    Exit;
+  for I := 0 to High(FPlacedProps) do
+  begin
+    if not FPlacedProps[I].Alive then
+      Continue;
+    TY := FGame.TerrainY(ClampI(Trunc(FPlacedProps[I].X), 0, FGridX - 1), ClampI(Trunc(FPlacedProps[I].Z), 0, FGridZ - 1));
+    D := TY - FPlacedProps[I].Y;
+    { a column that shifted by more than one voxel (crater, dig, collapse)
+      eases the prop onto the new surface over a few ticks, so nothing
+      ever floats over a hole or sinks into a pile }
+    if Abs(D) > 1.0 then
+      FPlacedProps[I].Y := FPlacedProps[I].Y + D * 0.35;
+  end;
+end;
+
+procedure TSkiaCatlingCommando3D.DamagePlacedPropsInRadius(X, Y, Z, Radius, Damage: Single);
+var
+  I: Integer;
+  D, Reach, Fall: Single;
+begin
+  if Length(FPlacedProps) = 0 then
+    Exit;
+  for I := 0 to High(FPlacedProps) do
+  begin
+    if not FPlacedProps[I].Alive then
+      Continue;
+    { splash reach includes the prop's own bounding radius; the damage
+      falls off linearly from the centre with a small floor so a rim hit
+      still chips the paint }
+    Reach := Max(Radius + FPlacedProps[I].Radius, 0.001);
+    D := Sqrt(Sqr(FPlacedProps[I].X - X) + Sqr(FPlacedProps[I].Y - Y) + Sqr(FPlacedProps[I].Z - Z));
+    if D > Reach then
+      Continue;
+    Fall := 1.0 - D / Reach;
+    FPlacedProps[I].HP := FPlacedProps[I].HP - Damage * Max(Fall, 0.15);
+    if FPlacedProps[I].HP <= 0 then
+    begin
+      DestroyPropAt(I);
+      FPlacedProps[I].Alive := False;
+      FPlacedProps[I].Selected := False;
+    end;
+  end;
+  PackDeadProps;
+end;
 { =============================================================================
   MINIMAP (top right; Build/Mortar only - the Heli mode shows the radar)
 ============================================================================= }
@@ -10165,8 +11559,6 @@ end;
   overlay marker and the minimap dots; with the fog off (or in the calm
   Only Build sandbox) every unit stays visible. }
 function TSkiaCatlingCommando3D.EnemyHiddenByFog(const U: TSbxUnit): Boolean;
-var
-  FW, FD, CX, CZ: Integer;
 begin
   Result := False;
   { Tunnel stealth applies regardless of the fog setting: an enemy no
@@ -10174,12 +11566,23 @@ begin
     hides its markers exactly like a fog-hidden one. }
   if not FGame.IsUnitSpottedBySide(U, 0) then
     Exit(True);
+  Result := EnemyPosHiddenByFog(U.CX, U.CZ);
+end;
+{ Position-based core of the same sight test: the cell under the voxel X /
+  Z position must be actively sighted (visibility value >= 2). The enemy
+  rocket silo filters through this exact rule - with the fog off (or in
+  the calm Only Build sandbox) nothing hides. }
+function TSkiaCatlingCommando3D.EnemyPosHiddenByFog(X, Z: Single): Boolean;
+var
+  FW, FD, CX, CZ: Integer;
+begin
+  Result := False;
   if FGame.OnlyBuild or (not FSettings.EnableFogOfWar) then
     Exit;
   FW := (FGridX + FOG_CELL - 1) div FOG_CELL;
   FD := (FGridZ + FOG_CELL - 1) div FOG_CELL;
-  CX := Trunc(U.CX) div FOG_CELL;
-  CZ := Trunc(U.CZ) div FOG_CELL;
+  CX := Trunc(X) div FOG_CELL;
+  CZ := Trunc(Z) div FOG_CELL;
   if (CX < 0) or (CX >= FW) or (CZ < 0) or (CZ >= FD) then
     Exit(False);
   Result := FFogCells[CX + FW * CZ] < 2;
@@ -10608,6 +12011,12 @@ var
   OX, OY, OZ: Integer;
   EnemyUnder: Boolean;
   CmdBarPick: Integer;
+  { live prop box selection + selection / placement rings: any friendly
+    unit inside the rubber band owns the box, prop state and projected
+    screen radius helpers }
+  AnyUnitSel: Boolean;
+  PropPlacing: Boolean;
+  PAX, PAY, PAZ, Dep, Ppxu, RR, DX, DY, DZ: Single;
 begin
   Paint := TSkPaint.Create(TSkPaintStyle.Fill);
   Paint.AntiAlias := True;
@@ -10836,6 +12245,7 @@ begin
   end;
 
   SelCount := 0;
+  AnyUnitSel := False;
   for I := 0 to FGame.UnitCount - 1 do
   begin
     U := FGame.Units[I];
@@ -10856,7 +12266,11 @@ begin
       HP live on the ground plane / in the sidebar (selected player HP
       shows in the stack of DrawHUD), never as floating 2D overlays. }
     if U.Selected then
+    begin
       Inc(SelCount);
+      if not U.IsEnemy then
+        AnyUnitSel := True;
+    end;
     { BURIED status tag over a stuck tank - the player sees immediately why
       it does not drive and that catlings must dig it out. }
     if (not U.IsEnemy) or (not EnemyHiddenByFog(U)) then
@@ -10866,6 +12280,84 @@ begin
         Paint.Color := $FFE8B050;
         ACanvas.DrawSimpleText('BURIED', Pt.X - 20, Pt.Y + 12, SmallFont2, Paint);
       end;
+    end;
+  end;
+
+  { live prop box select: props only own the rubber band while NO friendly
+    unit is inside it (the two selections stay mutually exclusive); each
+    alive prop projects its mid-height point and takes / loses the flag
+    with the box }
+  if Selecting then
+    for I := 0 to High(FPlacedProps) do
+    begin
+      if not FPlacedProps[I].Alive then
+        Continue;
+      if AnyUnitSel then
+      begin
+        FPlacedProps[I].Selected := False;
+        Continue;
+      end;
+      W3 := VoxelToWorld(Trunc(FPlacedProps[I].X), Trunc(FPlacedProps[I].Y + FPlacedProps[I].Radius * 0.5), Trunc(FPlacedProps[I].Z));
+      Pt := WorldToView(W3);
+      FPlacedProps[I].Selected := (Pt.X >= 0) and (Pt.Y >= 0) and SelRect.Contains(Pt);
+    end;
+
+  { ---- prop markers: ground ring around every selected instance and the
+    placement ghost anchor ring (the same flat ring look the units carry
+    through SRC_RENDER - a screen-space circle sized from the prop's
+    projected bounding radius, plus a short heading tick at the yaw) ---- }
+  FParamLock.Acquire;
+  try
+    PropPlacing := (FPage = 2) and (FSelectedPropPath <> '');
+  finally
+    FParamLock.Release;
+  end;
+  for I := 0 to High(FPlacedProps) do
+  begin
+    if not FPlacedProps[I].Alive then
+      Continue;
+    if not FPlacedProps[I].Selected then
+      Continue;
+    W3 := VoxelToWorld(Trunc(FPlacedProps[I].X), Trunc(FPlacedProps[I].Y), Trunc(FPlacedProps[I].Z));
+    Pt := WorldToView(W3);
+    if (Pt.X < 0) or (Pt.Y < 0) then
+      Continue;
+    { screen radius of the bounding circle: pixels-per-voxel at the prop
+      distance through the last render camera }
+    DX := W3.X - FCamEye.X;
+    DY := W3.Y - FCamEye.Y;
+    DZ := W3.Z - FCamEye.Z;
+    Dep := Max(DX * FCamFwd.X + DY * FCamFwd.Y + DZ * FCamFwd.Z, 0.02);
+    Ppxu := (ViewW * 0.5 * VOXEL_WORLD) / Max(Dep * FCamTanX, 1e-4);
+    RR := Max(8.0, FPlacedProps[I].Radius * Ppxu);
+    Paint.Style := TSkPaintStyle.Stroke;
+    Paint.StrokeWidth := 1.6;
+    Paint.Color := $E040E0FF;
+    ACanvas.DrawCircle(Pt, RR, Paint);
+    { heading tick from the ring centre along the yaw }
+    ACanvas.DrawLine(Pt, PointF(Pt.X + Cos(DegToRad(FPlacedProps[I].Yaw)) * RR, Pt.Y + Sin(DegToRad(FPlacedProps[I].Yaw)) * RR * 0.5), Paint);
+    Paint.Style := TSkPaintStyle.Fill;
+  end;
+  if PropPlacing and ResolvePropAnchor(PAX, PAY, PAZ) then
+  begin
+    { ghost anchor: the cyan ring follows the cursor pick; the heading tick
+      mirrors the live placement yaw }
+    W3 := VoxelToWorld(Trunc(PAX), Trunc(PAY), Trunc(PAZ));
+    Pt := WorldToView(W3);
+    if (Pt.X >= 0) and (Pt.Y >= 0) then
+    begin
+      FParamLock.Acquire;
+      try
+        RR := DegToRad(FPropPlaceYaw);
+      finally
+        FParamLock.Release;
+      end;
+      Paint.Style := TSkPaintStyle.Stroke;
+      Paint.StrokeWidth := 1.8;
+      Paint.Color := $FF40E0FF;
+      ACanvas.DrawCircle(Pt, 14, Paint);
+      ACanvas.DrawLine(Pt, PointF(Pt.X + Cos(RR) * 14, Pt.Y + Sin(RR) * 7), Paint);
+      Paint.Style := TSkPaintStyle.Fill;
     end;
   end;
 
@@ -10975,6 +12467,641 @@ begin
     FParamLock.Release;
   end;
 end;
+{ =============================================================================
+  MAP + PROP PERSISTENCE (zlib + base64 voxels inside one JSON file)
+  The voxel payload rides the map as voxelsZlibB64; props list their model
+  path relative to Models\ with forward slashes so files stay portable
+  across machines. Version 1 files carry props only, version 2 the full
+  map (terrain, silos, dug cells, trees) plus props.
+============================================================================= }
+
+function VoxelsToZlibBase64(const Data; ByteCount: NativeInt): string;
+var
+  Compressed: TMemoryStream;
+  ZStream: TCompressionStream;
+  B64: TBase64Encoding;
+begin
+  Result := '';
+  if ByteCount <= 0 then
+    Exit;
+
+  Compressed := TMemoryStream.Create;
+  try
+    ZStream := TCompressionStream.Create(clFastest, Compressed);
+    try
+      ZStream.WriteBuffer(Data, ByteCount);
+    finally
+      // Free flushes the zlib trailer into Compressed.
+      ZStream.Free;
+    end;
+
+    B64 := TBase64Encoding.Create(0);
+    try
+      Result := B64.EncodeBytesToString(Compressed.Memory, Compressed.Size);
+    finally
+      B64.Free;
+    end;
+  finally
+    Compressed.Free;
+  end;
+end;
+
+function ZlibBase64ToVoxels(const Encoded: string; var Dest;
+  ExpectedBytes: NativeInt; out ErrMsg: string): Boolean;
+var
+  B64: TBase64Encoding;
+  RawBytes: TBytes;
+  Compressed: TMemoryStream;
+  ZStream: TDecompressionStream;
+  Chunk: array[0..65535] of Byte;
+  OutPtr: PByte;
+  TotalRead, Got: NativeInt;
+begin
+  Result := False;
+  ErrMsg := '';
+  if ExpectedBytes <= 0 then
+  begin
+    ErrMsg := 'Invalid expected voxel buffer size.';
+    Exit;
+  end;
+
+  B64 := TBase64Encoding.Create(0);
+  try
+    try
+      RawBytes := B64.DecodeStringToBytes(Encoded);
+    except
+      on E: Exception do
+      begin
+        ErrMsg := 'Base64 decode failed: ' + E.Message;
+        Exit;
+      end;
+    end;
+  finally
+    B64.Free;
+  end;
+
+  if Length(RawBytes) = 0 then
+  begin
+    ErrMsg := 'Empty compressed voxel payload.';
+    Exit;
+  end;
+
+  Compressed := TMemoryStream.Create;
+  try
+    Compressed.WriteBuffer(RawBytes[0], Length(RawBytes));
+    Compressed.Position := 0;
+
+    TotalRead := 0;
+    OutPtr := @Dest;
+    try
+      ZStream := TDecompressionStream.Create(Compressed);
+      try
+        repeat
+          Got := ZStream.Read(Chunk[0], SizeOf(Chunk));
+          if Got > 0 then
+          begin
+            if TotalRead + Got > ExpectedBytes then
+            begin
+              ErrMsg := 'Decompressed voxel data exceeds expected grid size.';
+              Exit;
+            end;
+            Move(Chunk[0], OutPtr[TotalRead], Got);
+            Inc(TotalRead, Got);
+          end;
+        until Got = 0;
+      finally
+        ZStream.Free;
+      end;
+    except
+      on E: Exception do
+      begin
+        ErrMsg := 'Zlib decompress failed: ' + E.Message;
+        Exit;
+      end;
+    end;
+    if TotalRead <> ExpectedBytes then
+    begin
+      ErrMsg := Format('Voxel byte count mismatch (got %d, expected %d).',
+        [TotalRead, ExpectedBytes]);
+      Exit;
+    end;
+    Result := True;
+  finally
+    Compressed.Free;
+  end;
+end;
+
+{ JSON string escape: backslash, double quote and the line breaks - model
+  paths and map names stay valid whatever they contain. }
+function JsonEscape(const S: string): string;
+var
+  I: Integer;
+  SB: TStringBuilder;
+begin
+  SB := TStringBuilder.Create(Length(S) + 8);
+  try
+    for I := 1 to Length(S) do
+      case S[I] of
+        '\':
+          SB.Append('\\');
+        '"':
+          SB.Append('\"');
+        #10:
+          SB.Append('\n');
+        #13:
+          SB.Append('\r');
+      else
+        SB.Append(S[I]);
+      end;
+    Result := SB.ToString;
+  finally
+    SB.Free;
+  end;
+end;
+
+{ Invariant '.' decimal formatting of the exported floats. }
+function InvF(V: Single): string;
+begin
+  Result := FloatToStr(V, GInvFS);
+end;
+
+{ Model path relative to Models\ with forward slashes ('Buildings/house'),
+  or the plain file name when the path does not run through Models\. }
+function PropModelRelPath(const APath: string): string;
+var
+  U: string;
+  P: Integer;
+begin
+  Result := APath;
+  U := AnsiUpperCase(APath);
+  P := Pos('MODELS\', U);
+  if P > 0 then
+    Result := Copy(APath, P + 7, MaxInt);
+  Result := StringReplace(Result, '\', '/', [rfReplaceAll]);
+end;
+
+procedure TSkiaCatlingCommando3D.ReadActiveVoxels(out Raw: TBytes);
+var
+  Bytes: NativeInt;
+  Mapped: Pointer;
+begin
+  SetLength(Raw, 0);
+  Bytes := NativeInt(Int64(FGridX) * FGridY * FGridZ * VOXEL_ELEM_SIZE);
+  if (Bytes <= 0) or (FVoxels[FGridIndex] = 0) then
+    Exit;
+  glBindBuffer(GL_SHADER_STORAGE_BUFFER, FVoxels[FGridIndex]);
+  Mapped := glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, Bytes, GL_MAP_READ_BIT);
+  if Mapped = nil then
+  begin
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    Exit;
+  end;
+  SetLength(Raw, Bytes);
+  System.Move(Mapped^, Raw[0], Bytes);
+  glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+  glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+end;
+
+procedure TSkiaCatlingCommando3D.UploadRestoredVoxels(const Raw: TBytes);
+var
+  Bytes: NativeInt;
+begin
+  Bytes := NativeInt(Int64(FGridX) * FGridY * FGridZ * VOXEL_ELEM_SIZE);
+  if (Bytes <= 0) or (Length(Raw) < Bytes) then
+    Exit;
+  { both ping-pong buffers receive the same payload: the next PLAN /
+    PHYSICS pair reads the current and writes the next, so the restored
+    state survives the tick boundary from either side }
+  glBindBuffer(GL_SHADER_STORAGE_BUFFER, FVoxels[0]);
+  glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, Bytes, @Raw[0]);
+  glBindBuffer(GL_SHADER_STORAGE_BUFFER, FVoxels[1]);
+  glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, Bytes, @Raw[0]);
+  glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+  FGridIndex := 0;
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FVoxels[0]);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, FVoxels[1]);
+  { wake the bricks (the next PLAN / PHYSICS pair rebuilds them around the
+    restored cells), then re-run the heightmap / surface / bed and
+    occupancy passes and queue their readbacks exactly like a tick - the
+    next tick's map step turns the textures into the CPU-side maps }
+  ResetBrickOccupancy;
+  glUseProgram(FHeightProgram);
+  glUniform3i(FLocHeight_Grid, FGridX, FGridY, FGridZ);
+  glBindImageTexture(2, FHeightTex, 0, 0, 0, GL_WRITE_ONLY, GL_R8UI);
+  glBindImageTexture(3, FSurfaceTex, 0, 0, 0, GL_WRITE_ONLY, GL_R8UI);
+  glBindImageTexture(4, FBedTex, 0, 0, 0, GL_WRITE_ONLY, GL_R8UI);
+  glDispatchCompute(FGridX div 8, FGridZ div 8, 1);
+  glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+  glUseProgram(FOccProgram);
+  glUniform3i(FLocOcc_Grid, FGridX, FGridY, FGridZ);
+  glBindImageTexture(1, FOccTex, 0, 1, 0, GL_WRITE_ONLY, GL_R8UI);
+  glDispatchCompute((FGridX div 8 + 3) div 4, (FGridY div 8 + 3) div 4, (FGridZ div 8 + 3) div 4);
+  glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+  glUseProgram(0);
+  glBindTexture(GL_TEXTURE_2D, FHeightTex);
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, FHeightPBOs[FHeightPBOIndex]);
+  glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nil);
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  FHeightPBOIndex := FHeightPBOIndex xor 1;
+  FHeightHasData := True;
+  glBindTexture(GL_TEXTURE_2D, FSurfaceTex);
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, FSurfPBOs[FSurfPBOIndex]);
+  glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nil);
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  FSurfPBOIndex := FSurfPBOIndex xor 1;
+  FSurfHasData := True;
+  glBindTexture(GL_TEXTURE_2D, FBedTex);
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, FBedPBOs[FBedPBOIndex]);
+  glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nil);
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  FBedPBOIndex := FBedPBOIndex xor 1;
+  FBedHasData := True;
+  FHeightValid := False;   // the next tick's readback re-validates it
+  FMinimapImage := nil;
+  FMinimapDirty := True;
+end;
+
+function TSkiaCatlingCommando3D.SaveMapToFile(const APath: string): Boolean;
+var
+  Raw: TBytes;
+  SB: TStringBuilder;
+  I, S, SX, SY, SZ: Integer;
+  B64, MapName: string;
+  D: TSBXDugCell;
+  TR: TSBXTree;
+  First: Boolean;
+begin
+  Result := False;
+  try
+    ReadActiveVoxels(Raw);
+    if Length(Raw) = 0 then
+      Exit;
+    B64 := VoxelsToZlibBase64(Raw[0], Length(Raw));
+    FParamLock.Acquire;
+    try
+      if FMapExportName <> '' then
+        MapName := FMapExportName
+      else
+        MapName := WORLD_CAPTIONS[FGridPreset];
+    finally
+      FParamLock.Release;
+    end;
+    SB := TStringBuilder.Create(Length(B64) + 8192);
+    try
+      SB.Append('{'#10);
+      SB.Append('  "version": 2,'#10);
+      SB.Append('  "mapName": "').Append(JsonEscape(MapName)).Append('",'#10);
+      SB.Append('  "map": {'#10);
+      SB.Append('    "source": "').Append(JsonEscape(FMapSource)).Append('",'#10);
+      if FOpenRARelPath <> '' then
+        SB.Append('    "oraMapPath": "').Append(JsonEscape(FOpenRARelPath)).Append('",'#10);
+      SB.Append('    "biome": ').Append(FMapBiome).Append(','#10);
+      SB.Append('    "gridX": ').Append(FGridX).Append(','#10);
+      SB.Append('    "gridY": ').Append(FGridY).Append(','#10);
+      SB.Append('    "gridZ": ').Append(FGridZ).Append(','#10);
+      { silo anchors of both sides: the ground line + base site restore
+        through SetSideGround / SetSideBasePos so SiloPos resolves to the
+        same anchor columns again }
+      SB.Append('    "silos": [');
+      for S := 0 to 1 do
+        if FGame.SiloPos(S, SX, SY, SZ) then
+        begin
+          if S > 0 then
+            SB.Append(', ');
+          SB.Append('{"x": ').Append(SX).Append(', "y": ').Append(SY).Append(', "z": ').Append(SZ).Append('}');
+        end;
+      SB.Append('],'#10);
+      SB.Append('    "voxelsZlibB64": "').Append(B64).Append('",'#10);
+      { the carved cells of the current tick re-apply as eraser commands
+        on load, exactly like a live dig step }
+      SB.Append('    "dugCells": [');
+      First := True;
+      for I := 0 to FGame.DugCellCount - 1 do
+      begin
+        D := FGame.DugCells[I];
+        if not First then
+          SB.Append(', ');
+        First := False;
+        SB.Append('{"x": ').Append(D.X).Append(', "y": ').Append(D.Y).Append(', "z": ').Append(D.Z).Append('}');
+      end;
+      SB.Append('],'#10);
+      SB.Append('    "trees": [');
+      First := True;
+      for I := 0 to FGame.TreeCount - 1 do
+      begin
+        TR := FGame.Trees[I];
+        if not First then
+          SB.Append(', ');
+        First := False;
+        SB.Append('{"x": ').Append(InvF(TR.X)).Append(', "y": ').Append(InvF(TR.Y)).Append(', "z": ').Append(InvF(TR.Z))
+          .Append(', "crownR": ').Append(InvF(TR.CrownR)).Append(', "trunkH": ').Append(InvF(TR.TrunkH))
+          .Append(', "phase": ').Append(InvF(TR.Phase)).Append(', "palm": ').Append(TR.Palm).Append('}');
+      end;
+      SB.Append(']'#10);
+      SB.Append('  },'#10);
+      SB.Append('  "props": [');
+      First := True;
+      for I := 0 to High(FPlacedProps) do
+        if FPlacedProps[I].Alive then
+        begin
+          if not First then
+            SB.Append(', '#10'    ');
+          First := False;
+          SB.Append('{"model": "').Append(JsonEscape(PropModelRelPath(FPlacedProps[I].ModelPath)))
+            .Append('", "x": ').Append(InvF(FPlacedProps[I].X))
+            .Append(', "y": ').Append(InvF(FPlacedProps[I].Y))
+            .Append(', "z": ').Append(InvF(FPlacedProps[I].Z))
+            .Append(', "yaw": ').Append(InvF(FPlacedProps[I].Yaw))
+            .Append(', "hp": ').Append(InvF(FPlacedProps[I].HP))
+            .Append(', "maxHp": ').Append(InvF(FPlacedProps[I].MaxHP)).Append('}');
+        end;
+      SB.Append(']'#10);
+      SB.Append('}');
+      TFile.WriteAllText(APath, SB.ToString, TEncoding.UTF8);
+    finally
+      SB.Free;
+    end;
+    Result := True;
+  except
+    on E: Exception do
+      SetOpenRAStatus('save failed: ' + E.Message);
+  end;
+end;
+
+procedure TSkiaCatlingCommando3D.LoadMapFromFile(const APath: string);
+var
+  Json, B64: string;
+  JV: TJSONValue;
+  JO, JM, JP: TJSONObject;
+  JA: TJSONArray;
+  Version, I, S, N, Preset, Missing, Loaded, Slot: Integer;
+  GX, GY, GZ, IX, IY, IZ: Integer;
+  X, Y, Z, Yaw, HP, MaxHP, Rad: Double;
+  TX, TY, TZ, TC, TT, TP: Double;
+  Rel, AbsP: string;
+  Raw: TBytes;
+  ExpectedBytes: NativeInt;
+  ErrMsg: string;
+  TR: TSBXTree;
+begin
+  try
+    Json := TFile.ReadAllText(APath, TEncoding.UTF8);
+  except
+    on E: Exception do
+    begin
+      SetOpenRAStatus('load failed: ' + E.Message);
+      Exit;
+    end;
+  end;
+  JV := TJSONObject.ParseJSONValue(Json);
+  if JV = nil then
+  begin
+    SetOpenRAStatus('load failed: invalid JSON');
+    Exit;
+  end;
+  try
+    if not (JV is TJSONObject) then
+    begin
+      SetOpenRAStatus('load failed: not a map object');
+      Exit;
+    end;
+    JO := TJSONObject(JV);
+    Version := 0;
+    JO.TryGetValue<Integer>('version', Version);
+    if (Version <> 1) and (Version <> 2) then
+    begin
+      SetOpenRAStatus('load failed: unsupported version ' + IntToStr(Version));
+      Exit;
+    end;
+
+    if Version = 2 then
+    begin
+      if not JO.TryGetValue<TJSONObject>('map', JM) then
+      begin
+        SetOpenRAStatus('load failed: map section missing');
+        Exit;
+      end;
+      GX := 0;
+      GY := 0;
+      GZ := 0;
+      JM.TryGetValue<Integer>('gridX', GX);
+      JM.TryGetValue<Integer>('gridY', GY);
+      JM.TryGetValue<Integer>('gridZ', GZ);
+      if (GX <= 0) or (GY <= 0) or (GZ <= 0) then
+      begin
+        SetOpenRAStatus('load failed: invalid grid size');
+        Exit;
+      end;
+      { the live grid always matches one of the world presets - the saved
+        dimensions must resolve to the same preset or the file is foreign }
+      Preset := -1;
+      for I := 0 to WORLD_PRESET_COUNT - 1 do
+        if (WORLD_PRESETS[I][0] = GX) and (WORLD_PRESETS[I][1] = GY) and (WORLD_PRESETS[I][2] = GZ) then
+        begin
+          Preset := I;
+          Break;
+        end;
+      if Preset < 0 then
+      begin
+        SetOpenRAStatus('load failed: grid does not match a world preset');
+        Exit;
+      end;
+      { decode BEFORE touching the live world so a broken payload leaves
+        the running battle untouched }
+      ExpectedBytes := NativeInt(Int64(GX) * GY * GZ * VOXEL_ELEM_SIZE);
+      SetLength(Raw, ExpectedBytes);
+      B64 := '';
+      if (not JM.TryGetValue<string>('voxelsZlibB64', B64)) or (B64 = '') then
+      begin
+        SetOpenRAStatus('load failed: voxel payload missing');
+        Exit;
+      end;
+      if not ZlibBase64ToVoxels(B64, Raw[0], ExpectedBytes, ErrMsg) then
+      begin
+        SetOpenRAStatus('load failed: ' + ErrMsg);
+        Exit;
+      end;
+      { resize when the preset differs; the queued arena rebuild is
+        dropped right after so the restored voxels survive }
+      if Preset <> FGridPreset then
+        ApplyWorldSize(Preset);
+      FParamLock.Acquire;
+      try
+        FPendingClear := False;
+        FPendingPreset := 0;
+        FOpenRABuildQueued := False;
+      finally
+        FParamLock.Release;
+      end;
+      FGame.SetWorld(GX, GY, GZ);
+      { silo anchors: the saved ground line + base site restore the same
+        anchor columns (SiloPos derives from them) }
+      if JM.TryGetValue<TJSONArray>('silos', JA) then
+        for S := 0 to Min(1, JA.Count - 1) do
+          if JA.Items[S] is TJSONObject then
+          begin
+            JP := TJSONObject(JA.Items[S]);
+            IX := 0;
+            IY := 0;
+            IZ := 0;
+            JP.TryGetValue<Integer>('x', IX);
+            JP.TryGetValue<Integer>('y', IY);
+            JP.TryGetValue<Integer>('z', IZ);
+            if (IX > 0) and (IZ > 0) and (IY >= 1) then
+            begin
+              FGame.SetSideGround(S, IY);
+              FGame.SetSideBasePos(S, IX, IZ);
+            end;
+          end;
+      { biome + dug cells + tree anchors }
+      I := FMapBiome;
+      JM.TryGetValue<Integer>('biome', I);
+      FMapBiome := I;
+      FGame.ClearDugCells;
+      if JM.TryGetValue<TJSONArray>('dugCells', JA) then
+        for I := 0 to JA.Count - 1 do
+          if JA.Items[I] is TJSONObject then
+          begin
+            JP := TJSONObject(JA.Items[I]);
+            IX := 0;
+            IY := 0;
+            IZ := 0;
+            JP.TryGetValue<Integer>('x', IX);
+            JP.TryGetValue<Integer>('y', IY);
+            JP.TryGetValue<Integer>('z', IZ);
+            FGame.AddDugCell(IX, IY, IZ);
+          end;
+      FGame.ClearTrees;
+      if JM.TryGetValue<TJSONArray>('trees', JA) then
+        for I := 0 to JA.Count - 1 do
+          if JA.Items[I] is TJSONObject then
+          begin
+            JP := TJSONObject(JA.Items[I]);
+            TX := 0;
+            TY := 0;
+            TZ := 0;
+            TC := 1.6;
+            TT := 2;
+            TP := 0;
+            JP.TryGetValue<Double>('x', TX);
+            JP.TryGetValue<Double>('y', TY);
+            JP.TryGetValue<Double>('z', TZ);
+            JP.TryGetValue<Double>('crownR', TC);
+            JP.TryGetValue<Double>('trunkH', TT);
+            JP.TryGetValue<Double>('phase', TP);
+            TR.X := TX;
+            TR.Y := TY;
+            TR.Z := TZ;
+            TR.CrownR := TC;
+            TR.TrunkH := TT;
+            TR.Phase := TP;
+            TR.Palm := False;
+            JP.TryGetValue<Boolean>('palm', TR.Palm);
+            FGame.AddTree(TR);
+          end;
+      UploadRestoredVoxels(Raw);
+      { the restored terrain is its own provenance from here on }
+      FParamLock.Acquire;
+      try
+        FMapSource := 'custom';
+        FMapExportName := ChangeFileExt(ExtractFileName(APath), '');
+      finally
+        FParamLock.Release;
+      end;
+    end;
+
+    { props (both versions): a load replaces the placed set; missing model
+      files skip with a status count instead of raising }
+    FGame.ClearSelection;
+    SetLength(FPlacedProps, 0);
+    Loaded := 0;
+    Missing := 0;
+    if JO.TryGetValue<TJSONArray>('props', JA) then
+      for I := 0 to JA.Count - 1 do
+        if JA.Items[I] is TJSONObject then
+        begin
+          JP := TJSONObject(JA.Items[I]);
+          Rel := '';
+          X := 0;
+          Y := 0;
+          Z := 0;
+          Yaw := 0;
+          HP := 0;
+          MaxHP := 0;
+          JP.TryGetValue<string>('model', Rel);
+          JP.TryGetValue<Double>('x', X);
+          JP.TryGetValue<Double>('y', Y);
+          JP.TryGetValue<Double>('z', Z);
+          JP.TryGetValue<Double>('yaw', Yaw);
+          JP.TryGetValue<Double>('hp', HP);
+          JP.TryGetValue<Double>('maxHp', MaxHP);
+          AbsP := ExtractFilePath(ParamStr(0)) + 'Models\' + StringReplace(Rel, '/', '\', [rfReplaceAll]);
+          Slot := PropCloudSlotFor(AbsP);
+          if Slot < 0 then
+          begin
+            Inc(Missing);
+            Continue;
+          end;
+          if Length(FPlacedProps) >= MAX_PLACED_PROPS then
+            Break;
+          FParamLock.Acquire;
+          try
+            Rad := FPropCloudRadius[Slot];
+          finally
+            FParamLock.Release;
+          end;
+          N := Length(FPlacedProps);
+          SetLength(FPlacedProps, N + 1);
+          FPlacedProps[N].ID := FNextPropID;
+          Inc(FNextPropID);
+          FPlacedProps[N].ModelPath := AbsP;
+          FPlacedProps[N].LabelName := ChangeFileExt(ExtractFileName(Rel), '');
+          FPlacedProps[N].X := X;
+          FPlacedProps[N].Z := Z;
+          { version 1 rides on the CURRENT terrain, so its props re-seat
+            onto the live surface; version 2 keeps the saved height (the
+            restored terrain matches it by construction, the per-tick
+            re-seat eases any drift) }
+          if (Version = 1) and FHeightValid then
+            FPlacedProps[N].Y := FGame.TerrainY(ClampI(Trunc(X), 0, FGridX - 1), ClampI(Trunc(Z), 0, FGridZ - 1))
+          else
+            FPlacedProps[N].Y := Y;
+          FPlacedProps[N].Yaw := Yaw;
+          while FPlacedProps[N].Yaw >= 360.0 do
+            FPlacedProps[N].Yaw := FPlacedProps[N].Yaw - 360.0;
+          while FPlacedProps[N].Yaw < 0.0 do
+            FPlacedProps[N].Yaw := FPlacedProps[N].Yaw + 360.0;
+          FPlacedProps[N].Radius := Rad;
+          if MaxHP > 0 then
+            FPlacedProps[N].MaxHP := MaxHP
+          else
+            FPlacedProps[N].MaxHP := 80.0 + Rad * 24.0;
+          if (HP > 0) and (HP <= FPlacedProps[N].MaxHP) then
+            FPlacedProps[N].HP := HP
+          else
+            FPlacedProps[N].HP := FPlacedProps[N].MaxHP;
+          FPlacedProps[N].Selected := False;
+          FPlacedProps[N].Alive := True;
+          Inc(Loaded);
+        end;
+    if Missing > 0 then
+      SetOpenRAStatus(format('loaded: %d props (%d model files missing)', [Loaded, Missing]))
+    else
+      SetOpenRAStatus(format('loaded: %d props', [Loaded]));
+  finally
+    JV.Free;
+  end;
+end;
+
+
+
+initialization
+  GInvFS := TFormatSettings.Create;
+  GInvFS.DecimalSeparator := '.';
+  GInvFS.ThousandSeparator := #0;
 
 end.
 

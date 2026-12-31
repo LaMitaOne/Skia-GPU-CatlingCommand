@@ -1,5 +1,5 @@
 {*******************************************************************************
-  uSkiaCatlingCommand3DShaders v0.71 (GLSL 4.30 compute shader sources)
+  uSkiaCatlingCommand3DShaders v0.72 (GLSL 4.30 compute shader sources)
 ********************************************************************************
   Pure GLSL source provider for TSkiaCatlingCommando3D
   (uSkiaCatlingCommando3D.pas). Every shader is returned by a function
@@ -26,7 +26,8 @@
     - No variable is named "packed" (reserved layout-qualifier keyword).
     - No dynamic vector/matrix component indexing.
   Author:  Lara Miriam Tamy Reschke
-  License: MIT
+  License: Apache 2.0
+  SPDX-License-Identifier: Apache-2.0
 *******************************************************************************}
 
 unit uSkiaCatlingCommand3DShaders;
@@ -1998,12 +1999,11 @@ begin
   Result := Result + '}'#10;
   Result := Result + ''#10;
   Result := Result + '// ------------------ evalHeliSDF ------------------------------------------'#10;
-  Result := Result + '// Helicopter: fuselage, glassed canopy, tail boom with fin, main and'#10;
-  Result := Result + '// tail rotor as spinning flat blades. Nose pitch leans into the flight.'#10;
-  Result := Result + '// dmgF (1 - hpFrac) drives the diegetic health signals: the rotor'#10;
-  Result := Result + '// blades carry the full green -> amber -> red health curve (the'#10;
-  Result := Result + '// SM_ROTOR shading of the caller applies it), while a spine strip'#10;
-  Result := Result + '// between canopy and rotor mast mirrors the tank rear deck bar.'#10;
+  Result := Result + '// Helicopter: fuselage, glassed canopy, tail boom, main and tail'#10;
+  Result := Result + '// rotor as spinning flat blades. Nose pitch leans into the flight.'#10;
+  Result := Result + '// Hull health reads from the rotor blades alone: the SM_ROTOR'#10;
+  Result := Result + '// shading of the caller paints them along the full green -> amber'#10;
+  Result := Result + '// -> red curve of (1 - dmgF).'#10;
   Result := Result + 'vec2 evalHeliSDF(vec3 p, float heading, float pitch, vec3 teamCol,'#10;
   Result := Result + '                float dmgF) {'#10;
   Result := Result + '  // The same heading basis as catling / tank: the nose (+X local)'#10;
@@ -2020,9 +2020,8 @@ begin
   Result := Result + '  // canopy: glass bubble at the nose (specular material)'#10;
   Result := Result + '  float dc = sdSphere(q - vec3(0.50, 0.06, 0.0), 0.24);'#10;
   Result := Result + '  if (dc < d) { d = dc; mat = SM_HELIGLASS; }'#10;
-  Result := Result + '  // tail boom + fin'#10;
+  Result := Result + '  // tail boom'#10;
   Result := Result + '  float db = sdCapsule(q, vec3(-0.30, 0.02, 0.0), vec3(-1.05, 0.10, 0.0), 0.09);'#10;
-  Result := Result + '  db = min(db, sdRoundBox(q - vec3(-1.00, 0.26, 0.0), vec3(0.04, 0.16, 0.12), 0.02));'#10;
   Result := Result + '  if (db < d) { d = db; mat = SM_HELIBODY; }'#10;
   Result := Result + '  // main rotor: the mast keeps plain fuselage metal, a slim two-'#10;
   Result := Result + '  // blade bar spinning around the hub overrides it afterwards -'#10;
@@ -2030,18 +2029,17 @@ begin
   Result := Result + '  // The spin rate is irrational-relative to the frame cadence so'#10;
   Result := Result + '  // the blades never strobe into a slow-motion alias.'#10;
   Result := Result + '  vec3 rp = q - vec3(0.08, 0.42, 0.0);'#10;
-  Result := Result + '  float dmast = sdCapsule(rp, vec3(0.0, -0.10, 0.0), vec3(0.0, 0.14, 0.0), 0.05);'#10;
+  Result := Result + '  float dmast = sdCapsule(rp, vec3(0.0, -0.10, 0.0), vec3(0.0, 0.04, 0.0), 0.05);'#10;
   Result := Result + '  if (dmast < d) { d = dmast; mat = SM_HELIBODY; }'#10;
   Result := Result + '  vec3 rrot = rotY(rp, -uTime * 17.3);'#10;
   Result := Result + '  float drot = sdRoundBox(rrot, vec3(0.86, 0.022, 0.048), 0.006);'#10;
   Result := Result + '  if (drot < d) { d = drot; mat = SM_ROTOR; }'#10;
-  Result := Result + '  // TAIL ROTOR: the hub sits slightly to the side of the vertical tail'#10;
-  Result := Result + '  // fin (z = +0.12, behind the tail tip x and the fin centre height,'#10;
-  Result := Result + '  // clear of the main rotor sweep) - never centred on the rear end'#10;
-  Result := Result + '  // cap. A slim two-blade bar spins in the vertical XY plane around'#10;
-  Result := Result + '  // the lateral Z axis, carrying the same SM_ROTOR hpFrac colour'#10;
-  Result := Result + '  // curve as the main rotor blades.'#10;
-  Result := Result + '  vec3 trp = q - vec3(-1.12, 0.26, 0.12);'#10;
+  Result := Result + '  // TAIL ROTOR: the hub sits at the rear end of the tail boom, offset'#10;
+  Result := Result + '  // to the side (z = +0.11) so it clears the boom capsule radius of'#10;
+  Result := Result + '  // 0.09 instead of embedding inside it. A slim two-blade bar spins'#10;
+  Result := Result + '  // in the vertical XY plane around the lateral Z axis, carrying the'#10;
+  Result := Result + '  // same SM_ROTOR hpFrac colour curve as the main rotor blades.'#10;
+  Result := Result + '  vec3 trp = q - vec3(-1.05, 0.10, 0.11);'#10;
   Result := Result + '  vec3 trot = rotZ(trp, -uTime * 27.7);'#10;
   Result := Result + '  float dtro = sdRoundBox(trot, vec3(0.21, 0.022, 0.018), 0.005);'#10;
   Result := Result + '  if (dtro < d) { d = dtro; mat = SM_ROTOR; }'#10;
@@ -2049,21 +2047,6 @@ begin
   Result := Result + '  float dsk = sdCapsule(q, vec3(0.25, -0.34, 0.22), vec3(-0.25, -0.34, 0.22), 0.04);'#10;
   Result := Result + '  dsk = min(dsk, sdCapsule(q, vec3(0.25, -0.34, -0.22), vec3(-0.25, -0.34, -0.22), 0.04));'#10;
   Result := Result + '  if (dsk < d) { d = dsk; mat = SM_HELIBODY; }'#10;
-  Result := Result + '  // DIEGETIC HP STRIP on the upper tail-boom / fuselage spine: the'#10;
-  Result := Result + '  // same SM_TANKBAR signal as the tank rear deck, driven by the'#10;
-  Result := Result + '  // health fraction (1.0 - dmgF). A thin glowing strip stands proud'#10;
-  Result := Result + '  // of the spine between the canopy rear and the rotor mast - the'#10;
-  Result := Result + '  // lit fraction (< hpFrac) glows green -> amber -> red, the'#10;
-  Result := Result + '  // depleted fraction keeps the near-black SM_TANKBAR_OFF casing,'#10;
-  Result := Result + '  // so the helicopter health reads directly in the 3D view.'#10;
-  Result := Result + '  float hpf = 1.0 - dmgF;'#10;
-  Result := Result + '  vec3 qb = q - vec3(0.05, 0.28, 0.0);'#10;
-  Result := Result + '  float dbarS = sdRoundBox(qb, vec3(0.28, 0.022, 0.055), 0.010);'#10;
-  Result := Result + '  if (dbarS < d) {'#10;
-  Result := Result + '    d = dbarS;'#10;
-  Result := Result + '    float litK = clamp((q.x + 0.33) / 0.66, 0.0, 1.0);'#10;
-  Result := Result + '    mat = (litK < hpf) ? SM_TANKBAR : SM_TANKBAR_OFF;'#10;
-  Result := Result + '  }'#10;
   Result := Result + '  return vec2(d, mat);'#10;
   Result := Result + '}'#10;
   Result := Result + ''#10;
@@ -2832,7 +2815,10 @@ begin
   Result := Result + '        vec3 hq = vec3(dot(ps, heliFwd), ps.y, dot(ps, heliRight));'#10;
   Result := Result + '        hq = rotZ(hq, -ustate);'#10;
   Result := Result + '        float edge = 0.0;'#10;
-  Result := Result + '        if (hq.x > -0.88) {'#10;
+  Result := Result + '        // the two rotor discs are disjoint along the heli X axis: the'#10;
+  Result := Result + '        // main disc reaches x = -0.786, the tail disc x = -0.835, so'#10;
+  Result := Result + '        // the frame split threshold sits inside that gap'#10;
+  Result := Result + '        if (hq.x > -0.81) {'#10;
   Result := Result + '          // main rotor blade frame: span along X, chord along Z'#10;
   Result := Result + '          vec3 hrp = hq - vec3(0.08, 0.42, 0.0);'#10;
   Result := Result + '          vec3 hrrot = rotY(hrp, -uTime * 17.3);'#10;
@@ -2842,7 +2828,7 @@ begin
 
   Result := Result + '        } else {'#10;
   Result := Result + '          // tail rotor blade frame: span along X, chord along Y'#10;
-  Result := Result + '          vec3 htrp = hq - vec3(-1.12, 0.26, 0.12);'#10;
+  Result := Result + '          vec3 htrp = hq - vec3(-1.05, 0.10, 0.11);'#10;
   Result := Result + '          vec3 htrot = rotZ(htrp, -uTime * 27.7);'#10;
   Result := Result + '          float chord = smoothstep(0.014, 0.024, abs(htrot.y));'#10;
   Result := Result + '          float tip = smoothstep(0.18, 0.21, abs(htrot.x));'#10;
@@ -3968,6 +3954,10 @@ begin
   Result := Result + '  bool isSel = mod(floor(uflags * 0.25), 2.0) >= 1.0;'#10;
   Result := Result + '  bool isZoom = mod(floor(uflags * 0.125), 2.0) >= 1.0;'#10;
   Result := Result + '  bool isMoving = mod(floor(uflags * 0.0625), 2.0) >= 1.0;'#10;
+  Result := Result + '  // bit5: a placed / ghost prop record of the Build tab. Prop clouds'#10;
+  Result := Result + '  // keep their loaded colours and skip every catling grooming block'#10;
+  Result := Result + '  // (coat, eyes, tail wag, gait) so buildings render as authored.'#10;
+  Result := Result + '  bool isProp = mod(floor(uflags * 0.03125), 2.0) >= 1.0;'#10;
   Result := Result + '  // tunnel stealth: hidden enemy models never render (player records'#10;
   Result := Result + '  // never carry the flag)'#10;
   Result := Result + '  if (isHidden) return;'#10;
@@ -3994,7 +3984,7 @@ begin
   Result := Result + '    rgb = vec3(mp[int(pb + 3.0)], mp[int(pb + 4.0)], mp[int(pb + 5.0)]);'#10;
   Result := Result + '    // TAIL WAG: rear samples swing sideways, faster while zooming'#10;
   Result := Result + '    float tw = 0.0;'#10;
-  Result := Result + '    if (lp.x < -0.32 * maxLL) {'#10;
+  Result := Result + '    if (!isProp && lp.x < -0.32 * maxLL) {'#10;
   Result := Result + '      tw = clamp((-0.32 * maxLL - lp.x) / max(0.15 * maxLL, 0.05), 0.0, 1.0);'#10;
   Result := Result + '      float tailFreq = isZoom ? 9.0 : 3.5;'#10;
   Result := Result + '      lp.z += sin(uTime * tailFreq + seed) * tw * tw * (0.14 * maxLL);'#10;
@@ -4010,8 +4000,8 @@ begin
   Result := Result + '    }'#10;
   Result := Result + '    // PER-UNIT COAT: friendly Catlings wear one of four natural coats'#10;
   Result := Result + '    // picked from their serial, shaded vertically; Ratlings keep the'#10;
-  Result := Result + '    // loaded slate colour'#10;
-  Result := Result + '    if (!isEnemy) {'#10;
+  Result := Result + '    // loaded slate colour; prop clouds keep their loaded colours'#10;
+  Result := Result + '    if (!isEnemy && !isProp) {'#10;
   Result := Result + '      int coat = int(mod(seed, 4.0));'#10;
   Result := Result + '      vec3 base = (coat == 0) ? vec3(0.84, 0.40, 0.14)'#10;
   Result := Result + '                 : (coat == 1) ? vec3(0.52, 0.34, 0.20)'#10;
@@ -4028,8 +4018,8 @@ begin
   Result := Result + '    }'#10;
   Result := Result + '    // EYES: forward head samples near the sockets glow amber-green with'#10;
   Result := Result + '    // a tiny dark pupil centre - readable from front and oblique angles'#10;
-  Result := Result + '    // for Catlings and Ratlings alike'#10;
-  Result := Result + '    if (lp.x > 0.41 * maxLL'#10;
+  Result := Result + '    // for Catlings and Ratlings alike; props never grow eyes'#10;
+  Result := Result + '    if (!isProp && lp.x > 0.41 * maxLL'#10;
   Result := Result + '        && lp.y > 0.75 * maxLY && lp.y < 0.81 * maxLY'#10;
   Result := Result + '        && abs(abs(lp.z) - 0.10 * maxLL) < 0.028 * maxLL) {'#10;
 
