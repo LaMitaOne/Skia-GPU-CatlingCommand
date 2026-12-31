@@ -47,6 +47,13 @@ v0.4: https://youtu.be/YC0kA5TJYKI
 
 ### Digging, Rocket Silos & Mortars
 * **Dig & 3x3 sloped tunnels**: Short-click or dig close to a buried tank to send Catlings to excavate a rounded bowl pit, free trapped vehicles, and tow them onto open dry ground; click and drag to carve a clean `3x3` sloped bore (`TargetDepth = 5.0` voxels with smooth entry/exit ramps) so Catlings and Tanks travel along the tunnel floor beneath intact overhead roofs.
+   
+<img height="150" alt="Hidden Catling attack tunnel interior" src="https://github.com/user-attachments/assets/2a9fd89c-87c5-478e-b029-04b08ce8c89e" />
+<br>
+<em>Rare picture of a hidden Catling attack tunnel (most who saw it never came back).</em>  
+   
+   
+
 * **Destructible rocket silos**: Each base has a rocket silo anchor on the ground rendered cleanly from oblique to overhead views. While your silo stands, **Mortar** launches sky-clamped parabolic arcs of **Blast**, **Sand**, **Water**, **Oil**, **Lava**, or **Nitro** with volumetric fire-and-smoke trails across the map at your crosshair (damaging and destroying units as well as placed Build-tab props within the blast radius); lose the silo and mortar fire locks (`SILO LOST`) until reset.
 
 
