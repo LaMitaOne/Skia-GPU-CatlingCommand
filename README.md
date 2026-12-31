@@ -85,7 +85,7 @@ Open the included project files in Delphi (Win64, FMX with Skia4Delphi) or launc
 
 ## License
 
-MIT
+Apache 2.0
 
 
 **latest Updates:**  
