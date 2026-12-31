@@ -95,6 +95,7 @@ type
     LoadMorphTargets: Boolean;       // parse glTF blend shapes
     LoadVertexFrames: Boolean;      // parse glTF morph-weight animations
     VoxelDedup: Boolean;              // cap particles per 64^3 voxel so dense interior geometry cannot burn out
+    SurfaceSamples: Integer;         // 0 = vertices only; >0 = fill triangles up to target count
     class function Default: TMeshLoadOptions; static;
   end;
 
@@ -168,6 +169,7 @@ begin
   Result.LoadMorphTargets := True;
   Result.LoadVertexFrames := True;
   Result.VoxelDedup := False;
+  Result.SurfaceSamples := 0;
 end;
 
 { JSON helpers - keep glTF parsing tolerant of missing / mistyped fields. }
@@ -1169,6 +1171,41 @@ var
     end;
   end;
 
+  function ReadPrimBaseColor(APrim: TJSONObject): Cardinal;
+  var
+    LMatIdx: Integer;
+    LMats, LFactor: TJSONArray;
+    LMat, LPbr: TJSONObject;
+    CR, CG, CB, CA: Byte;
+  begin
+    Result := $FFFFFFFF;
+    LMatIdx := JInt(APrim, 'material', -1);
+    LMats := JArr(Root.FindValue('materials'));
+    if (LMatIdx < 0) or (LMats = nil) or (LMatIdx >= LMats.Count) then
+      Exit;
+    LMat := JObj(LMats.Items[LMatIdx]);
+    if LMat = nil then
+      Exit;
+    LPbr := JObj(LMat.FindValue('pbrMetallicRoughness'));
+    if LPbr = nil then
+      Exit;
+    LFactor := JArr(LPbr.FindValue('baseColorFactor'));
+    if (LFactor = nil) or (LFactor.Count < 3) then
+      Exit;
+    if not ((LFactor.Items[0] is TJSONNumber) and (LFactor.Items[1] is TJSONNumber) and (LFactor.Items[2] is TJSONNumber)) then
+      Exit;
+    CR := Round(EnsureRange((LFactor.Items[0] as TJSONNumber).AsDouble, 0.0, 1.0) * 255.0);
+    CG := Round(EnsureRange((LFactor.Items[1] as TJSONNumber).AsDouble, 0.0, 1.0) * 255.0);
+    CB := Round(EnsureRange((LFactor.Items[2] as TJSONNumber).AsDouble, 0.0, 1.0) * 255.0);
+    if (LFactor.Count >= 4) and (LFactor.Items[3] is TJSONNumber) then
+      CA := Round(EnsureRange((LFactor.Items[3] as TJSONNumber).AsDouble, 0.0, 1.0) * 255.0)
+    else
+      CA := 255;
+    Result := (Cardinal(CA) shl 24) or (Cardinal(CR) shl 16) or (Cardinal(CG) shl 8) or Cardinal(CB);
+  end;
+
+
+
   { Emit one mesh's primitives into the point cloud, transforming every
     POSITION by the accumulated world matrix and every NORMAL by its 3x3
     rotation part. Morph deltas are transformed by the linear part so they
@@ -1184,10 +1221,15 @@ var
     LTargets: TJSONArray;
     LPos, LNorm: TArray<TPoint3D>;
     LIdxList: TArray<Integer>;
+    LAreas: TArray<Single>;
     LRec: TPrimRecord;
     LPt: TMeshParticlePoint;
-    LBase: Integer;
+    LBase, LTriCnt, LTI, LSI, LI0, LI1, LI2, LExtra: Integer;
+    LTotalArea, LArea, LU, LV, LW: Single;
+    LHash: Cardinal;
+    LPosSample, LNormSample: TPoint3D;
     LMeshName: string;
+   LBaseCol: Cardinal;
   begin
     if (AMeshIdx < 0) or (MeshesArr = nil) or (AMeshIdx >= MeshesArr.Count) then
       Exit;
@@ -1243,6 +1285,7 @@ var
       end;
 
       LBase := Points.Count;
+      LBaseCol := ReadPrimBaseColor(LPrim);
       LRec.BaseStart := LBase;
       LRec.Count := Length(LPos);
       LRec.TargetDeltas := nil;
@@ -1259,6 +1302,72 @@ var
         LPt.GroupTag := Cardinal(AMeshIdx);
         LPt.BodyPart := bpUnknown;
         Points.Add(LPt);
+      end;
+
+      if AOptions.SurfaceSamples > 0 then
+      begin
+        LIdxAcc := JInt(LPrim, 'indices', -1);
+        if ReadIndices(LIdxAcc, LIdxList) and (Length(LIdxList) >= 3) then
+        begin
+          LTriCnt := Length(LIdxList) div 3;
+          SetLength(LAreas, LTriCnt);
+          LTotalArea := 0.0;
+          for LTI := 0 to LTriCnt - 1 do
+          begin
+            LI0 := LIdxList[LTI * 3];
+            LI1 := LIdxList[LTI * 3 + 1];
+            LI2 := LIdxList[LTI * 3 + 2];
+            if (LI0 < 0) or (LI0 > High(LPos)) or (LI1 < 0) or (LI1 > High(LPos)) or (LI2 < 0) or (LI2 > High(LPos)) then
+            begin
+              LAreas[LTI] := 0.0;
+              Continue;
+            end;
+            LArea := Vec3Len((LPos[LI1] - LPos[LI0]).CrossProduct(LPos[LI2] - LPos[LI0])) * 0.5;
+            LAreas[LTI] := LArea;
+            LTotalArea := LTotalArea + LArea;
+          end;
+          if LTotalArea > 1e-6 then
+          begin
+            { Deterministic LCG keeps triangle fill stable across reloads. }
+            LHash := $9E3779B9;
+            for LTI := 0 to LTriCnt - 1 do
+            begin
+              if LAreas[LTI] <= 1e-7 then
+                Continue;
+              LExtra := Round(AOptions.SurfaceSamples * (LAreas[LTI] / LTotalArea));
+              LI0 := LIdxList[LTI * 3];
+              LI1 := LIdxList[LTI * 3 + 1];
+              LI2 := LIdxList[LTI * 3 + 2];
+              for LSI := 1 to LExtra do
+              begin
+                LHash := Cardinal((UInt64(LHash) * 1664525 + 1013904223) and $FFFFFFFF);
+                 LU := (LHash shr 8) / 16777216.0;
+                  LHash := Cardinal((UInt64(LHash) * 1664525 + 1013904223) and $FFFFFFFF);
+                  LV := (LHash shr 8) / 16777216.0;
+                if LU + LV > 1.0 then
+                begin
+                  LU := 1.0 - LU;
+                  LV := 1.0 - LV;
+                end;
+                LW := 1.0 - LU - LV;
+                LPosSample := TPoint3D.Create(
+                  LPos[LI0].X * LW + LPos[LI1].X * LU + LPos[LI2].X * LV,
+                  LPos[LI0].Y * LW + LPos[LI1].Y * LU + LPos[LI2].Y * LV,
+                  LPos[LI0].Z * LW + LPos[LI1].Z * LU + LPos[LI2].Z * LV);
+                LNormSample := TPoint3D.Create(
+                  LNorm[LI0].X * LW + LNorm[LI1].X * LU + LNorm[LI2].X * LV,
+                  LNorm[LI0].Y * LW + LNorm[LI1].Y * LU + LNorm[LI2].Y * LV,
+                  LNorm[LI0].Z * LW + LNorm[LI1].Z * LU + LNorm[LI2].Z * LV);
+                LPt.Position := TransformPoint(AWorld, LPosSample);
+                LPt.Normal := TransformNormal(AWorld, LNormSample);
+                LPt.Color := $FFFFFFFF;
+                LPt.GroupTag := Cardinal(AMeshIdx);
+                LPt.BodyPart := bpUnknown;
+                Points.Add(LPt);
+              end;
+            end;
+          end;
+        end;
       end;
 
       if AOptions.LoadMorphTargets then
@@ -1293,6 +1402,7 @@ var
       PrimRecords.Add(LRec);
     end;
   end;
+
 
   { Recursively traverse a node: build the local matrix from "matrix" or TRS,
     accumulate parent * local into the world matrix, emit any referenced mesh,

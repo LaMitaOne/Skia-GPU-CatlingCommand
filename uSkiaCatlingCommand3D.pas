@@ -5817,7 +5817,7 @@ var
   Dlg: TOpenDialog;
   { Save dialog of the map + prop export (separate FMX dialog class). }
   SaveDlg: TSaveDialog;
-  OpenRAPath: string;
+  PickedPath: string;
   { Host form of the fullscreen toggle (main thread parent chain walk). }
   Frm: TForm;
 begin
@@ -5982,23 +5982,20 @@ begin
       and (FPropScroll + (ID - BTN_PROP_FIRST) < Length(FPropPath))
       and (not FPropIsHeader[FPropScroll + (ID - BTN_PROP_FIRST)]) then
     begin
-      { picking a DIFFERENT model restarts the placement yaw; re-picking
-        the same entry keeps it, so consecutive placements stay rotated }
-      if not SameText(FPropPath[FPropScroll + (ID - BTN_PROP_FIRST)], FSelectedPropPath) then
+      PickedPath := FPropPath[FPropScroll + (ID - BTN_PROP_FIRST)];
+      if not SameText(PickedPath, FSelectedPropPath) then
         FPropPlaceYaw := 0;
-      FSelectedPropPath := FPropPath[FPropScroll + (ID - BTN_PROP_FIRST)];
+      { Load into the shared slot cache before publishing FSelectedPropPath so
+        the worker thread never sees a path whose slot is still empty. }
+      PropCloudSlotFor(PickedPath);
       FSelectedPropLabel := FPropLabel[FPropScroll + (ID - BTN_PROP_FIRST)];
-      FSelectedPropPts := TYutaniMeshLoader.LoadFromFile(FSelectedPropPath, TMeshLoadOptions.Default).Points;
-      { register the cloud in the shared cache so the worker-side ghost
-        preview and the placements share one loaded point set }
-      PropCloudSlotFor(FSelectedPropPath);
-      { a prop pick owns the field clicks - an armed unit pick mode ends }
+      FSelectedPropPath := PickedPath;
       FCmdBarPick := 0;
-      SetOpenRAStatus('prop: ' + FSelectedPropLabel
-        + format(' (%d pts)', [Length(FSelectedPropPts)]));
+      SetOpenRAStatus('prop: ' + FSelectedPropLabel);
     end;
     FPainting := False;
   end
+
   else if ID = BTN_SET_SAVE then
   begin
     { map + prop export: the dialog runs on the main thread, the worker
@@ -6134,17 +6131,17 @@ begin
       if Dlg.Execute then
       begin
         if SameText(ExtractFileName(Dlg.FileName), 'map.yaml') then
-          OpenRAPath := ExtractFileDir(Dlg.FileName)
+          PickedPath := ExtractFileDir(Dlg.FileName)
         else
-          OpenRAPath := Dlg.FileName;
+          PickedPath := Dlg.FileName;
         FParamLock.Acquire;
         try
           FPendingOpenRALoad := True;
-          FPendingOpenRAPath := OpenRAPath;
+          FPendingOpenRAPath := PickedPath;
         finally
           FParamLock.Release;
         end;
-        SetOpenRAStatus('loading ' + ExtractFileName(OpenRAPath) + '...');
+        SetOpenRAStatus('loading ' + ExtractFileName(PickedPath) + '...');
       end;
     finally
       Dlg.Free;
@@ -10327,12 +10324,11 @@ function TSkiaCatlingCommando3D.LoadPropCloudPoints(const APath: string; Slot: I
 var
   Opts: TMeshLoadOptions;
   Raw: TArray<TMeshParticlePoint>;
-  I, N, Base: Integer;
+  I, N, Base, SrcIdx: Integer;
   MinX, MaxX, MinY, MaxY, MinZ, MaxZ, Ex, Ey, Ez, Scl, Cx, Cz: Single;
   RX, RY, RZ: Single;
   Col: Cardinal;
-  CR, CG, CB, CA: Single;
-  Skip: Integer;
+  CR, CG, CB, CA, RelY, Shade: Single;
 begin
   Result := False;
   APtCount := 0;
@@ -10342,21 +10338,17 @@ begin
   { ---- Yutani.MeshLoader call -------------------------------------------- }
   Opts := TMeshLoadOptions.Default;
   Opts.Step := 1;                 // keep every sampled point
-  Opts.FlipY := False;            // the Z-up conversion below handles up
+  Opts.FlipY := False;            // glTF assets are already Y-up
   Opts.ExcludeKeywords := nil;    // no keyword filtering
   Opts.DetectBodyParts := False;  // plain point cloud
   Opts.RecomputeNormals := True;  // normals only matter inside the loader
+  Opts.SurfaceSamples := MAX_MODEL_PTS;
   Raw := TYutaniMeshLoader.LoadFromFile(APath, Opts).Points;
   { ------------------------------------------------------------------------ }
   N := Length(Raw);
   if N < 8 then
     Exit;   // degenerate set - the entry keeps out of the cache
-  Skip := (N + MAX_MODEL_PTS - 1) div MAX_MODEL_PTS;
-  if Skip < 1 then
-    Skip := 1;
-  { Same Z-up -> Y-up mapping as the side-0 cloud (x' = export Y,
-    y' = -export Z, z' = -export X): nose along +X, loader up axis
-    upright, XZ centred, min Y resting at 0. }
+  { glTF props use standard Y-up coordinates: centre XZ and rest min Y at 0. }
   MinX := 1e9;
   MaxX := -1e9;
   MinY := 1e9;
@@ -10365,9 +10357,9 @@ begin
   MaxZ := -1e9;
   for I := 0 to N - 1 do
   begin
-    RX := Raw[I].Position.Y;
-    RY := -Raw[I].Position.Z;
-    RZ := -Raw[I].Position.X;
+    RX := Raw[I].Position.X;
+    RY := Raw[I].Position.Y;
+    RZ := Raw[I].Position.Z;
     if RX < MinX then
       MinX := RX;
     if RX > MaxX then
@@ -10391,25 +10383,35 @@ begin
   Cx := (MinX + MaxX) * 0.5;
   Cz := (MinZ + MaxZ) * 0.5;
   ARadius := Max(Ex, Ez) * Scl * 0.5 + 0.25;
-  Base := (2 + Slot) * MAX_MODEL_PTS * MODEL_PT_FLOATS;
+  Base := Slot * MAX_MODEL_PTS * MODEL_PT_FLOATS;
+
   APtCount := 0;
-  for I := 0 to N - 1 do
+  for I := 0 to Min(N, MAX_MODEL_PTS) - 1 do
   begin
-    if (I mod Skip) <> 0 then
-      Continue;
-    if APtCount >= MAX_MODEL_PTS then
-      Break;
-    RX := (Raw[I].Position.Y - Cx) * Scl;
-    RY := (-Raw[I].Position.Z - MinY) * Scl;
-    RZ := (-Raw[I].Position.X - Cz) * Scl;
+    { Proportional index mapping avoids periodic modulo gaps on ordered meshes. }
+    if N <= MAX_MODEL_PTS then
+      SrcIdx := I
+    else
+      SrcIdx := (Int64(I) * N) div MAX_MODEL_PTS;
+    RX := (Raw[SrcIdx].Position.X - Cx) * Scl;
+    RY := (Raw[SrcIdx].Position.Y - MinY) * Scl + 1.05;
+
+    RZ := (Raw[SrcIdx].Position.Z - Cz) * Scl;
     { colour unpack ($AARRGGBB): the loader packs RGBA into one cardinal;
-      prop samples keep their own colours, the shader adds its directional
-      shading for volume }
-    Col := Raw[I].Color;
+      near-white untextured samples receive a height-shaded stone tone }
+    Col := Raw[SrcIdx].Color;
     CR := ((Col shr 16) and $FF) / 255.0;
     CG := ((Col shr 8) and $FF) / 255.0;
     CB := (Col and $FF) / 255.0;
-    CA := ((Col shr 24) and $FF) / 255.0;
+    CA := 1.0;
+    if (CR > 0.94) and (CG > 0.94) and (CB > 0.94) then
+    begin
+      RelY := EnsureRange((Raw[SrcIdx].Position.Y - MinY) / Ey, 0.0, 1.0);
+      Shade := 0.65 + 0.42 * RelY;
+      CR := 0.74 * Shade;
+      CG := 0.71 * Shade;
+      CB := 0.66 * Shade;
+    end;
     FPropCloudData[Base + APtCount * MODEL_PT_FLOATS] := RX;
     FPropCloudData[Base + APtCount * MODEL_PT_FLOATS + 1] := RY;
     FPropCloudData[Base + APtCount * MODEL_PT_FLOATS + 2] := RZ;
@@ -10422,6 +10424,7 @@ begin
   end;
   Result := APtCount > 0;
 end;
+
 
 function TSkiaCatlingCommando3D.FindPropCloudSlot(const APath: string): Integer;
 var
@@ -10653,6 +10656,8 @@ begin
     FParamLock.Release;
   end;
 end;
+
+
 { Fills one contact-shadow record per living unit the player side can
   currently see (soldiers, tanks and helis alike): the record carries the
   ground contact point (X, Z and the terrain surface Y under the unit),
@@ -11297,7 +11302,7 @@ begin
       H := DegToRad(FPlacedProps[I].Yaw);
       C := Cos(H);
       S := Sin(H);
-      Src := (2 + Slot) * MAX_MODEL_PTS * MODEL_PT_FLOATS;
+      Src := Slot * MAX_MODEL_PTS * MODEL_PT_FLOATS;
       Step := Max(1, FPropCloudPts[Slot] div 24);
       Puffs := 0;
       K := 0;

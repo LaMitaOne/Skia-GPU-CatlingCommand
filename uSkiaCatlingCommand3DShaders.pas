@@ -4094,6 +4094,8 @@ begin
   Result := Result + '  // segments keep their unshaded glow.'#10;
   Result := Result + '  float ppxu = (uRes.x * 0.5 * VOX_SIZE.x) / max(dep * uTanFov.x, 1e-4);'#10;
   Result := Result + '  float rad = clamp(max(2.2, 0.13 * ppxu), 2.2, 7.0);'#10;
+  Result := Result + '  if (isProp) rad = clamp(rad * 1.6, 2.5, 12.0);'#10;
+
   Result := Result + '  vec3 col;'#10;
   Result := Result + '  if (isCloud) {'#10;
   Result := Result + '    vec3 nrm = normalize(vec3(lp.x, lp.y + 0.45, lp.z) + 1e-4);'#10;
