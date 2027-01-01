@@ -52,7 +52,7 @@ begin
   FCatlingCommand := TSkiaCatlingCommando3D.Create(Self);
   FCatlingCommand.Parent := Self;
   FCatlingCommand.Align := TAlignLayout.Client;
-  FCatlingCommand.TargetFPS := 30;
+  FCatlingCommand.TargetFPS := 60;
  // FCatlingCommand.Active := True;
   Timer1.Enabled := True;
 end;
@@ -67,8 +67,6 @@ begin
     Top := 100;
     FAlpha := 1;
     SetFormAlpha(FAlpha);
-    FCatlingCommand.Active := True;
-    Application.ProcessMessages;
     Exit;
   end;
   if FAlpha < 240 then
@@ -81,6 +79,7 @@ begin
     FAlpha := 255;
     SetFormAlpha(255);
     Timer1.Enabled := False;
+    FCatlingCommand.Active := True;
     FCatlingCommand.SetMasterVolume(1.0);
   end;
 end;

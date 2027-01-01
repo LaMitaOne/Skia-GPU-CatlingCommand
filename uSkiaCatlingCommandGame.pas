@@ -637,6 +637,20 @@ type
       dry ground). The A* water rules read the depth as top - bed. }
     FBed: TBytes;
     FBedValid: Boolean;
+    { A* scratch buffers of FindPath, sized once per world in SetWorld and
+      shared by every search. FAStarGen is the stamp of the running search:
+      FAStarSeenGen[Idx] = FAStarGen makes G[Idx] / Parent[Idx] valid (any
+      other stamp reads as G = MaxInt / Parent = -1), FAStarClosedGen[Idx]
+      = FAStarGen marks Idx as expanded. Stamps of finished searches always
+      sit below the running FAStarGen, so a re-size needs no wipe; only the
+      2^32 wraparound back to 0 clears both stamp arrays. }
+    FAStarG: TArray<Integer>;
+    FAStarParent: TArray<Integer>;
+    FAStarHeap: TArray<Integer>;
+    FAStarHeapF: TArray<Integer>;
+    FAStarSeenGen: TArray<Cardinal>;
+    FAStarClosedGen: TArray<Cardinal>;
+    FAStarGen: Cardinal;
     FAwaitingTerrain: Boolean;
     FGameStarted: Boolean;
     FGameTime: Single;
@@ -663,6 +677,10 @@ type
     { Dug-out cells of the catling 1:1 dig steps - drained by the host every
     tick and freed with air paint commands. }
     FDugCells: TList<TSBXDugCell>;
+    { Consumption head of FDugCells: entries below it are already drained.
+      PopDugCell advances the head instead of shifting the list; the list
+      clears itself once the head reaches Count. }
+    FDugHead: Integer;
     { Short-lived CPU-side steam puff markers (weight principle: catlings
       feel a tiny breath inside one, tanks ignore them completely). }
     FSteamPuffs: TList<TSbxSteamPuff>;
@@ -717,6 +735,16 @@ type
     FTankMoveSnd: Pointer;
     FHeliMoveSnd: Pointer;
     FCatMoveSnd: Pointer;
+    { Resolved wav paths of the movement loops and the ambience beds: these
+      sounds are (re)started on the audio engine every tick, so the paths
+      are resolved once in the constructor - the tick loops never touch
+      the disk. }
+    FTankMovePath: string;
+    FHeliMovePath: string;
+    FCatMove1Path: string;
+    FCatMove2Path: string;
+    FRainSfxPath: string;
+    FFarmSfxPath: string;
 
     { sandbox flow }
     FOnlyBuild: Boolean;      // AI / enemy spawns / enemy fire disabled
@@ -1532,6 +1560,15 @@ begin
   if FileExists(ExtractFilePath(ParamStr(0)) + '8bitsf.SF2') then
     FAudio.LoadSoundfont(ExtractFilePath(ParamStr(0)) + '8bitsf.SF2');
   FAudio.SetMasterVolume(0.0);
+  { movement loops + ambience beds replay through the audio engine every
+    tick - resolve their paths once here, the per-tick mixes must stay off
+    the disk }
+  FTankMovePath := ResolveSfxPath('move', 'tank.wav');
+  FHeliMovePath := ResolveSfxPath('move', 'heli.wav');
+  FCatMove1Path := ResolveSfxPath('move', 'cat 1.wav');
+  FCatMove2Path := ResolveSfxPath('move', 'cat 2.wav');
+  FRainSfxPath := ResolveSfxPath('ambience', 'rain.wav');
+  FFarmSfxPath := ResolveSfxPath('ambience', 'farm.wav');
 
   FOnlyBuild := False;
   FMaxUnitsPerSide := SBX_UNIT_CAP_DEFAULT;  // symmetric army cap (Settings tab)
@@ -1587,6 +1624,14 @@ begin
   SetLength(FSurface, 0);
   FBedValid := False;
   SetLength(FBed, 0);
+  { A* scratch buffers follow the world size; stamps of finished searches
+    always sit below the running FAStarGen, so no wipe is needed here. }
+  SetLength(FAStarG, W * D);
+  SetLength(FAStarParent, W * D);
+  SetLength(FAStarHeap, W * D + 1);
+  SetLength(FAStarHeapF, W * D + 1);
+  SetLength(FAStarSeenGen, W * D);
+  SetLength(FAStarClosedGen, W * D);
   FAwaitingTerrain := True;
   FGameStarted := False;
   FOutcomeSfxPlayed := False;
@@ -1614,6 +1659,7 @@ begin
   FWrecks.Clear;
   FSteamPuffs.Clear;   // weight principle: no puff survives a world reset
   FDugCells.Clear;    // pending dig holes of the previous world are void
+  FDugHead := 0;
   FTracks.Clear;       // no track mark survives a world reset
   FDust.Clear;         // no dust puff survives a world reset
   FTrees.Clear;        // the tree anchors of the old arena are void
@@ -1984,6 +2030,7 @@ end;
 procedure TSandboxGame.ClearDugCells;
 begin
   FDugCells.Clear;
+  FDugHead := 0;
 end;
 
 procedure TSandboxGame.AddDugCell(X, Y, Z: Integer);
@@ -2238,20 +2285,27 @@ end;
 
 function TSandboxGame.GetDugCell(Index: Integer): TSBXDugCell;
 begin
-  Result := FDugCells[Index];
+  Result := FDugCells[FDugHead + Index];
 end;
 
 function TSandboxGame.GetDugCellCount: Integer;
 begin
-  Result := FDugCells.Count;
+  Result := FDugCells.Count - FDugHead;
 end;
-{ Drains ONE dug cell (oldest first) and removes it from the list. The
-  host turns every drained cell into an exact air paint command. }
+{ Drains ONE dug cell (oldest first): the consumption head advances and the
+  list clears itself once the head reaches its end, so draining never
+  shifts the remaining entries. The host turns every drained cell into an
+  exact air paint command. }
 
 function TSandboxGame.PopDugCell: TSBXDugCell;
 begin
-  Result := FDugCells[0];
-  FDugCells.Delete(0);
+  Result := FDugCells[FDugHead];
+  Inc(FDugHead);
+  if FDugHead >= FDugCells.Count then
+  begin
+    FDugCells.Clear;
+    FDugHead := 0;
+  end;
 end;
 
 function TSandboxGame.GetStampClear(Index: Integer): TSBXStamp;
@@ -2362,10 +2416,13 @@ end;
 { =============================================================================
   A* PATHFINDING (8-neighbour grid search over the XZ ground plane)
   RAM / freeze safety:
-    - GScore / Parent / Closed and the open heap are allocated ONCE for
-      FGridW * FGridZ cells before the loop starts; nothing is ever grown
-      with SetLength inside the A* loop itself.
-    - Every cell is expanded at most once (Closed stamp on pop).
+    - G / Parent / the closed stamps and the open heap live in game-owned
+      buffers that SetWorld sizes once per world (FGridW * FGridZ cells,
+      the heaps N + 1) and every search reuses: the per-search generation
+      stamp FAStarGen makes a cell's G / Parent entries valid (any other
+      stamp reads as G = MaxInt / Parent = -1) and marks a cell as closed,
+      so nothing is ever grown with SetLength or wiped inside the A* loop.
+    - Every cell is expanded at most once (closed stamp on pop).
     - The search stops hard at MAX_ASTAR_EXPANSIONS (1024) nodes; when the
       limit is hit or the target is unreachable, the visited node with the
       smallest remaining distance to the target is returned instead, so the
@@ -2392,8 +2449,9 @@ end;
 function TSandboxGame.FindPath(SX, SZ, TX, TZ: Integer; AKind: TSbxUnitKind): TList<TPoint>;
 var
   N, StartIdx, TargetIdx, Cur, IdxN, NX, NZ, CX2, CZ2, I, K: Integer;
-  G, Parent, Heap, HeapF: array of Integer;
-  Closed: array of Boolean;
+  { reference aliases of the game-owned scratch buffers - assigning a
+    dynamic array field copies the reference, the search never allocates }
+  G, Parent, Heap, HeapF: TArray<Integer>;
   HeapCount, Expansions, NewG, H, BestH, BestIdx: Integer;
   Found, Adj, Diag: Boolean;
   DXs, DZs: array[0..7] of Integer;
@@ -2462,6 +2520,18 @@ var
 
 begin
   Result := TList<TPoint>.Create;
+
+  { Generation stamp of this call: FAStarSeenGen / FAStarClosedGen entries
+    carrying it belong to this search (any other stamp reads as unvisited).
+    The 2^32 wraparound lands on 0 - the state of a fresh array - so both
+    stamp arrays clear and the counter restarts at 1. }
+  Inc(FAStarGen);
+  if FAStarGen = 0 then
+  begin
+    FillChar(FAStarSeenGen[0], Length(FAStarSeenGen) * SizeOf(Cardinal), 0);
+    FillChar(FAStarClosedGen[0], Length(FAStarClosedGen) * SizeOf(Cardinal), 0);
+    FAStarGen := 1;
+  end;
 
   // If the target itself is not walkable, spiral out to the nearest walkable
   // column (max radius 6) - keeps "order into the trench/wall" usable.
@@ -2537,18 +2607,13 @@ begin
     Exit;
 
   N := FGridW * FGridZ;
-  // ---- ONE upfront allocation for the whole search (never inside a loop) ---
-  SetLength(G, N);
-  SetLength(Parent, N);
-  SetLength(Closed, N);
-  SetLength(Heap, N + 1);
-  SetLength(HeapF, N + 1);
-  FillChar(Pointer(Closed)^, N, 0);
-  for I := 0 to N - 1 do
-  begin
-    G[I] := MaxInt;
-    Parent[I] := -1;
-  end;
+  // ---- shared scratch buffers: SetWorld owns the arrays, the generation
+  // stamp of this call makes every cell read as G = MaxInt / Parent = -1 /
+  // open without a single wipe loop -----------------------------------------
+  G := FAStarG;
+  Parent := FAStarParent;
+  Heap := FAStarHeap;
+  HeapF := FAStarHeapF;
   HeapCount := 0;
   Expansions := 0;
   Found := False;
@@ -2559,6 +2624,7 @@ begin
   TargetIdx := TX + FGridW * TZ;
   G[StartIdx] := 0;
   Parent[StartIdx] := StartIdx; // root parent points at itself (cycle guard)
+  FAStarSeenGen[StartIdx] := FAStarGen;
   HeapPush(StartIdx, Abs(SX - TX) + Abs(SZ - TZ));
 
   // ---- 8-neighbour offsets: cardinals first, then the 4 diagonals ---------
@@ -2590,9 +2656,9 @@ begin
   while HeapCount > 0 do
   begin
     Cur := HeapPop;
-    if Closed[Cur] then
+    if FAStarClosedGen[Cur] = FAStarGen then
       Continue; // stale duplicate - every cell expands at most once
-    Closed[Cur] := True;
+    FAStarClosedGen[Cur] := FAStarGen;
     Inc(Expansions);
     // Hard iteration cap: 1024 expansions keep worst-case search time tiny
     // even on 2048x2048 worlds (RAM and frame budget stay untouched).
@@ -2645,7 +2711,7 @@ begin
         end;
       end;
       IdxN := NX + FGridW * NZ;
-      if Closed[IdxN] then
+      if FAStarClosedGen[IdxN] = FAStarGen then
         Continue;
       // Gentle sand ramps beat steep crater edges: height deltas cost extra,
       // and columns deep below the arena ground line (deep water / trench
@@ -2653,10 +2719,12 @@ begin
       NewG := G[Cur] + Trunc(StepCost[I] * 1000) + DH * DH * 400 + WaterCost;
       if WNext < FBaseH - 4 then
         NewG := NewG + 800; // deep water / trench floor surcharge
-      if NewG < G[IdxN] then
+      // unseen cells read as G = MaxInt, so the stamp check relaxes them too
+      if (FAStarSeenGen[IdxN] <> FAStarGen) or (NewG < G[IdxN]) then
       begin
         G[IdxN] := NewG;
         Parent[IdxN] := Cur;
+        FAStarSeenGen[IdxN] := FAStarGen;
         H := Abs(NX - TX) + Abs(NZ - TZ);
         HeapPush(IdxN, NewG + H * 1000);
         // Track the visited node closest to the target (fallback result)
@@ -3445,11 +3513,20 @@ end;
 function TSandboxGame.OccupiedByUnit(X, Z: Integer; R: Single): Boolean;
 var
   I: Integer;
+  U: TSbxUnit;
 begin
   Result := False;
   for I := 0 to FUnits.Count - 1 do
-    if (not FUnits[I].Dying) and (Hypot(FUnits[I].CX - X, FUnits[I].CZ - Z) < R) then
+  begin
+    U := FUnits[I];
+    if U.Dying then
+      Continue;
+    // one axis offset alone reaching R already proves the pair distance
+    if (Abs(U.CX - X) >= R) or (Abs(U.CZ - Z) >= R) then
+      Continue;
+    if Hypot(U.CX - X, U.CZ - Z) < R then
       Exit(True);
+  end;
 end;
 { Lateral minimum distance of a unit kind - a catling keeps ~2.2 voxels to
   every neighbour, a tank ~3.8; helis hold no lateral box (they fly well
@@ -4025,6 +4102,10 @@ begin
             Continue;
           Sep := Max(SeparationOf(U), SeparationOf(E));
           if Sep <= 0.01 then
+            Continue;
+          // one axis offset alone reaching Sep already proves the pair
+          // distance does - skip the square root
+          if (Abs(E.CX - U.CX) >= Sep) or (Abs(E.CZ - U.CZ) >= Sep) then
             Continue;
           D := Hypot(E.CX - U.CX, E.CZ - U.CZ);
           if D >= Sep then
@@ -4759,6 +4840,10 @@ begin
       E := FUnits[J];
       if E.Dying or (E.Kind <> sukHeli) then
         Continue;
+      // one axis offset alone reaching SBX_SEP_HELI already proves the pair
+      // distance does - skip the square root
+      if (Abs(E.CX - U.CX) >= SBX_SEP_HELI) or (Abs(E.CZ - U.CZ) >= SBX_SEP_HELI) then
+        Continue;
       SepD := Hypot(E.CX - U.CX, E.CZ - U.CZ);
       if SepD >= SBX_SEP_HELI then
         Continue;
@@ -5004,6 +5089,10 @@ begin
         Continue;
       Sep := Max(SeparationOf(U), SeparationOf(E));
       if Sep <= 0.01 then
+        Continue;
+      // one axis offset alone reaching Sep already proves the pair
+      // distance does - skip the square root
+      if (Abs(E.CX - U.CX) >= Sep) or (Abs(E.CZ - U.CZ) >= Sep) then
         Continue;
       D := Hypot(E.CX - U.CX, E.CZ - U.CZ);
       if D >= Sep then
@@ -7557,6 +7646,7 @@ begin
   FWrites.Clear;
   FDugCells.Clear;   // safety net: the host drains the list right after every Update,
                       // so anything left here is stale
+  FDugHead := 0;
   Inc(FTick);
 
   { Per-unit MEASURED SPEED (voxels/s over the last tick) - gates the catling
@@ -7858,9 +7948,9 @@ begin
   if not Muted then
   begin
     if FWeather = 1 then
-      WantPath := ResolveSfxPath('ambience', 'rain.wav')
+      WantPath := FRainSfxPath
     else if Biome = 1 then
-      WantPath := ResolveSfxPath('ambience', 'farm.wav');
+      WantPath := FFarmSfxPath;
   end;
   if WantPath <> FAmbiencePath then
   begin
@@ -7962,21 +8052,21 @@ begin
     CalcSpatialMix(TankNear.CX, TankNear.PosY + TankNear.FH * 0.5, TankNear.CZ, TG, TP);
     FLastTankGain := 0.35 * TG;   // cache the live mix for the hold tail
     FLastTankPan := TP;
-    FAudio.SetLoopSound(FTankMoveSnd, True, ResolveSfxPath('move', 'tank.wav'), FLastTankGain, FLastTankPan);
+    FAudio.SetLoopSound(FTankMoveSnd, True, FTankMovePath, FLastTankGain, FLastTankPan);
   end
   else
     { Hold tail: the loop keeps the last live gain + pan instead of
       resetting to a fixed centre mix. }
-    FAudio.SetLoopSound(FTankMoveSnd, FTankMoveHold > 0, ResolveSfxPath('move', 'tank.wav'), FLastTankGain, FLastTankPan);
+    FAudio.SetLoopSound(FTankMoveSnd, FTankMoveHold > 0, FTankMovePath, FLastTankGain, FLastTankPan);
   if (HeliNear <> nil) and (FHeliMoveHold > 0) then
   begin
     CalcSpatialMix(HeliNear.CX, HeliNear.PosY, HeliNear.CZ, TG, TP);
     FLastHeliGain := 0.30 * TG;   // cache the live mix for the hold tail
     FLastHeliPan := TP;
-    FAudio.SetLoopSound(FHeliMoveSnd, True, ResolveSfxPath('move', 'heli.wav'), FLastHeliGain, FLastHeliPan);
+    FAudio.SetLoopSound(FHeliMoveSnd, True, FHeliMovePath, FLastHeliGain, FLastHeliPan);
   end
   else
-    FAudio.SetLoopSound(FHeliMoveSnd, FHeliMoveHold > 0, ResolveSfxPath('move', 'heli.wav'), FLastHeliGain, FLastHeliPan);
+    FAudio.SetLoopSound(FHeliMoveSnd, FHeliMoveHold > 0, FHeliMovePath, FLastHeliGain, FLastHeliPan);
 
   // Release the catling handle only once the hold tail expired, so short
   // pauses keep the loop alive; the next fresh move picks a new random clip
@@ -7992,10 +8082,10 @@ begin
       CatPan := CatPan * 0.7;   // softer pan spread on the light paws
     end;
     if Random(2) = 0 then
-      CatFile := 'cat 1.wav'
+      CatFile := FCatMove1Path
     else
-      CatFile := 'cat 2.wav';
-    FAudio.SetLoopSound(FCatMoveSnd, True, ResolveSfxPath('move', CatFile), 0.22 * TG, CatPan);
+      CatFile := FCatMove2Path;
+    FAudio.SetLoopSound(FCatMoveSnd, True, CatFile, 0.22 * TG, CatPan);
   end;
 end;
 

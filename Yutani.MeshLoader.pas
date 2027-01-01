@@ -948,7 +948,7 @@ var
   JsonBytes: TBytes;
   JsonStr: string;
   Root, MeshObj, PrimObj, Extras, AnimObj, ChanObj, TgtObj, SamplerObj, NodeObj, SceneObj: TJSONObject;
-  MeshesArr, PrimsArr, AccArr, BVArr, AnimsArr, ChansArr, SamplersArr, NodesArr, TargetsArr, ScenesArr, RootNodesArr: TJSONArray;
+  MeshesArr, PrimsArr, AccArr, BVArr, MatsArr, AnimsArr, ChansArr, SamplersArr, NodesArr, TargetsArr, ScenesArr, RootNodesArr: TJSONArray;
   BinStart: Int64;
   MIdx, PIdx, TIdx, PosAccIdx, NormAccIdx, AccIdx, FIdx, FrameIdx, TgtIdx, SceneIdx, RootNodeIdx: Integer;
   V: TJSONValue;
@@ -966,8 +966,9 @@ var
   function ReadVec3Accessor(AAccIndex: Integer; out AVecs: TArray<TPoint3D>): Boolean;
   var
     Acc, BV: TJSONObject;
-    BVIndex, Count, ByteOffset, Stride, ComponentType, I: Integer;
-    ReadPos: Int64;
+    BVIndex, Count, ByteOffset, Stride, ComponentType, I, ElemCount, RawLen: Integer;
+    Avail: Int64;
+    Raw: TBytes;
     X, Y, Z: Single;
   begin
     Result := False;
@@ -988,16 +989,30 @@ var
     if Stride < 12 then
       Stride := 12;
     SetLength(AVecs, Count);
-    for I := 0 to Count - 1 do
+    { Copy the accessed byte range once and parse the temp copy - no stream
+      seek / read per element. Element I needs its 12 payload bytes at the
+      stride slot; the final slot may legally run short of a full stride, so
+      the copied span is (ElemCount - 1) strides + 12 bytes. }
+    Avail := MS.Size - (BinStart + ByteOffset);
+    if Avail >= 12 then
+      ElemCount := Integer((Avail - 12) div Stride) + 1
+    else
+      ElemCount := 0;
+    if ElemCount > Count then
+      ElemCount := Count;
+    if ElemCount > 0 then
     begin
-      ReadPos := BinStart + ByteOffset + Int64(I) * Stride;
-      if ReadPos + 12 > MS.Size then
-        Break;
-      MS.Position := ReadPos;
-      MS.ReadBuffer(X, 4);
-      MS.ReadBuffer(Y, 4);
-      MS.ReadBuffer(Z, 4);
-      AVecs[I] := TPoint3D.Create(X, Y, Z);
+      RawLen := (ElemCount - 1) * Stride + 12;
+      SetLength(Raw, RawLen);
+      MS.Position := BinStart + ByteOffset;
+      MS.ReadBuffer(Raw[0], RawLen);
+      for I := 0 to ElemCount - 1 do
+      begin
+        Move(Raw[I * Stride], X, 4);
+        Move(Raw[I * Stride + 4], Y, 4);
+        Move(Raw[I * Stride + 8], Z, 4);
+        AVecs[I] := TPoint3D.Create(X, Y, Z);
+      end;
     end;
     Result := Length(AVecs) > 0;
   end;
@@ -1042,8 +1057,9 @@ var
   function ReadIndices(AAccIndex: Integer; out AIdx: TArray<Integer>): Boolean;
   var
     Acc, BV: TJSONObject;
-    BVIndex, Count, ByteOffset, ComponentType, I: Integer;
-    ReadPos: Int64;
+    BVIndex, Count, ByteOffset, ComponentType, I, ElemCount, ElemSize: Integer;
+    Avail: Int64;
+    Raw: TBytes;
     U8: Byte;
     U16: Word;
     U32: Cardinal;
@@ -1058,38 +1074,52 @@ var
     BVIndex := JInt(Acc, 'bufferView', -1);
     if (Count <= 0) or (BVIndex < 0) or (BVArr = nil) or (BVIndex >= BVArr.Count) then
       Exit;
+    case ComponentType of
+      5121:
+        ElemSize := 1;
+      5123:
+        ElemSize := 2;
+      5125:
+        ElemSize := 4;
+    else
+      Exit;
+    end;
     BV := JObj(BVArr.Items[BVIndex]);
     ByteOffset := JInt(BV, 'byteOffset', 0) + JInt(Acc, 'byteOffset', 0);
     SetLength(AIdx, Count);
-    for I := 0 to Count - 1 do
+    { Copy the accessed byte range once and decode the temp copy - no stream
+      seek / read per element; a truncated buffer keeps the fitting prefix. }
+    Avail := MS.Size - (BinStart + ByteOffset);
+    if Avail < 0 then
+      Avail := 0;
+    ElemCount := Integer(Avail div ElemSize);
+    if ElemCount > Count then
+      ElemCount := Count;
+    if ElemCount > 0 then
     begin
-      case ComponentType of
-        5121:
+      SetLength(Raw, ElemCount * ElemSize);
+      MS.Position := BinStart + ByteOffset;
+      MS.ReadBuffer(Raw[0], ElemCount * ElemSize);
+      for I := 0 to ElemCount - 1 do
+      begin
+        case ComponentType of
+          5121:
+            begin
+              Move(Raw[I], U8, 1);
+              AIdx[I] := U8;
+            end;
+          5123:
+            begin
+              Move(Raw[I * 2], U16, 2);
+              AIdx[I] := U16;
+            end;
+        else
           begin
-            ReadPos := BinStart + ByteOffset + Int64(I);
-            MS.Position := ReadPos;
-            MS.ReadBuffer(U8, 1);
-            AIdx[I] := U8;
-          end;
-        5123:
-          begin
-            ReadPos := BinStart + ByteOffset + Int64(I) * 2;
-            MS.Position := ReadPos;
-            MS.ReadBuffer(U16, 2);
-            AIdx[I] := U16;
-          end;
-        5125:
-          begin
-            ReadPos := BinStart + ByteOffset + Int64(I) * 4;
-            MS.Position := ReadPos;
-            MS.ReadBuffer(U32, 4);
+            Move(Raw[I * 4], U32, 4);
             AIdx[I] := U32;
           end;
-      else
-        Exit;
+        end;
       end;
-      if ReadPos >= MS.Size then
-        Break;
     end;
     Result := Length(AIdx) > 0;
   end;
@@ -1180,7 +1210,7 @@ var
   begin
     Result := $FFFFFFFF;
     LMatIdx := JInt(APrim, 'material', -1);
-    LMats := JArr(Root.FindValue('materials'));
+    LMats := MatsArr;
     if (LMatIdx < 0) or (LMats = nil) or (LMatIdx >= LMats.Count) then
       Exit;
     LMat := JObj(LMats.Items[LMatIdx]);
@@ -1225,6 +1255,7 @@ var
     LRec: TPrimRecord;
     LPt: TMeshParticlePoint;
     LBase, LTriCnt, LTI, LSI, LI0, LI1, LI2, LExtra: Integer;
+    LHasIdx: Boolean;
     LTotalArea, LArea, LU, LV, LW: Single;
     LHash: Cardinal;
     LPosSample, LNormSample: TPoint3D;
@@ -1269,14 +1300,14 @@ var
         Continue;
       if not ReadVec3Accessor(LPosAcc, LPos) then
         Continue;
+      { One decoded index list serves both the normal recompute and the
+        surface sampling below. }
+      LIdxAcc := JInt(LPrim, 'indices', -1);
+      LHasIdx := ReadIndices(LIdxAcc, LIdxList) and (Length(LIdxList) >= 3);
       LNormAcc := JInt(LAttr, 'NORMAL', -1);
       ReadVec3Accessor(LNormAcc, LNorm);
-      if (Length(LNorm) = 0) and AOptions.RecomputeNormals then
-      begin
-        LIdxAcc := JInt(LPrim, 'indices', -1);
-        if ReadIndices(LIdxAcc, LIdxList) and (Length(LIdxList) >= 3) then
-          RecomputeNormals(LPos, LIdxList, LNorm);
-      end;
+      if (Length(LNorm) = 0) and AOptions.RecomputeNormals and LHasIdx then
+        RecomputeNormals(LPos, LIdxList, LNorm);
       if Length(LNorm) = 0 then
       begin
         SetLength(LNorm, Length(LPos));
@@ -1298,73 +1329,69 @@ var
           LPt.Normal := TransformNormal(AWorld, LNorm[LTgt])
         else
           LPt.Normal := TPoint3D.Create(0, 0, 1);
-        LPt.Color := $FFFFFFFF;
+        LPt.Color := LBaseCol;
         LPt.GroupTag := Cardinal(AMeshIdx);
         LPt.BodyPart := bpUnknown;
         Points.Add(LPt);
       end;
 
-      if AOptions.SurfaceSamples > 0 then
+      if (AOptions.SurfaceSamples > 0) and LHasIdx then
       begin
-        LIdxAcc := JInt(LPrim, 'indices', -1);
-        if ReadIndices(LIdxAcc, LIdxList) and (Length(LIdxList) >= 3) then
+        LTriCnt := Length(LIdxList) div 3;
+        SetLength(LAreas, LTriCnt);
+        LTotalArea := 0.0;
+        for LTI := 0 to LTriCnt - 1 do
         begin
-          LTriCnt := Length(LIdxList) div 3;
-          SetLength(LAreas, LTriCnt);
-          LTotalArea := 0.0;
+          LI0 := LIdxList[LTI * 3];
+          LI1 := LIdxList[LTI * 3 + 1];
+          LI2 := LIdxList[LTI * 3 + 2];
+          if (LI0 < 0) or (LI0 > High(LPos)) or (LI1 < 0) or (LI1 > High(LPos)) or (LI2 < 0) or (LI2 > High(LPos)) then
+          begin
+            LAreas[LTI] := 0.0;
+            Continue;
+          end;
+          LArea := Vec3Len((LPos[LI1] - LPos[LI0]).CrossProduct(LPos[LI2] - LPos[LI0])) * 0.5;
+          LAreas[LTI] := LArea;
+          LTotalArea := LTotalArea + LArea;
+        end;
+        if LTotalArea > 1e-6 then
+        begin
+          { Deterministic LCG keeps triangle fill stable across reloads. }
+          LHash := $9E3779B9;
           for LTI := 0 to LTriCnt - 1 do
           begin
+            if LAreas[LTI] <= 1e-7 then
+              Continue;
+            LExtra := Round(AOptions.SurfaceSamples * (LAreas[LTI] / LTotalArea));
             LI0 := LIdxList[LTI * 3];
             LI1 := LIdxList[LTI * 3 + 1];
             LI2 := LIdxList[LTI * 3 + 2];
-            if (LI0 < 0) or (LI0 > High(LPos)) or (LI1 < 0) or (LI1 > High(LPos)) or (LI2 < 0) or (LI2 > High(LPos)) then
+            for LSI := 1 to LExtra do
             begin
-              LAreas[LTI] := 0.0;
-              Continue;
-            end;
-            LArea := Vec3Len((LPos[LI1] - LPos[LI0]).CrossProduct(LPos[LI2] - LPos[LI0])) * 0.5;
-            LAreas[LTI] := LArea;
-            LTotalArea := LTotalArea + LArea;
-          end;
-          if LTotalArea > 1e-6 then
-          begin
-            { Deterministic LCG keeps triangle fill stable across reloads. }
-            LHash := $9E3779B9;
-            for LTI := 0 to LTriCnt - 1 do
-            begin
-              if LAreas[LTI] <= 1e-7 then
-                Continue;
-              LExtra := Round(AOptions.SurfaceSamples * (LAreas[LTI] / LTotalArea));
-              LI0 := LIdxList[LTI * 3];
-              LI1 := LIdxList[LTI * 3 + 1];
-              LI2 := LIdxList[LTI * 3 + 2];
-              for LSI := 1 to LExtra do
+              LHash := Cardinal((UInt64(LHash) * 1664525 + 1013904223) and $FFFFFFFF);
+              LU := (LHash shr 8) / 16777216.0;
+              LHash := Cardinal((UInt64(LHash) * 1664525 + 1013904223) and $FFFFFFFF);
+              LV := (LHash shr 8) / 16777216.0;
+              if LU + LV > 1.0 then
               begin
-                LHash := Cardinal((UInt64(LHash) * 1664525 + 1013904223) and $FFFFFFFF);
-                 LU := (LHash shr 8) / 16777216.0;
-                  LHash := Cardinal((UInt64(LHash) * 1664525 + 1013904223) and $FFFFFFFF);
-                  LV := (LHash shr 8) / 16777216.0;
-                if LU + LV > 1.0 then
-                begin
-                  LU := 1.0 - LU;
-                  LV := 1.0 - LV;
-                end;
-                LW := 1.0 - LU - LV;
-                LPosSample := TPoint3D.Create(
-                  LPos[LI0].X * LW + LPos[LI1].X * LU + LPos[LI2].X * LV,
-                  LPos[LI0].Y * LW + LPos[LI1].Y * LU + LPos[LI2].Y * LV,
-                  LPos[LI0].Z * LW + LPos[LI1].Z * LU + LPos[LI2].Z * LV);
-                LNormSample := TPoint3D.Create(
-                  LNorm[LI0].X * LW + LNorm[LI1].X * LU + LNorm[LI2].X * LV,
-                  LNorm[LI0].Y * LW + LNorm[LI1].Y * LU + LNorm[LI2].Y * LV,
-                  LNorm[LI0].Z * LW + LNorm[LI1].Z * LU + LNorm[LI2].Z * LV);
-                LPt.Position := TransformPoint(AWorld, LPosSample);
-                LPt.Normal := TransformNormal(AWorld, LNormSample);
-                LPt.Color := $FFFFFFFF;
-                LPt.GroupTag := Cardinal(AMeshIdx);
-                LPt.BodyPart := bpUnknown;
-                Points.Add(LPt);
+                LU := 1.0 - LU;
+                LV := 1.0 - LV;
               end;
+              LW := 1.0 - LU - LV;
+              LPosSample := TPoint3D.Create(
+                LPos[LI0].X * LW + LPos[LI1].X * LU + LPos[LI2].X * LV,
+                LPos[LI0].Y * LW + LPos[LI1].Y * LU + LPos[LI2].Y * LV,
+                LPos[LI0].Z * LW + LPos[LI1].Z * LU + LPos[LI2].Z * LV);
+              LNormSample := TPoint3D.Create(
+                LNorm[LI0].X * LW + LNorm[LI1].X * LU + LNorm[LI2].X * LV,
+                LNorm[LI0].Y * LW + LNorm[LI1].Y * LU + LNorm[LI2].Y * LV,
+                LNorm[LI0].Z * LW + LNorm[LI1].Z * LU + LNorm[LI2].Z * LV);
+              LPt.Position := TransformPoint(AWorld, LPosSample);
+              LPt.Normal := TransformNormal(AWorld, LNormSample);
+              LPt.Color := LBaseCol;
+              LPt.GroupTag := Cardinal(AMeshIdx);
+              LPt.BodyPart := bpUnknown;
+              Points.Add(LPt);
             end;
           end;
         end;
@@ -1514,6 +1541,7 @@ begin
       MeshesArr := JArr(Root.FindValue('meshes'));
       AccArr := JArr(Root.FindValue('accessors'));
       BVArr := JArr(Root.FindValue('bufferViews'));
+      MatsArr := JArr(Root.FindValue('materials'));
       if (MeshesArr = nil) or (AccArr = nil) or (BVArr = nil) then
         Exit;
 
@@ -1608,7 +1636,6 @@ begin
       if AOptions.LoadVertexFrames and (Length(AMorphTargets) > 0) then
       begin
         AnimsArr := JArr(Root.FindValue('animations'));
-        NodesArr := JArr(Root.FindValue('nodes'));
         if AnimsArr <> nil then
           for MIdx := 0 to AnimsArr.Count - 1 do
           begin

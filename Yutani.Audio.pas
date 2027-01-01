@@ -348,7 +348,7 @@ begin
     ma_sound_group_set_pan(FSFXGroup, Pan);
   end;
   // Play sound routed into the SFX group
-  ma_engine_play_sound(FMAEngine, PAnsiChar(AnsiString(FilePath)), FSFXGroup);
+  ma_engine_play_sound(FMAEngine, PAnsiChar(UTF8String(FilePath)), FSFXGroup);
 end;
 
 
@@ -394,7 +394,7 @@ end;
 
 procedure TYutaniAudioEngine.SetMasterVolume(Volume: Single);
 begin
-  if FMAInitialized and (FMusicGroup <> nil) then
+  if FMAInitialized and (FMAEngine <> nil) then
     ma_engine_set_volume(FMAEngine, Volume);
 end;
 

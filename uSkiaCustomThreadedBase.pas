@@ -317,11 +317,16 @@ begin
           // This ensures we never rush a burst of frames and always wait
           // exactly 1 frame interval before the next render.
           NowTicks := Timer.GetTicks;
-          if NextFrame <= NowTicks then
-            NextFrame := NowTicks + FrameTicks;
+        //  if NextFrame <= NowTicks then
+        //    NextFrame := NowTicks + FrameTicks;
 
           // Hybrid wait: Sleep for the bulk, spin the last ~2ms exactly.
-          Timer.HybridWaitUntil(NextFrame, SPIN_THRESHOLD_NS);
+        //  Timer.HybridWaitUntil(NextFrame, SPIN_THRESHOLD_NS);
+
+          if NextFrame <= NowTicks then
+            NextFrame := NowTicks
+          else
+            Timer.HybridWaitUntil(NextFrame, SPIN_THRESHOLD_NS);
         end;
       finally
         FThreadActive := False;

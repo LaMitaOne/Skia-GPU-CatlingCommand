@@ -72,7 +72,7 @@ unit uSkiaCatlingCommand3D;
 interface
 
 uses
-  System.SysUtils, System.Types, System.Classes, System.Math, System.UITypes,
+  System.SysUtils, System.Types, System.Classes, System.Math, System.UITypes,  System.Diagnostics,
   System.IOUtils, System.Generics.Collections, System.JSON, System.ZLib,
   System.NetEncoding, System.SyncObjs, Winapi.Windows, Winapi.ShellAPI,
   FMX.Types, FMX.Controls, FMX.Forms, FMX.Skia, FMX.Dialogs, System.Skia,
@@ -324,6 +324,12 @@ const
     switches its own parent form). }
   BTN_SET_FULLSCREEN = 185;       // toggle the parent form fullscreen state
   BTN_SET_CLOSE = 198;            // close the host form from Settings
+  { Internal render resolution stepper of the Settings tab: [-] / [+] walk
+    RENDER_RES_PRESETS without wrapping, the centered label between the two
+    buttons shows the preset. The 3D passes (raymarch, shadows, model splats)
+    run at that size while the Skia overlays stay at widget size. }
+  BTN_SET_RENDERRES_MINUS = 196;  // render resolution one preset down
+  BTN_SET_RENDERRES_PLUS = 197;   // render resolution one preset up
   { Build tab map + prop persistence: Save exports the live voxel grid and
     every alive placed prop as one zlib+base64 JSON file, Load restores it. }
   BTN_SET_SAVE = 186;             // Build tab: export map + props (JSON)
@@ -338,6 +344,16 @@ const
     stepper resolves the current value to the nearest preset and moves one
     slot; TSandboxGame.SetMaxUnitsPerSide clamps into 100..1000. }
   UNIT_CAP_VALUES: array[0..5] of Integer = (100, 200, 256, 500, 750, 1000);
+  { Internal render resolution ladder (Settings tab stepper, default index 3
+    = 1280x720): the raymarch, shadow and model passes run at this size,
+    clamped against GL_MAX_TEXTURE_SIZE of the offscreen context, and the
+    finished frame is scaled into the widget on composite. All entries share
+    the 16:9 aspect so the camera tan-FOV pair follows the target size. }
+  RENDER_RES_COUNT = 9;
+  RENDER_RES_DEFAULT = 3;
+  RENDER_RES_PRESETS: array[0..RENDER_RES_COUNT - 1, 0..1] of Integer = ((640, 360),
+    (800, 450), (960, 540), (1280, 720), (1360, 768), (1600, 900),
+    (1920, 1080), (2560, 1440), (3840, 2160));
   { Bytes per voxel of the ping-pong voxel SSBOs (one uint32: material |
     life | velocity | tap-spawn | integrity) - the save / load readback and
     upload size the whole grid through this element size. }
@@ -380,6 +396,9 @@ const
       188..195     BTN_PROPBAR_FIRST..BTN_PROPBAR_LAST
                    (bottom prop bar: 188 Rotate, 189 Place, 190 Abort,
                    191 Repair, 192 Destroy, 193..195 reserved)
+      196..197     BTN_SET_RENDERRES_MINUS / BTN_SET_RENDERRES_PLUS
+                   (Settings tab render resolution stepper)
+      198          BTN_SET_CLOSE (Settings tab close)
       200..211     bottom command bar buttons (BTN_CMD_MOVE..BTN_CMD_HOVER)
       1000+i       rows of the open world combo dropdown
     ComputeToolbar, HitTestToolbar, ToolbarClicked and DrawHUD all share
@@ -453,8 +472,9 @@ type
     { 1 dock + 17 materials + 2 brush + 1 reset + 1 select + 1 dig + 1 world
       combo + 4 modes + 1 mortar group + 6 charges + 1 unit control
       + 3 spawns + 1 control + 1 OpenRA map import
-      = 42 buttons of the Play page (the Settings page adds 31 more: 2 tab
-      headers + 29 setting rows incl. the two OpenRA rows). The array keeps
+      = 42 buttons of the Play page (the Settings page uses the 3 shared tab
+      headers plus its own setting rows incl. the two OpenRA rows and the
+      render resolution stepper). The array keeps
       generous slack so future rows never overflow. }
     Buttons: array[0..71] of TPowderButton;
     Count: Integer;
@@ -518,6 +538,9 @@ type
     HP, MaxHP: Single;
     Selected: Boolean;
     Alive: Boolean;
+    { Cached index into FPropCloudPath / FPropCloudPts, -1 = no registered
+      slot; PropCloudSlotFor re-points it on registration and eviction. }
+    CloudSlot: Integer;
   end;
   { Material toolbar entry (18 materials, same order as the buttons) }
 
@@ -561,7 +584,8 @@ type
     FCmdBuf: Cardinal;                      // CPU command list upload
     FBlastQueue: array[0..1] of Cardinal;   // ping-pong explosion queues
     FPickBuf: Cardinal;                      // GPU mouse pick result
-    FPickPBOs: array[0..1] of Cardinal;     // pick readback ping-pong
+    FPickPBOs: array[0..2] of Cardinal;     // pick readback ping-pong
+
     FGridIndex: Integer;                    // 0/1: which voxel buffer is current
     FBlastIndex: Integer;                   // 0/1: which blast queue is read
     FFrame: Cardinal;
@@ -571,10 +595,11 @@ type
     FTexWidth: Integer;
     FTexHeight: Integer;
     FPixelBuffer: TBytes;
-    FPBOs: array[0..1] of Cardinal;
+    FPBOs: array[0..2] of Cardinal;
     FPBOSize: NativeInt;
     FPBOIndex: Integer;
-    FPBOHasData: Boolean;
+    FPBOFilled: Integer;
+
 
     { Uniform locations }
     FLocCmd_Frame: Integer;
@@ -701,8 +726,9 @@ type
 
     { Mouse pick result (worker thread only) }
     FPickData: array[0..PICK_DATA_FLOATS - 1] of Single;
-    FPickHasData: Boolean;
+    FPickFilled: Integer;
     FPickIndex: Integer;
+
     FPickMode: Integer;               // 0 = miss, 1 = voxel hit, 2 = ground
     FPickX, FPickY, FPickZ: Integer;  // hit voxel
     FPickNX, FPickNY, FPickNZ: Single; // hit surface normal
@@ -715,6 +741,14 @@ type
       FPS-cap slots re-composite FPixelBuffer with exactly these dims. }
     FSimLastW: Integer;
     FSimLastH: Integer;
+    { Active index into RENDER_RES_PRESETS (guarded by FParamLock); the
+      worker resolves the actual pass size against FGLMaxTexSize. }
+    FRenderResIndex: Integer;
+    { GL_MAX_TEXTURE_SIZE of the offscreen context (0 = not queried yet). }
+    FGLMaxTexSize: Integer;
+    { Command bar layout of the current frame (worker thread only): RenderFrame
+      computes it once under the param lock, DrawHUD reuses it for painting. }
+    FFrameCmdBar: TCmdBarLayout;
 
     { Command list (worker thread only) }
     FCmdData: array[0..MAX_COMMANDS * CMD_FIELD_COUNT - 1] of Cardinal;
@@ -832,21 +866,31 @@ type
     FSurfaceTex: Cardinal;                // R8UI W x Z surface material id
     FBedTex: Cardinal;                    // R8UI W x Z water bed Y
     FOccTex: Cardinal;                    // R8UI 3D occupancy (W/8 x H/8 x Z/8)
-    FHeightPBOs: array[0..1] of Cardinal; // ping-pong GL_PIXEL_PACK_BUFFERs
-    FSurfPBOs: array[0..1] of Cardinal;   // surface material readback PBOs
-    FBedPBOs: array[0..1] of Cardinal;    // water bed readback PBOs
+    FHeightPBOs: array[0..2] of Cardinal; // 3-slot GL_PIXEL_PACK_BUFFER ring
+    FSurfPBOs: array[0..2] of Cardinal;   // surface material readback PBOs
+    FBedPBOs: array[0..2] of Cardinal;    // water bed readback PBOs
     FHeightPBOIndex: Integer;
     FSurfPBOIndex: Integer;
     FBedPBOIndex: Integer;
-    FHeightHasData: Boolean;
-    FSurfHasData: Boolean;
-    FBedHasData: Boolean;
+    FHeightFilled: Integer;
+    FSurfFilled: Integer;
+    FBedFilled: Integer;
+
     FHeightValid: Boolean;
     FHeightMap: TBytes;                   // W*Z bytes, topmost solid voxel
     FSurfaceMap: TBytes;                  // W*Z bytes, surface material ids
     FBedMap: TBytes;                      // W*Z bytes, water bed Y per column
     FMinimapImage: ISkImage;              // cached heightmap image
     FMinimapBits: TBytes;                 // backing raster of FMinimapImage
+    { Reusable Skia objects of the overlay draw passes (worker thread only):
+      the shared paint is reset to Fill before each pass and every drawing
+      call sets its own colour / stroke state first, so the cached state
+      never leaks between passes. Interface refs release themselves when
+      the control is destroyed. }
+    FOverlayTypeface: ISkTypeface;
+    FOverlayPaint: ISkPaint;
+    FOverlayFont9, FOverlayFont9Half, FOverlayFont10, FOverlayFont10Half: ISkFont;
+    FOverlayFont12, FOverlayFont12Half, FOverlayFont13, FOverlayFont30: ISkFont;
     FMinimapDirty: Boolean;
 
     { World size combo box: closed row shows the active size, clicking it
@@ -914,6 +958,8 @@ type
     FTreeBuf: Cardinal;
     FTreeData: array[0..MAX_TREES * TREE_FLOATS - 1] of Single;
     FTreeCount: Integer;
+    FFxDirty: Boolean;
+    FTreesDirty: Boolean;
     { 4x4x4 brick occupancy SSBO (binding 14), maintained by PLAN / PHYSICS
       and read by the render DDA; rebuilt once per world switch. }
     FBrickBuf: Cardinal;
@@ -1253,6 +1299,8 @@ type
     { Executes a command-bar button id against the game layer (immediate
       actions and pick-mode orders at the resolved 3D pick). Worker side. }
     procedure ExecuteCmdBar(ID: Integer);
+    { Creates the cached overlay Skia objects on first use (worker thread). }
+    procedure EnsureOverlayCache;
     procedure DrawHUD(const ACanvas: ISkCanvas; ViewW, ViewH: Integer);
     { True when an enemy unit stands on a fog-of-war cell the player has
       not actively sighted (visibility value below 2) - the overlay marks
@@ -1369,6 +1417,8 @@ const
   GL_OUT_OF_MEMORY = $0505;
   { SSBO size limit queried via glGetInteger64v (GL_MAX_SHADER_STORAGE_BLOCK_SIZE) }
   GL_MAX_SHADER_STORAGE_BLOCK_SIZE = $90D0;
+  { Texture size limit queried via glGetIntegerv (render preset clamp) }
+  GL_MAX_TEXTURE_SIZE = $0D33;
   CLAIM_NONE_VALUE = Cardinal($FFFFFFFF);
   SIDEBAR_WIDTH = 168.0;
   INFO_PANEL_MAX_W = 460.0;
@@ -1468,6 +1518,8 @@ type
   PFNWGLCREATECONTEXTATTRIBSARBPROC = function(hDC: HDC; hShareContext: HGLRC; const attribList: PInteger): HGLRC; stdcall;
 
   PFNGLGETINTEGER64VPROC = procedure(pname: Cardinal; params: PInt64); stdcall;
+
+  PFNGLGETINTEGERVPROC = procedure(pname: Cardinal; params: PInteger); stdcall;
 
   PFNGLCREATESHADERPROC = function(shaderType: Cardinal): Cardinal; stdcall;
 
@@ -1611,6 +1663,7 @@ var
   glBindImageTexture: PFNGLBINDIMAGETEXTUREPROC;
   glActiveTexture: PFNGLACTIVETEXTUREPROC;
   glGetInteger64v: PFNGLGETINTEGER64VPROC;
+  glGetIntegerv: PFNGLGETINTEGERVPROC;
 
 var
   { Invariant '.' decimal settings for the JSON export floats - built once
@@ -1790,6 +1843,8 @@ begin
   FLookX := 0;
   FLookY := 0;
   FLookZ := 0;
+  FFxDirty := True;
+  FTreesDirty := True;
 
   FVoxels[0] := 0;
   FVoxels[1] := 0;
@@ -1801,6 +1856,7 @@ begin
   FPickBuf := 0;
   FPickPBOs[0] := 0;
   FPickPBOs[1] := 0;
+  FPickPBOs[2] := 0;
   FGridIndex := 0;
   FBlastIndex := 0;
   FFrame := 0;
@@ -1811,11 +1867,13 @@ begin
   FTexHeight := 0;
   FPBOs[0] := 0;
   FPBOs[1] := 0;
+  FPBOs[2] := 0;
   FPBOSize := 0;
   FPBOIndex := 0;
-  FPBOHasData := False;
+  FPBOFilled := 0;
 
-  FPickHasData := False;
+  FPickFilled := 0;
+
   FPickIndex := 0;
   FPickMode := 0;
   FPickX := 0;
@@ -1831,6 +1889,8 @@ begin
   FViewH := 0;
   FSimLastW := 0;
   FSimLastH := 0;
+  FRenderResIndex := RENDER_RES_DEFAULT;
+  FGLMaxTexSize := 0;
   FGPUFrameCount := 0;
   FOverUI := True;
   FShowInfoPanel := False;   // the info / FPS banner starts hidden
@@ -2008,6 +2068,7 @@ begin
   FSettings.RenderStyle := 0;
   FSettings.WeatherMode := 0;
   FSettings.FpsCap := 60;   // default render rate limit (Settings tab)
+  TargetFPS := FSettings.FpsCap;
   FSettings.MaxUnitsPerSide := 256;   // symmetric army cap (Settings tab)
   { Fullscreen mirror starts windowed; the toggle flips it on the main
     thread and the host form follows through OnFullscreenToggle. }
@@ -2026,16 +2087,20 @@ begin
   FOccTex := 0;
   FHeightPBOs[0] := 0;
   FHeightPBOs[1] := 0;
+  FHeightPBOs[2] := 0;
   FSurfPBOs[0] := 0;
   FSurfPBOs[1] := 0;
+  FSurfPBOs[2] := 0;
   FBedPBOs[0] := 0;
   FBedPBOs[1] := 0;
+  FBedPBOs[2] := 0;
   FHeightPBOIndex := 0;
   FSurfPBOIndex := 0;
   FBedPBOIndex := 0;
-  FHeightHasData := False;
-  FSurfHasData := False;
-  FBedHasData := False;
+  FHeightFilled := 0;
+  FSurfFilled := 0;
+  FBedFilled := 0;
+
   FHeightValid := False;
   FMinimapImage := nil;
   FMinimapDirty := True;
@@ -2216,6 +2281,7 @@ var
   TempCtx: hglrc;
   wglCreateContextAttribsARB: PFNWGLCREATECONTEXTATTRIBSARBPROC;
   ZeroVal: Cardinal;
+  MaxTex: Integer;
 begin
   if FGLInitialized then
     Exit(True);
@@ -2290,6 +2356,17 @@ begin
       glActiveTexture := GetProcAddress(LoadLibrary('opengl32.dll'), 'glActiveTexture');
     // glGetInteger64v (GL 3.0+): optional loader for the SSBO size limit query
     glGetInteger64v := wglGetProcAddress('glGetInteger64v');
+    // glGetIntegerv (GL 1.0): render preset clamp against GL_MAX_TEXTURE_SIZE
+    glGetIntegerv := wglGetProcAddress('glGetIntegerv');
+    if not Assigned(glGetIntegerv) then
+      glGetIntegerv := GetProcAddress(LoadLibrary('opengl32.dll'), 'glGetIntegerv');
+    if Assigned(glGetIntegerv) then
+    begin
+      MaxTex := 0;
+      glGetIntegerv(GL_MAX_TEXTURE_SIZE, @MaxTex);
+      if MaxTex > 0 then
+        FGLMaxTexSize := MaxTex;
+    end;
     if not Assigned(glDispatchCompute) or not Assigned(glBindImageTexture) then
       raise Exception.Create('OpenGL 4.3 Compute Shader nicht unterstuetzt');
     if not Assigned(glMapBufferRange) or not Assigned(glUnmapBuffer) then
@@ -2422,7 +2499,10 @@ begin
     CreateZeroSSBO(FPickBuf, PICK_DATA_BYTES, ZeroVal);
 
     // CPU blast queue of the game layer (binding 8) + unit voxel stamps
-    // (binding 9), both re-uploaded every simulation tick.
+    // (binding 9), both re-uploaded every simulation tick: the buffers are
+    // preallocated at the caps below and every tick uploads only the active
+    // prefix through glBufferSubData - the shaders bound their reads by the
+    // count header / count uniform, so the stale tail is never read.
     glGenBuffers(1, @FCpuBlastBuf);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FCpuBlastBuf);
     glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt((1 + MAX_CPU_BLASTS * 3) * 4), nil, GL_DYNAMIC_COPY);
@@ -2478,10 +2558,12 @@ begin
     glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(((FGridX + 3) div 4) * ((FGridY + 3) div 4) * ((FGridZ + 3) div 4)) * 4, nil, GL_DYNAMIC_COPY);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BRICK_OCC_BINDING, FBrickBuf);
     ResetBrickOccupancy;
-    // Fog of war grid (visibility states 0/1/2 per coarse cell)
+    // Fog of war grid (visibility states 0/1/2 per coarse cell), sized for
+    // the active world preset; ApplyWorldSize reallocates it on preset
+    // switches and every tick uploads the prefix through glBufferSubData.
     glGenBuffers(1, @FFogBuf);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FFogBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, 4, nil, GL_DYNAMIC_COPY);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(((FGridX + FOG_CELL - 1) div FOG_CELL) * ((FGridZ + FOG_CELL - 1) div FOG_CELL)) * 4, nil, GL_DYNAMIC_COPY);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 12, FFogBuf);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
@@ -2492,12 +2574,16 @@ begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
     // Pick readback PBO ping-pong (tiny 32-byte transfers)
-    glGenBuffers(2, @FPickPBOs[0]);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, FPickPBOs[0]);
-    glBufferData(GL_PIXEL_PACK_BUFFER, PICK_DATA_BYTES, nil, GL_STREAM_READ);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, FPickPBOs[1]);
-    glBufferData(GL_PIXEL_PACK_BUFFER, PICK_DATA_BYTES, nil, GL_STREAM_READ);
+    glGenBuffers(3, @FPickPBOs[0]);
+    for MaxTex := 0 to 2 do
+    begin
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, FPickPBOs[MaxTex]);
+      glBufferData(GL_PIXEL_PACK_BUFFER, PICK_DATA_BYTES, nil, GL_STREAM_READ);
+    end;
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    FPickIndex := 0;
+    FPickFilled := 0;
+
 
     FGLInitialized := True;
     Result := True;
@@ -2584,8 +2670,9 @@ begin
           glDeleteBuffers(2, @FBlastQueue[0]);
         if FPickBuf <> 0 then
           glDeleteBuffers(1, @FPickBuf);
-        if (FPickPBOs[0] <> 0) or (FPickPBOs[1] <> 0) then
-          glDeleteBuffers(2, @FPickPBOs[0]);
+        if (FPickPBOs[0] <> 0) or (FPickPBOs[1] <> 0) or (FPickPBOs[2] <> 0) then
+          glDeleteBuffers(3, @FPickPBOs[0]);
+
         if FCpuBlastBuf <> 0 then
           glDeleteBuffers(1, @FCpuBlastBuf);
         if FUnitStampBuf <> 0 then
@@ -2616,14 +2703,15 @@ begin
           glDeleteTextures(1, @FBedTex);
         if FOccTex <> 0 then
           glDeleteTextures(1, @FOccTex);
-        if (FHeightPBOs[0] <> 0) or (FHeightPBOs[1] <> 0) then
-          glDeleteBuffers(2, @FHeightPBOs[0]);
-        if (FSurfPBOs[0] <> 0) or (FSurfPBOs[1] <> 0) then
-          glDeleteBuffers(2, @FSurfPBOs[0]);
-        if (FBedPBOs[0] <> 0) or (FBedPBOs[1] <> 0) then
-          glDeleteBuffers(2, @FBedPBOs[0]);
-        if (FPBOs[0] <> 0) or (FPBOs[1] <> 0) then
-          glDeleteBuffers(2, @FPBOs[0]);
+        if (FHeightPBOs[0] <> 0) or (FHeightPBOs[1] <> 0) or (FHeightPBOs[2] <> 0) then
+          glDeleteBuffers(3, @FHeightPBOs[0]);
+        if (FSurfPBOs[0] <> 0) or (FSurfPBOs[1] <> 0) or (FSurfPBOs[2] <> 0) then
+          glDeleteBuffers(3, @FSurfPBOs[0]);
+        if (FBedPBOs[0] <> 0) or (FBedPBOs[1] <> 0) or (FBedPBOs[2] <> 0) then
+          glDeleteBuffers(3, @FBedPBOs[0]);
+        if (FPBOs[0] <> 0) or (FPBOs[1] <> 0) or (FPBOs[2] <> 0) then
+          glDeleteBuffers(3, @FPBOs[0]);
+
         if FOutputTex <> 0 then
           glDeleteTextures(1, @FOutputTex);
         wglMakeCurrent(0, 0);
@@ -2665,22 +2753,23 @@ begin
   // (Re)create the two PBOs used for the async glGetTexImage readback.
   // The first frame shows the zeroed CPU
   // buffer while the first PBO transfer is still in flight.
-  for I := 0 to 1 do
+  for I := 0 to 2 do
     if FPBOs[I] <> 0 then
       glDeleteBuffers(1, @FPBOs[I]);
   FPBOs[0] := 0;
   FPBOs[1] := 0;
-  glGenBuffers(2, @FPBOs[0]);
+  FPBOs[2] := 0;
+  glGenBuffers(3, @FPBOs[0]);
   NewSize := NativeInt(W) * NativeInt(H) * 4;
   FPBOSize := NewSize;
-  for I := 0 to 1 do
+  for I := 0 to 2 do
   begin
     glBindBuffer(GL_PIXEL_PACK_BUFFER, FPBOs[I]);
     glBufferData(GL_PIXEL_PACK_BUFFER, NewSize, nil, GL_STREAM_READ);
   end;
   glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
   FPBOIndex := 0;
-  FPBOHasData := False;
+  FPBOFilled := 0;
 end;
 { =============================================================================
   COMMAND LIST (worker thread only)
@@ -4447,9 +4536,9 @@ begin
   // ---- 1. Async readbacks (R8UI W*Z each, written one tick ago) ------------
   // Heightmap: topmost solid voxel per column. SurfaceMap: the material id
   // of that voxel (colours the minimap by the real terrain material).
-  if FHeightHasData and (Length(FHeightMap) >= FGridX * FGridZ) then
+  if (FHeightFilled >= 2) and (Length(FHeightMap) >= FGridX * FGridZ) then
   begin
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, FHeightPBOs[FHeightPBOIndex xor 1]);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, FHeightPBOs[(FHeightPBOIndex + 1) mod 3]);
     Mapped := glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, NativeInt(Int64(FGridX) * FGridZ), GL_MAP_READ_BIT);
     if Mapped <> nil then
     begin
@@ -4460,9 +4549,9 @@ begin
     end;
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
   end;
-  if FSurfHasData and (Length(FSurfaceMap) >= FGridX * FGridZ) then
+  if (FSurfFilled >= 2) and (Length(FSurfaceMap) >= FGridX * FGridZ) then
   begin
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, FSurfPBOs[FSurfPBOIndex xor 1]);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, FSurfPBOs[(FSurfPBOIndex + 1) mod 3]);
     Mapped := glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, NativeInt(Int64(FGridX) * FGridZ), GL_MAP_READ_BIT);
     if Mapped <> nil then
     begin
@@ -4472,12 +4561,24 @@ begin
     end;
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
   end;
+  if (FBedFilled >= 2) and (Length(FBedMap) >= FGridX * FGridZ) then
+  begin
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, FBedPBOs[(FBedPBOIndex + 1) mod 3]);
+    Mapped := glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, NativeInt(Int64(FGridX) * FGridZ), GL_MAP_READ_BIT);
+    if Mapped <> nil then
+    begin
+      System.Move(Mapped^, FBedMap[0], FGridX * FGridZ);
+      glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    end;
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+  end;
+
   { Water bed Y rides the same one-tick delay as the heightmap: it completes
     the per-column triple (surface Y, material, bed Y) the A* water rules
     read. }
-  if FBedHasData and (Length(FBedMap) >= FGridX * FGridZ) then
+  if (FBedFilled >= 2) and (Length(FBedMap) >= FGridX * FGridZ) then
   begin
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, FBedPBOs[FBedPBOIndex xor 1]);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, FBedPBOs[(FBedPBOIndex + 1) mod 3]);
     Mapped := glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, NativeInt(Int64(FGridX) * FGridZ), GL_MAP_READ_BIT);
     if Mapped <> nil then
     begin
@@ -4634,7 +4735,7 @@ begin
   if FCmdCount > 0 then
   begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FCmdBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(MAX_COMMANDS * CMD_FIELD_COUNT * 4), @FCmdData[0], GL_DYNAMIC_COPY);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, NativeInt(FCmdCount * CMD_FIELD_COUNT * 4), @FCmdData[0]);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 
@@ -4739,52 +4840,87 @@ begin
   glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
 
   // ---- 14. Queue the heightmap + surface readbacks into PBOs (async) ---------
-  glBindTexture(GL_TEXTURE_2D, FHeightTex);
-  glBindBuffer(GL_PIXEL_PACK_BUFFER, FHeightPBOs[FHeightPBOIndex]);
-  glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nil);
-  glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-  glBindTexture(GL_TEXTURE_2D, 0);
-  FHeightPBOIndex := FHeightPBOIndex xor 1;
-  FHeightHasData := True;
+  if FHeightPBOs[FHeightPBOIndex] <> 0 then
+  begin
+    glBindTexture(GL_TEXTURE_2D, FHeightTex);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, FHeightPBOs[FHeightPBOIndex]);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nil);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    FHeightPBOIndex := (FHeightPBOIndex + 1) mod 3;
+    if FHeightFilled < 2 then
+      Inc(FHeightFilled);
+  end;
+
   // surface material id of the same topmost voxel (minimap colours)
-  glBindTexture(GL_TEXTURE_2D, FSurfaceTex);
-  glBindBuffer(GL_PIXEL_PACK_BUFFER, FSurfPBOs[FSurfPBOIndex]);
-  glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nil);
-  glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-  glBindTexture(GL_TEXTURE_2D, 0);
-  FSurfPBOIndex := FSurfPBOIndex xor 1;
-  FSurfHasData := True;
+  if FSurfPBOs[FSurfPBOIndex] <> 0 then
+  begin
+    glBindTexture(GL_TEXTURE_2D, FSurfaceTex);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, FSurfPBOs[FSurfPBOIndex]);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nil);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    FSurfPBOIndex := (FSurfPBOIndex + 1) mod 3;
+    if FSurfFilled < 2 then
+      Inc(FSurfFilled);
+  end;
+
   // water bed Y of the column (A* water-depth rules)
-  glBindTexture(GL_TEXTURE_2D, FBedTex);
-  glBindBuffer(GL_PIXEL_PACK_BUFFER, FBedPBOs[FBedPBOIndex]);
-  glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nil);
-  glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-  glBindTexture(GL_TEXTURE_2D, 0);
-  FBedPBOIndex := FBedPBOIndex xor 1;
-  FBedHasData := True;
+  if FBedPBOs[FBedPBOIndex] <> 0 then
+  begin
+    glBindTexture(GL_TEXTURE_2D, FBedTex);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, FBedPBOs[FBedPBOIndex]);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nil);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    FBedPBOIndex := (FBedPBOIndex + 1) mod 3;
+    if FBedFilled < 2 then
+      Inc(FBedFilled);
+  end;
+
+
 
   // ---- 15. Fog of war grid (coarse visibility from the friendly units) ----
   UpdateFogGrid;
-
+  FFxDirty := True;
+  FTreesDirty := True;
   Inc(FFrame);
   glUseProgram(0);
 end;
 
 procedure TSkiaCatlingCommando3D.RenderFrame(const ATime: Double; ViewW, ViewH, SimW, SimH: Integer);
+type
+  TFnFenceSync = function(Condition, Flags: Cardinal): Pointer; stdcall;
+  TFnClientWaitSync = function(Sync: Pointer; Flags: Cardinal; Timeout: UInt64): Cardinal; stdcall;
+  TFnDeleteSync = procedure(Sync: Pointer); stdcall;
+const
+  SYNC_GPU_COMMANDS_COMPLETE = $9117;
+  ALREADY_SIGNALED = $911A;
+  CONDITION_SATISFIED = $911C;
+{$J+}
+  SyncLoaded: Boolean = False;
+  FnFenceSync: TFnFenceSync = nil;
+  FnClientWaitSync: TFnClientWaitSync = nil;
+  FnDeleteSync: TFnDeleteSync = nil;
+  ImgFences: array[0..2] of Pointer = (nil, nil, nil);
+{$J-}
 var
   Mapped: Pointer;
   WritePBO: Cardinal;
+  ReadSlot: Integer;
+  CanReadImg: Boolean;
+  WaitRes: Cardinal;
   Eye, Fwd, Right, UpV: TVec3;
   TanY, MX, MY: Single;
   PickX, PickY, PickActive, CursorVis: Integer;
   CX, CY, CZ: Integer;
   CurWX, CurWY, CurWZ, CurR: Single;
-  TB: TPowderToolbar;
+  Bar: TPowderToolbar;
   BR, GL: Integer;
   MatC: TMaterialType;
   InfoRect: TRectF;
   SideLocal: Boolean;
-  CmdKinds: Integer;   // selected-kind mirror for the command bar layout
+  CmdKinds: Integer;
   CmdL: TCmdBarLayout;
   MM: TRectF;
   NightV: Single;
@@ -4793,31 +4929,50 @@ var
   SettingsLocal: TCommandSettings;
   CameraDelta: Single;
 begin
-  wglMakeCurrent(FDummyDC, FGLContext);
+  if wglGetCurrentContext <> FGLContext then
+    wglMakeCurrent(FDummyDC, FGLContext);
+  if not SyncLoaded then
+  begin
+    SyncLoaded := True;
+    @FnFenceSync := wglGetProcAddress('glFenceSync');
+    @FnClientWaitSync := wglGetProcAddress('glClientWaitSync');
+    @FnDeleteSync := wglGetProcAddress('glDeleteSync');
+  end;
   EnsureOutputTexture(SimW, SimH);
 
-  // No world yet (the very first frame runs before the first tick has
-  // applied the world preset): nothing to render from.
   if FOccTex = 0 then
     Exit;
 
-  // ---- Async readback of the PREVIOUS frame's image PBO --------------------
-  if FPBOHasData then
+  if FPBOFilled >= 2 then
   begin
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, FPBOs[FPBOIndex xor 1]);
-    Mapped := glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, FPBOSize, GL_MAP_READ_BIT);
-    if Mapped <> nil then
+    ReadSlot := (FPBOIndex + 1) mod 3;
+    CanReadImg := True;
+    if (ImgFences[ReadSlot] <> nil) and Assigned(FnClientWaitSync) then
     begin
-      System.Move(Mapped^, Pointer(FPixelBuffer)^, FPBOSize);
-      glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+      WaitRes := FnClientWaitSync(ImgFences[ReadSlot], 0, 0);
+      CanReadImg := (WaitRes = ALREADY_SIGNALED) or (WaitRes = CONDITION_SATISFIED);
+      if CanReadImg and Assigned(FnDeleteSync) then
+      begin
+        FnDeleteSync(ImgFences[ReadSlot]);
+        ImgFences[ReadSlot] := nil;
+      end;
     end;
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    if CanReadImg then
+    begin
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, FPBOs[ReadSlot]);
+      Mapped := glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, FPBOSize, GL_MAP_READ_BIT);
+      if Mapped <> nil then
+      begin
+        System.Move(Mapped^, Pointer(FPixelBuffer)^, FPBOSize);
+        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+      end;
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    end;
   end;
 
-  // ---- Async readback of the PREVIOUS frame's mouse pick -------------------
-  if FPickHasData then
+  if FPickFilled >= 2 then
   begin
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, FPickPBOs[FPickIndex xor 1]);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, FPickPBOs[(FPickIndex + 1) mod 3]);
     Mapped := glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, PICK_DATA_BYTES, GL_MAP_READ_BIT);
     if Mapped <> nil then
     begin
@@ -4828,9 +4983,6 @@ begin
     UpdatePickFromData;
   end;
 
-  // ---- Orbit camera: ease toward the input target values -----------------
-  // The main thread only moves the targets (yaw / pitch / distance /
-  // look-at); the eased actuals below make every input feel gentle.
   FParamLock.Acquire;
   try
     FYaw := FYaw + (FYawTgt - FYaw) * 0.22;
@@ -4839,24 +4991,14 @@ begin
     FLookX := FLookX + (FTargetX - FLookX) * 0.22;
     FLookY := FLookY + (FTargetY - FLookY) * 0.22;
     FLookZ := FLookZ + (FTargetZ - FLookZ) * 0.22;
-    { Dynamic render scale: while an orbit drag, pan or wheel zoom is
-      actively moving (or the eased camera still catches up with a target),
-      the frame renders at 0.75x per axis; a camera at rest returns to
-      1.0x immediately. }
     CameraDelta := Abs(FYawTgt - FYaw) + Abs(FPitchTgt - FPitch) + Abs(FDistTgt - FDist) + Abs(FTargetX - FLookX) + Abs(FTargetY - FLookY) + Abs(FTargetZ - FLookZ);
     if (ATime - FCameraLastMove) < 0.25 then
-      CameraDelta := CameraDelta + 1.0;   // fresh input outweighs the ease
+      CameraDelta := CameraDelta + 1.0;
     FCameraMoving := CameraDelta > 0.0035;
   finally
     FParamLock.Release;
   end;
 
-  // ---- Camera (orbit, or the helicopter cockpit view in Heli mode) ------
-  // a DIRECTLY CONTROLLED unit (FControlledUnitIdx >= 0) outranks both -
-  // the chase camera follows Pos + Heading of the unit. The INTERIOR
-  // cycle state (FControlCam = 2) instead locks the first-person cockpit
-  // of the controlled heli, and FMode sbmHeli keeps the cockpit for the
-  // start heli.
   if (FControlCam = 2) or (not ComputeChaseCamera(Eye, Fwd, Right, UpV)) then
   begin
     if (FControlCam = 2) or (FMode = sbmHeli) then
@@ -4871,12 +5013,9 @@ begin
   TanY := Tan(CAMERA_FOV_Y * 0.5);
   FCamTanY := TanY;
   FCamTanX := TanY * SimW / Max(SimH, 1);
-  { Audio listener mirror of the render camera (VOXEL coordinates + the
-    horizontal right vector): every spatialized sound of the game layer
-    measures its distance and stereo pan against this position. }
   FGame.SetAudioListener((Eye.X - FBoxMinX) / VOXEL_WORLD, (Eye.Y - FBoxMinY) / VOXEL_WORLD, (Eye.Z - FBoxMinZ) / VOXEL_WORLD, Right.X, Right.Z);
 
-  TB := ComputeToolbar(ViewW, ViewH);
+  Bar := ComputeToolbar(ViewW, ViewH);
   FParamLock.Acquire;
   try
     MX := FMousePos.X;
@@ -4894,33 +5033,20 @@ begin
     MM := RectF(0, 0, 0, 0)
   else
     MM := MinimapRect(ViewW, ViewH);
-  { The command bar rect deactivates the 3D pick while the cursor hovers
-    it, exactly like the sidebar - a release over the bar never resolves a
-    stale field pick. The layout reads the shared prop bar mirrors, so the
-    call runs under the param lock. }
   FParamLock.Acquire;
   try
     CmdL := ComputeCmdBar(ViewW, ViewH, CmdKinds);
+    FFrameCmdBar := CmdL;
   finally
     FParamLock.Release;
   end;
-  { Hidden banner = no hit blocking: its rect stops swallowing field
-    clicks while the info panel is switched off. }
-  FOverUI := (MX < 0) or (MY < 0) or (MX > ViewW) or (MY > ViewH) or TB.BarRect.Contains(PointF(MX, MY)) or (FShowInfoPanel and InfoRect.Contains(PointF(MX, MY))) or ((MM.Width > 0) and MM.Contains(PointF(MX, MY))) or ((CmdL.Count > 0) and CmdL.BarRect.Contains(PointF(MX, MY)));
-  // Mouse position in simulation pixels (exact pick pixel)
+  FOverUI := (MX < 0) or (MY < 0) or (MX > ViewW) or (MY > ViewH) or Bar.BarRect.Contains(PointF(MX, MY)) or (FShowInfoPanel and InfoRect.Contains(PointF(MX, MY))) or ((MM.Width > 0) and MM.Contains(PointF(MX, MY))) or ((CmdL.Count > 0) and CmdL.BarRect.Contains(PointF(MX, MY)));
   PickX := ClampI(Trunc(MX * SimW / Max(ViewW, 1)), 0, SimW - 1);
   PickY := ClampI(Trunc(MY * SimH / Max(ViewH, 1)), 0, SimH - 1);
-  // Picking is active while the cursor is over the 3D area (not the toolbar)
   if not FOverUI then
     PickActive := 1
   else
     PickActive := 0;
-  // 3D cursor preview sphere at the paint centre. The round brush ring
-  // ONLY appears while actually painting / spawning materials - it stays
-  // hidden in Mortar and Heli mode (their own crosshair / cockpit is shown),
-  // in the interior cockpit view, while the Select tool is armed (the
-  // box-select replaces painting) and in the dig tool mode (the cyan drag
-  // preview replaces it).
   CursorVis := 0;
   CurWX := 0;
   CurWY := 0;
@@ -4934,17 +5060,9 @@ begin
     CurWZ := FBoxMinZ + (CZ + 0.5) * VOXEL_WORLD;
   end;
 
-  { Living units are drawn by their procedural SDFs and stamp NO voxels into
-    the grid, so there is no persistent armor subset to re-apply; the
-    remaining armor records are the ONE-SHOT debris cubes of KillUnit, which
-    are applied exactly once per tick (re-stamping them every render frame
-    would resurrect cubes that already trickled away). The full stamp list
-    is uploaded once per simulation tick by UploadGameBuffers. }
-
   glUseProgram(FRenderProgram);
   glBindImageTexture(0, FOutputTex, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA8);
   glBindImageTexture(1, FOccTex, 0, 1, 0, GL_READ_ONLY, GL_R8UI);
-  { Brick occupancy mask rides binding 14 into the raymarcher. }
   if FBrickBuf <> 0 then
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BRICK_OCC_BINDING, FBrickBuf);
   glUniform2f(FLocR_Res, SimW, SimH);
@@ -4961,40 +5079,16 @@ begin
   glUniform1f(FLocR_CursorRadius, CurR);
   glUniform1i(FLocR_CursorVisible, CursorVis);
   glUniform3i(FLocR_Grid, FGridX, FGridY, FGridZ);
-  { Culling uniforms.
-    uMaxActiveY - every ray is clipped against the box
-      (0,0,0)..(uGridDim.x, uMaxActiveY, uGridDim.z)
-    so rays above the tallest structure exit immediately. The value is the
-    current max terrain/build/unit height + 4 voxels of headroom, at least
-    24, clamped to the grid height. It is recomputed cheaply from the
-    heightmap every frame (max over sampled columns) plus the heli altitudes.
-    tMax - the raymarch distance limit: 320.0, on big maps at most 380.0,
-    with a soft 40-voxel fade into the background so 1024+ worlds do not
-    raymarch to the horizon. }
   UpdateMaxActiveY;
-  { Tick interpolation factor for the smooth sub-tick unit transforms:
-    the fraction of the current tick interval already accumulated (0 = the
-    state right after the last simulation tick, 1 = the next one is due). }
   UploadSdfUnits(Eye, Fwd, ClampF(FTickAccum / TICK_INTERVAL, 0.0, 1.0));
-  { Track marks + dust puffs of the game layer ring buffers ride their own
-    FX SSBO (binding 11) into SRC_RENDER every frame. }
   UploadFxBuffers;
-  { Radial point flashes + hybrid SDF tree canopies. }
   UploadFlashes;
   UploadTrees;
-  { Active projectile positions / velocities / kinds / ages: the render pass
-    shades the soft volumetric fire trails from them (binding 15). }
   UploadProjTrails;
-  { Optional .glb soldier models: the per-frame transform records of the
-    living modelled soldiers (the splat pass runs after the main render
-    dispatch below). }
   UploadModels(Eye, Fwd, ClampF(FTickAccum / TICK_INTERVAL, 0.0, 1.0));
   glUniform1i(FLocR_MaxActiveY, FMaxActiveY);
   glUniform1f(FLocR_TMax, FTMax);
   glUniform1i(FLocR_UnitCount, FSdfUnitCount);
-  { Biome night flag: the night biome seed drives TimeOfDay to 23.0 h so
-      duskFactorOf carries the night lighting; the fog of war follows the
-      Settings tab (off in the calm Only Build sandbox regardless). }
   if FMapBiome = 2 then
     NightV := 1.0
   else
@@ -5012,10 +5106,6 @@ begin
   glUniform1f(FLocR_Night, NightV);
   glUniform1i(FLocR_Biome, FMapBiome);
   glUniform1i(FLocR_FogActive, FogOn);
-  { Time-of-day lighting + cloud toggle of the Settings tab. uCloudFade is
-    the EASED 0..1 visibility of the whole cloud section: the worker
-    relaxes toward the boolean toggle so switching clouds on / off fades
-    the layer in and out over a few frames instead of popping. }
   glUniform1f(FLocR_TimeOfDay, SettingsLocal.TimeOfDay);
   if SettingsLocal.ShowClouds then
   begin
@@ -5030,11 +5120,7 @@ begin
       FCloudFade := Max(0.0, FCloudFade - 0.06);
   end;
   glUniform1f(FLocR_CloudFade, FCloudFade);
-  { Visual style selector (0 voxel / 1 brick / 2 clay) of the Settings tab. }
   glUniform1i(FLocR_RenderStyle, EnsureRange(SettingsLocal.RenderStyle, 0, 2));
-  { Weather mode resolves to the shader value (0 clear / 1 rain / 2 snow):
-    Auto derives rain for grassland and snow for the snow biome, and the
-    other three modes pin one fixed overlay. }
   WeatherV := ResolveWeather;
   glUniform1i(FLocR_Weather, WeatherV);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FVoxels[FGridIndex]);
@@ -5046,42 +5132,46 @@ begin
   if FBrickBuf <> 0 then
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, FBrickBuf);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, FProjTrailBuf);
+
   glDispatchCompute((SimW + 15) div 16, (SimH + 15) div 16, 1);
 
   glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT or GL_SHADER_STORAGE_BARRIER_BIT or GL_TEXTURE_FETCH_BARRIER_BIT);
-  { GROUNDED CONTACT SHADOWS: the soft ellipses darken the finished image
-    beneath every living unit (height-scaled alpha, offset against the
-    sun of the time of day), before the model splats draw over them. }
   UploadShadows(Eye, Fwd);
-  RunShadowPass(Eye, Fwd, Right, UpV, SimW, SimH, SettingsLocal.TimeOfDay);
-  { Optional .glb soldier models: the point splats blend into the finished
-    image (depth-tested against the voxel terrain through the heightmap
-    image), so the pass runs after the main render wrote it and before
-    the image readback below. }
+  if FShadowCount > 0 then
+    RunShadowPass(Eye, Fwd, Right, UpV, SimW, SimH, SettingsLocal.TimeOfDay);
   if FModelSplatTotal > 0 then
     RunModelSplatPass(Eye, Fwd, Right, UpV, SimW, SimH, FogOn, ATime);
 
-  // ---- Queue the pick readback into a PBO -----------------------------------
   glBindBuffer(GL_COPY_READ_BUFFER, FPickBuf);
   glBindBuffer(GL_COPY_WRITE_BUFFER, FPickPBOs[FPickIndex]);
   glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, PICK_DATA_BYTES);
   glBindBuffer(GL_COPY_READ_BUFFER, 0);
   glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
-  FPickHasData := True;
-  FPickIndex := FPickIndex xor 1;
+  FPickIndex := (FPickIndex + 1) mod 3;
+  if FPickFilled < 2 then
+    Inc(FPickFilled);
 
-  // ---- Issue async glGetTexImage into the WRITE PBO (liquid pattern) --------
+  if (ImgFences[FPBOIndex] <> nil) and Assigned(FnDeleteSync) then
+  begin
+    FnDeleteSync(ImgFences[FPBOIndex]);
+    ImgFences[FPBOIndex] := nil;
+  end;
   WritePBO := FPBOs[FPBOIndex];
   glBindBuffer(GL_PIXEL_PACK_BUFFER, WritePBO);
   glBindTexture(GL_TEXTURE_2D, FOutputTex);
   glGetTexImage(GL_TEXTURE_2D, 0, GL_BGRA, GL_UNSIGNED_BYTE, nil);
   glBindTexture(GL_TEXTURE_2D, 0);
   glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+  if Assigned(FnFenceSync) then
+    ImgFences[FPBOIndex] := FnFenceSync(SYNC_GPU_COMMANDS_COMPLETE, 0);
 
-  FPBOIndex := FPBOIndex xor 1;
-  FPBOHasData := True;
+  FPBOIndex := (FPBOIndex + 1) mod 3;
+  if FPBOFilled < 2 then
+    Inc(FPBOFilled);
   glUseProgram(0);
 end;
+
+
 { =============================================================================
   TOOLBAR LAYOUT + HIT-TESTING
   ComputeToolbar is a pure function of (W, H) so the main thread (mouse
@@ -5653,6 +5743,11 @@ begin
       windowed and borderless via the OnFullscreenToggle callback }
     AddButton(TPowderButtonKind.bkSetting, BTN_SET_FULLSCREEN, RectF(ContentX, Y, ContentX + ContentW, Y + RowH));
     Y := Y + RowH + GAP + 4;
+    { render resolution stepper row: [-] preset label [+] - the internal 3D
+      pass size, independent of the widget size }
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_RENDERRES_MINUS, RectF(ContentX, Y, ContentX + BRUSH_BTN_W, Y + RowH));
+    AddButton(TPowderButtonKind.bkSetting, BTN_SET_RENDERRES_PLUS, RectF(ContentX + ContentW - BRUSH_BTN_W, Y, ContentX + ContentW, Y + RowH));
+    Y := Y + RowH + GAP;
     { OpenRA block: the DOWNLOAD link row sits directly above the map
       loading row - the link opens the OpenRA maps catalogue
       https://resource.openra.net/maps/ in the browser, the row below
@@ -6109,8 +6204,12 @@ begin
   else if ID = BTN_SET_WEATHER_SNOW then
     FSettings.WeatherMode := 3
   else if (ID >= BTN_SET_FPS_FIRST) and (ID <= BTN_SET_FPS_LAST) then
-    // FPS selector row: pin the render rate to the clicked cell
-    FSettings.FpsCap := FPS_CAP_VALUES[ID - BTN_SET_FPS_FIRST]
+  begin
+    // FPS selector row: pin both the local cap and the worker thread target
+    FSettings.FpsCap := FPS_CAP_VALUES[ID - BTN_SET_FPS_FIRST];
+    TargetFPS := FSettings.FpsCap;
+  end
+
   else if ID = BTN_SET_INFOPANEL then
     // show / hide the info + FPS banner (hidden by default at startup)
     FShowInfoPanel := not FShowInfoPanel
@@ -6120,6 +6219,12 @@ begin
   else if ID = BTN_SET_MAXUNITS_PLUS then
     // units-per-side cap: one preset slot up the ladder (100..1000)
     FSettings.MaxUnitsPerSide := StepUnitCap(FSettings.MaxUnitsPerSide, 1)
+  else if ID = BTN_SET_RENDERRES_MINUS then
+    // render resolution: one preset down, stops at the smallest (no wrap)
+    FRenderResIndex := Max(0, FRenderResIndex - 1)
+  else if ID = BTN_SET_RENDERRES_PLUS then
+    // render resolution: one preset up, stops at the largest (no wrap)
+    FRenderResIndex := Min(RENDER_RES_COUNT - 1, FRenderResIndex + 1)
   else if ID = BTN_SET_FULLSCREEN then
   begin
     Frm := HostForm;
@@ -6310,9 +6415,10 @@ var
   TW: Single;
 begin
   TB := ComputeToolbar(ViewW, ViewH);
-  Paint := TSkPaint.Create(TSkPaintStyle.Fill);
-  Paint.AntiAlias := True;
-  Font := TSkFont.Create(TSkTypeface.MakeDefault, 9.5);
+  EnsureOverlayCache;
+  Paint := FOverlayPaint;
+  Paint.Style := TSkPaintStyle.Fill;
+  Font := FOverlayFont9Half;
   for I := 0 to TB.Count - 1 do
   begin
     Btn := TB.Buttons[I];
@@ -6377,9 +6483,10 @@ begin
   TB := ComputeToolbar(ViewW, ViewH);
   if TB.Count = 0 then
     Exit;
-  Paint := TSkPaint.Create(TSkPaintStyle.Fill);
-  Paint.AntiAlias := True;
-  Font := TSkFont.Create(TSkTypeface.MakeDefault, 10);
+  EnsureOverlayCache;
+  Paint := FOverlayPaint;
+  Paint.Style := TSkPaintStyle.Fill;
+  Font := FOverlayFont10;
   FParamLock.Acquire;
   try
     MX := FMousePos.X;
@@ -6448,7 +6555,7 @@ var
   TB: TPowderToolbar;
   Paint: ISkPaint;
   Font, SmallFont: ISkFont;
-  I, HoverID: Integer;
+  I, HoverID, ResIdx: Integer;
   MX, MY: Single;
   Btn: TPowderButton;
   S: TCommandSettings;
@@ -6461,13 +6568,15 @@ begin
   FParamLock.Acquire;
   try
     S := FSettings;
+    ResIdx := FRenderResIndex;
   finally
     FParamLock.Release;
   end;
-  Paint := TSkPaint.Create(TSkPaintStyle.Fill);
-  Paint.AntiAlias := True;
-  Font := TSkFont.Create(TSkTypeface.MakeDefault, 10.5);
-  SmallFont := TSkFont.Create(TSkTypeface.MakeDefault, 9);
+  EnsureOverlayCache;
+  Paint := FOverlayPaint;
+  Paint.Style := TSkPaintStyle.Fill;
+  Font := FOverlayFont10Half;
+  SmallFont := FOverlayFont9;
   FParamLock.Acquire;
   try
     MX := FMousePos.X;
@@ -6541,6 +6650,11 @@ begin
           Txt := '';
           Val := '';
         end;
+      BTN_SET_RENDERRES_MINUS, BTN_SET_RENDERRES_PLUS:
+        begin
+          Txt := '';
+          Val := '';
+        end;
       BTN_SET_TOD_MORNING:
         Txt := 'Morning';
       BTN_SET_TOD_DAY:
@@ -6602,13 +6716,13 @@ begin
       Paint.Color := $FFF2F6FC
     else
       Paint.Color := $FFE6ECF5;
-    if (Btn.ID = BTN_SET_CAMSPEED_MINUS) or (Btn.ID = BTN_SET_TOD_MINUS) or (Btn.ID = BTN_SET_MAXUNITS_MINUS) then
+    if (Btn.ID = BTN_SET_CAMSPEED_MINUS) or (Btn.ID = BTN_SET_TOD_MINUS) or (Btn.ID = BTN_SET_MAXUNITS_MINUS) or (Btn.ID = BTN_SET_RENDERRES_MINUS) then
     begin
       Txt := '-';
       TW := Font.MeasureText(Txt);
       ACanvas.DrawSimpleText(Txt, Btn.Rect.Left + (Btn.Rect.Width - TW) * 0.5, Btn.Rect.Top + (Btn.Rect.Height + 10) * 0.5, Font, Paint);
     end
-    else if (Btn.ID = BTN_SET_CAMSPEED_PLUS) or (Btn.ID = BTN_SET_TOD_PLUS) or (Btn.ID = BTN_SET_MAXUNITS_PLUS) then
+    else if (Btn.ID = BTN_SET_CAMSPEED_PLUS) or (Btn.ID = BTN_SET_TOD_PLUS) or (Btn.ID = BTN_SET_MAXUNITS_PLUS) or (Btn.ID = BTN_SET_RENDERRES_PLUS) then
     begin
       Txt := '+';
       TW := Font.MeasureText(Txt);
@@ -6645,10 +6759,10 @@ begin
       ACanvas.DrawSimpleText(Val, Btn.Rect.Right - TW - 8, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
     end;
   end;
-  { Value labels centred between the +/- buttons of the three slider rows:
-    camera speed (0.4..1.6), the time of day (0..24 h) and the symmetric
-    units-per-side cap (100..1000). The rows are located through their
-    button ids. }
+  { Value labels centred between the +/- buttons of the slider rows: camera
+    speed (0.4..1.6), the time of day (0..24 h), the symmetric units-per-side
+    cap (100..1000) and the render resolution preset. The rows are located
+    through their button ids. }
   for I := 0 to TB.Count - 1 do
   begin
     Btn := TB.Buttons[I];
@@ -6675,6 +6789,15 @@ begin
       Paint.Color := $FFE6ECF5;
       ACanvas.DrawSimpleText(Txt, Btn.Rect.Right + 4, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
     end
+    else if Btn.ID = BTN_SET_RENDERRES_MINUS then
+    begin
+      { internal 3D pass size (raymarch / shadow / model splats); the HUD
+        overlays stay at widget size }
+      Txt := format('Res %d x %d', [RENDER_RES_PRESETS[ResIdx][0], RENDER_RES_PRESETS[ResIdx][1]]);
+      TW := SmallFont.MeasureText(Txt);
+      Paint.Color := $FFE6ECF5;
+      ACanvas.DrawSimpleText(Txt, Btn.Rect.Right + 4, Btn.Rect.Top + (Btn.Rect.Height + 9) * 0.5, SmallFont, Paint);
+    end
     else if Btn.ID = BTN_SET_FPS_30 then
     begin
       { row caption above the FPS cells, centred over the whole row }
@@ -6686,6 +6809,35 @@ begin
   end;
 end;
 
+{ Creates the shared overlay Skia objects once; every overlay pass resets
+  the paint to Fill and sets its own colour / stroke state before drawing. }
+procedure TSkiaCatlingCommando3D.EnsureOverlayCache;
+begin
+  if FOverlayTypeface = nil then
+    FOverlayTypeface := TSkTypeface.MakeDefault;
+  if FOverlayPaint = nil then
+  begin
+    FOverlayPaint := TSkPaint.Create(TSkPaintStyle.Fill);
+    FOverlayPaint.AntiAlias := True;
+  end;
+  if FOverlayFont9 = nil then
+    FOverlayFont9 := TSkFont.Create(FOverlayTypeface, 9);
+  if FOverlayFont9Half = nil then
+    FOverlayFont9Half := TSkFont.Create(FOverlayTypeface, 9.5);
+  if FOverlayFont10 = nil then
+    FOverlayFont10 := TSkFont.Create(FOverlayTypeface, 10);
+  if FOverlayFont10Half = nil then
+    FOverlayFont10Half := TSkFont.Create(FOverlayTypeface, 10.5);
+  if FOverlayFont12 = nil then
+    FOverlayFont12 := TSkFont.Create(FOverlayTypeface, 12);
+  if FOverlayFont12Half = nil then
+    FOverlayFont12Half := TSkFont.Create(FOverlayTypeface, 12.5);
+  if FOverlayFont13 = nil then
+    FOverlayFont13 := TSkFont.Create(FOverlayTypeface, 13);
+  if FOverlayFont30 = nil then
+    FOverlayFont30 := TSkFont.Create(FOverlayTypeface, 30);
+end;
+
 procedure TSkiaCatlingCommando3D.DrawHUD(const ACanvas: ISkCanvas; ViewW, ViewH: Integer);
 var
   TB: TPowderToolbar;
@@ -6693,7 +6845,6 @@ var
   Btn: TPowderButton;
   Paint: ISkPaint;
   Font, SmallFont, MatFont: ISkFont;
-  Typeface: ISkTypeface;
   SelMat: TMaterialType;
   BR: Integer;
   MX, MY: Single;
@@ -6793,12 +6944,12 @@ begin
   SiloOK := FGame.SiloIntact(0);
   HoverID := HitTestToolbar(MX, MY, ViewW, ViewH);
 
-  Typeface := TSkTypeface.MakeDefault;
-  Font := TSkFont.Create(Typeface, 12);
-  SmallFont := TSkFont.Create(Typeface, 9);
-  MatFont := TSkFont.Create(Typeface, 12.5);
-  Paint := TSkPaint.Create(TSkPaintStyle.Fill);
-  Paint.AntiAlias := True;
+  EnsureOverlayCache;
+  Font := FOverlayFont12;
+  SmallFont := FOverlayFont9;
+  MatFont := FOverlayFont12Half;
+  Paint := FOverlayPaint;
+  Paint.Style := TSkPaintStyle.Fill;
 
   // ---- Info panel (shifts right when sidebar is docked left) -----------------
   { The banner is hidden unless the Settings toggle turned it on: nothing
@@ -7529,15 +7680,10 @@ begin
   // ---- bottom-centre unit command bar --------------------------------------
   // Visible while at least one own unit is selected, while a Build-tab
   // prop placement is armed, or while placed props are selected; hidden
-  // completely otherwise. The layout is the same function the main-thread
-  // hit test uses (both under the param lock), so button rects never
-  // diverge between the two threads.
-  FParamLock.Acquire;
-  try
-    CmdL := ComputeCmdBar(ViewW, ViewH, CmdSelKinds);
-  finally
-    FParamLock.Release;
-  end;
+  // completely otherwise.
+  { RenderFrame computed this frame's layout under the param lock; the
+    main-thread hit test derives the identical rects from FSharedSelKinds. }
+  CmdL := FFrameCmdBar;
   if CmdL.Count > 0 then
   begin
     { rounded dark background (alpha ~208 keeps the 3D field faintly
@@ -7612,6 +7758,8 @@ var
   Ticks: Integer;
   CapLocal: Integer;
   Throttled: Boolean;
+  ResIdx: Integer;
+  ResScale: Single;
 begin
   ViewW := Round(ADest.Width);
   ViewH := Round(ADest.Height);
@@ -7668,17 +7816,24 @@ begin
     Exit;
   end;
 
-  { Automatic simulation scaling for very large windows: a viewport past
-    the threshold renders at a 0.85x rest scale so angled voxel edges stay
-    crisp; the dynamic camera-motion scale (0.75x per axis strictly)
-    multiplies on top while the orbit / pan / zoom is actively moving,
-    returning to the rest scale at stand. }
-  SimW := ViewW;
-  SimH := ViewH;
-  if (ViewW > 1100) or (ViewH > 750) then
+  { Internal render resolution of the Settings tab: the raymarch, shadow and
+    model passes run at the chosen preset (clamped against GL_MAX_TEXTURE_SIZE
+    of the offscreen context) instead of the widget size, and the finished
+    frame is scaled into the viewport on composite. The camera tan-FOV pair
+    follows the target size, and the GPU pick pixel maps the mouse through
+    the same Sim/View ratio, so picks stay exact at any preset. The dynamic
+    camera-motion scale (0.75x per axis strictly) multiplies on top while the
+    orbit / pan / zoom is actively moving, returning to the preset at stand. }
+  FParamLock.Acquire;
+  ResIdx := FRenderResIndex;
+  FParamLock.Release;
+  SimW := RENDER_RES_PRESETS[ResIdx][0];
+  SimH := RENDER_RES_PRESETS[ResIdx][1];
+  if (FGLMaxTexSize > 0) and ((SimW > FGLMaxTexSize) or (SimH > FGLMaxTexSize)) then
   begin
-    SimW := Max(160, Round(ViewW * 0.85));
-    SimH := Max(120, Round(ViewH * 0.85));
+    ResScale := Min(FGLMaxTexSize / SimW, FGLMaxTexSize / SimH);
+    SimW := Max(160, Round(SimW * ResScale));
+    SimH := Max(120, Round(SimH * ResScale));
   end;
   if FCameraMoving then
   begin
@@ -9251,9 +9406,9 @@ begin
   FHeightPBOIndex := 0;
   FSurfPBOIndex := 0;
   FBedPBOIndex := 0;
-  FHeightHasData := False;
-  FSurfHasData := False;
-  FBedHasData := False;
+  FHeightFilled := 0;
+  FSurfFilled := 0;
+  FBedFilled := 0;
   FHeightValid := False;
   SetLength(FHeightMap, FGridX * FGridZ);
   if Length(FHeightMap) > 0 then
@@ -9266,6 +9421,7 @@ begin
     FillChar(FBedMap[0], Length(FBedMap), 0);
   FMinimapImage := nil;
   FMinimapDirty := True;
+
 
   // fresh world: the visibility grid starts unexplored again
   SetLength(FFogCells, 0);
@@ -9282,8 +9438,17 @@ begin
     ResetBrickOccupancy;
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
+  { Fog grid: resized for the new active region (UpdateFogGrid uploads the
+    full active prefix through glBufferSubData). }
+  if FFogBuf <> 0 then
+  begin
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, FFogBuf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(((FGridX + FOG_CELL - 1) div FOG_CELL) * ((FGridZ + FOG_CELL - 1) div FOG_CELL)) * 4, nil, GL_DYNAMIC_COPY);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+  end;
   FTreeCount := 0;   // the tree anchors of the old arena are void
-
+  FFxDirty := True;
+  FTreesDirty := True;
   FArenaSeed := ArenaRandom(1000);
   FGame.SetWorld(FGridX, FGridY, FGridZ);
   FParamLock.Acquire;
@@ -9395,7 +9560,7 @@ begin
     FCpuBlastData[3 + I * 3] := Cardinal(B.Force);
   end;
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, FCpuBlastBuf);
-  glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt((1 + Cnt * 3) * 4), @FCpuBlastData[0], GL_DYNAMIC_COPY);
+  glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, NativeInt((1 + Cnt * 3) * 4), @FCpuBlastData[0]);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
   // full stamp list: team debris cubes + wreck debris +
@@ -9474,7 +9639,7 @@ begin
   if not Result then
     Exit;
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, FUnitStampBuf);
-  glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt((2 + (ClearCnt + WriteCnt) * 4) * 4), @FStampData[0], GL_DYNAMIC_COPY);
+  glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, NativeInt((2 + (ClearCnt + WriteCnt) * 4) * 4), @FStampData[0]);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 end;
 { Dispatches the UNITS compute pass (clear phase, then write phase) onto the
@@ -9789,7 +9954,7 @@ begin
   if Cnt > 0 then
   begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FSdfUnitBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * SDF_UNIT_FLOATS * 4), @FSdfUnitData[0], GL_DYNAMIC_COPY);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, NativeInt(Cnt * SDF_UNIT_FLOATS * 4), @FSdfUnitData[0]);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
@@ -9807,6 +9972,9 @@ var
   TM: TSbxTrackMark;
   DP: TSbxDustPuff;
 begin
+  if not FFxDirty then
+    Exit;
+  FFxDirty := False;
   FillChar(FFxData[0], SizeOf(FFxData), 0);
   Cnt := FGame.TrackCount;
   if Cnt > FX_TRACK_MAX then
@@ -9839,7 +10007,7 @@ begin
     FFxData[FX_DUST_BASE + 1 + I * FX_REC_FLOATS + 6] := 0;
   end;
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, FFxBuf);
-  glBufferData(GL_SHADER_STORAGE_BUFFER, SizeOf(FFxData), @FFxData[0], GL_DYNAMIC_COPY);
+  glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, SizeOf(FFxData), @FFxData[0]);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 end;
 { Uploads the live point flashes of the game layer pool into the flash
@@ -9931,6 +10099,10 @@ var
   I, Cnt: Integer;
   T: TSBXTree;
 begin
+  glUniform1i(FLocR_TreeCount, FTreeCount);
+  if not FTreesDirty then
+    Exit;
+  FTreesDirty := False;
   Cnt := FGame.TreeCount;
   if Cnt > MAX_TREES then
     Cnt := MAX_TREES;
@@ -9954,7 +10126,7 @@ begin
   if Cnt > 0 then
   begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FTreeBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * TREE_FLOATS * 4), @FTreeData[0], GL_DYNAMIC_COPY);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, NativeInt(Cnt * TREE_FLOATS * 4), @FTreeData[0]);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
@@ -10004,7 +10176,7 @@ begin
   if Cnt > 0 then
   begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FProjTrailBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * PROJ_TRAIL_FLOATS * 4), @FProjTrailData[0], GL_DYNAMIC_COPY);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, NativeInt(Cnt * PROJ_TRAIL_FLOATS * 4), @FProjTrailData[0]);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
@@ -10340,7 +10512,7 @@ begin
   if Cnt > 0 then
   begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FModelXfBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * MODEL_XF_FLOATS * 4), @FModelXfData[0], GL_DYNAMIC_COPY);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, NativeInt(Cnt * MODEL_XF_FLOATS * 4), @FModelXfData[0]);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
@@ -10510,7 +10682,7 @@ end;
 
 function TSkiaCatlingCommando3D.PropCloudSlotFor(const APath: string): Integer;
 var
-  Cnt: Integer;
+  I, Cnt: Integer;
   Rad: Single;
 begin
   { self-locking (the critical section re-enters the owning thread, so a
@@ -10540,6 +10712,18 @@ begin
     FPropCloudPts[Result] := Cnt;
     FPropCloudRadius[Result] := Rad;
     FPropCloudDirty := True;
+    { Re-point every alive prop that still matches the registered path and
+      drop the ones whose cached slot now serves a different model
+      (round-robin eviction); AppendPropModelRecords then resolves each
+      slot in O(1). }
+    for I := 0 to High(FPlacedProps) do
+      if FPlacedProps[I].Alive then
+      begin
+        if SameText(FPlacedProps[I].ModelPath, APath) then
+          FPlacedProps[I].CloudSlot := Result
+        else if FPlacedProps[I].CloudSlot = Result then
+          FPlacedProps[I].CloudSlot := -1;
+      end;
   finally
     FParamLock.Release;
   end;
@@ -10632,11 +10816,12 @@ begin
   FPlacedProps[N].HP := FPlacedProps[N].MaxHP;
   FPlacedProps[N].Selected := False;
   FPlacedProps[N].Alive := True;
+  FPlacedProps[N].CloudSlot := Slot;
 end;
 
 procedure TSkiaCatlingCommando3D.AppendPropModelRecords(var Cnt: Integer);
 var
-  I, K, Slot: Integer;
+  I, Slot: Integer;
   Placing: Boolean;
   SelPath: string;
   AX, AY, AZ: Single;
@@ -10689,14 +10874,8 @@ begin
         Break;
       if not FPlacedProps[I].Alive then
         Continue;
-      Slot := -1;
-      for K := 0 to PROP_CLOUD_SLOTS - 1 do
-        if (FPropCloudPath[K] <> '') and SameText(FPropCloudPath[K], FPlacedProps[I].ModelPath) then
-        begin
-          Slot := K;
-          Break;
-        end;
-      if (Slot < 0) or (FPropCloudPts[Slot] <= 0) then
+      Slot := FPlacedProps[I].CloudSlot;
+      if (Slot < 0) or (Slot >= PROP_CLOUD_SLOTS) or (FPropCloudPts[Slot] <= 0) then
         Continue;   // cache slot not registered - placement / import fills it
       if FPlacedProps[I].MaxHP > 0 then
         HPFrac := ClampF(FPlacedProps[I].HP / FPlacedProps[I].MaxHP, 0.0, 1.0)
@@ -10754,8 +10933,9 @@ begin
     if Cnt >= MAX_SHADOW_RECS then
       Break;
     U := FGame.Units[I];
-    if U.Dying then
+    if U.Dying or (U.Kind = sukTank) then
       Continue;
+
     { interior cockpit view: the controlled heli casts no contact shadow -
       the dark ellipse directly beneath the cockpit camera would sit in
       the middle of the forward view }
@@ -10803,7 +10983,7 @@ begin
   if Cnt > 0 then
   begin
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FShadowBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(Cnt * SHADOW_REC_FLOATS * 4), @FShadowData[0], GL_DYNAMIC_COPY);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, NativeInt(Cnt * SHADOW_REC_FLOATS * 4), @FShadowData[0]);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
   end;
 end;
@@ -10929,7 +11109,7 @@ begin
     FFogUpload[I * 4 + 3] := 0;
   end;
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, FFogBuf);
-  glBufferData(GL_SHADER_STORAGE_BUFFER, NativeInt(FW * FD * 4), @FFogUpload[0], GL_DYNAMIC_COPY);
+  glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, NativeInt(FW * FD * 4), @FFogUpload[0]);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 end;
 { Chase camera of the directly controlled unit. Returns False while
@@ -12103,10 +12283,11 @@ var
   PropPlacing: Boolean;
   PAX, PAY, PAZ, Dep, Ppxu, RR, DX, DY, DZ: Single;
 begin
-  Paint := TSkPaint.Create(TSkPaintStyle.Fill);
-  Paint.AntiAlias := True;
+  EnsureOverlayCache;
+  Paint := FOverlayPaint;
+  Paint.Style := TSkPaintStyle.Fill;
   // small font of the BURIED status tags
-  SmallFont2 := TSkFont.Create(TSkTypeface.MakeDefault, 9);
+  SmallFont2 := FOverlayFont9;
 
   // open world size dropdown: drawn on top of the play field
   DrawWorldCombo(ACanvas, ViewW, ViewH);
@@ -12121,8 +12302,8 @@ begin
   // ---- VICTORY banner over the completed level ------------------------------
   if FGame.VictoryTimer > 0 then
   begin
-    BigFont := TSkFont.Create(TSkTypeface.MakeDefault, 30);
-    MidFont := TSkFont.Create(TSkTypeface.MakeDefault, 13);
+    BigFont := FOverlayFont30;
+    MidFont := FOverlayFont13;
     Banner := RectF(ViewW * 0.5 - 150, ViewH * 0.5 - 52, ViewW * 0.5 + 150, ViewH * 0.5 + 52);
     Paint.Style := TSkPaintStyle.Fill;
     Paint.Color := $B8101418;
@@ -12145,8 +12326,8 @@ begin
   // ---- YOU LOST banner over the failed level --------------------------------
   if FGame.LostTimer > 0 then
   begin
-    BigFont := TSkFont.Create(TSkTypeface.MakeDefault, 30);
-    MidFont := TSkFont.Create(TSkTypeface.MakeDefault, 13);
+    BigFont := FOverlayFont30;
+    MidFont := FOverlayFont13;
     Banner := RectF(ViewW * 0.5 - 150, ViewH * 0.5 - 52, ViewW * 0.5 + 150, ViewH * 0.5 + 52);
     Paint.Style := TSkPaintStyle.Fill;
     Paint.Color := $B8101418;
@@ -12786,24 +12967,29 @@ begin
   glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
   glBindTexture(GL_TEXTURE_2D, 0);
   FHeightPBOIndex := FHeightPBOIndex xor 1;
-  FHeightHasData := True;
+  FHeightPBOIndex := (FHeightPBOIndex + 1) mod 3;
+  if FHeightFilled < 2 then
+    Inc(FHeightFilled);
   glBindTexture(GL_TEXTURE_2D, FSurfaceTex);
   glBindBuffer(GL_PIXEL_PACK_BUFFER, FSurfPBOs[FSurfPBOIndex]);
   glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nil);
   glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
   glBindTexture(GL_TEXTURE_2D, 0);
-  FSurfPBOIndex := FSurfPBOIndex xor 1;
-  FSurfHasData := True;
+  FSurfPBOIndex := (FSurfPBOIndex + 1) mod 3;
+  if FSurfFilled < 2 then
+    Inc(FSurfFilled);
   glBindTexture(GL_TEXTURE_2D, FBedTex);
   glBindBuffer(GL_PIXEL_PACK_BUFFER, FBedPBOs[FBedPBOIndex]);
   glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nil);
   glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
   glBindTexture(GL_TEXTURE_2D, 0);
-  FBedPBOIndex := FBedPBOIndex xor 1;
-  FBedHasData := True;
+  FBedPBOIndex := (FBedPBOIndex + 1) mod 3;
+  if FBedFilled < 2 then
+    Inc(FBedFilled);
   FHeightValid := False;   // the next tick's readback re-validates it
   FMinimapImage := nil;
   FMinimapDirty := True;
+
 end;
 
 function TSkiaCatlingCommando3D.SaveMapToFile(const APath: string): Boolean;
@@ -13159,6 +13345,7 @@ begin
             FPlacedProps[N].HP := FPlacedProps[N].MaxHP;
           FPlacedProps[N].Selected := False;
           FPlacedProps[N].Alive := True;
+          FPlacedProps[N].CloudSlot := Slot;
           Inc(Loaded);
         end;
     if Missing > 0 then

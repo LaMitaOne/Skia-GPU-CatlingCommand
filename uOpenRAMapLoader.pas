@@ -138,6 +138,7 @@ var
   Actors: TList<TOpenRAActor>;
   InActors: Boolean;
   HasActor: Boolean;
+  ActorIndent: Integer;
   CurActor: TOpenRAActor;
   Line, Trimmed, Key, Val: string;
   Indent, ColonPos: Integer;
@@ -156,6 +157,7 @@ begin
   try
     InActors := False;
     HasActor := False;
+    ActorIndent := -1;
     CurActor := Default(TOpenRAActor);
 
     for Line in Lines do
@@ -169,6 +171,7 @@ begin
       begin
         FlushActor;
         InActors := SameText(Trimmed, 'Actors:');
+        ActorIndent := -1;
         ColonPos := Pos(':', Trimmed);
         if ColonPos <= 0 then
           Continue;
@@ -194,12 +197,15 @@ begin
       end
       else if InActors then
       begin
-        if Indent = 1 then
+        if ActorIndent < 0 then
+          ActorIndent := Indent;
+
+        if Indent = ActorIndent then
         begin
           FlushActor;
           HasActor := True;
         end
-        else if HasActor then
+        else if HasActor and (Indent > ActorIndent) then
         begin
           ColonPos := Pos(':', Trimmed);
           if ColonPos <= 0 then
@@ -223,6 +229,7 @@ begin
     Actors.Free;
   end;
 end;
+
 
 function ParseMapBin(const BinBytes: TBytes; var Data: TOpenRAMapData; out ErrMsg: string): Boolean;
 const
