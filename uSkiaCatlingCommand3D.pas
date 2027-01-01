@@ -182,7 +182,7 @@ const
     sukSoldier of a modelled side ride the ModelXf SSBO (binding 17,
     16 floats per record). The pass splats the points depth-tested
     against the voxel terrain after SRC_RENDER wrote the image. }
-  MAX_MODEL_PTS = 2000;         // point budget per side (decimated above)
+  MAX_MODEL_PTS = 12000;         // point budget per side (decimated above)
   MODEL_PT_FLOATS = 8;
   MAX_MODEL_UNITS = 2000;       // living modelled soldiers per frame
   MODEL_XF_FLOATS = 16;
@@ -1871,7 +1871,6 @@ begin
   FPBOSize := 0;
   FPBOIndex := 0;
   FPBOFilled := 0;
-
   FPickFilled := 0;
 
   FPickIndex := 0;
@@ -4851,7 +4850,6 @@ begin
     if FHeightFilled < 2 then
       Inc(FHeightFilled);
   end;
-
   // surface material id of the same topmost voxel (minimap colours)
   if FSurfPBOs[FSurfPBOIndex] <> 0 then
   begin
@@ -4864,7 +4862,6 @@ begin
     if FSurfFilled < 2 then
       Inc(FSurfFilled);
   end;
-
   // water bed Y of the column (A* water-depth rules)
   if FBedPBOs[FBedPBOIndex] <> 0 then
   begin
@@ -4939,10 +4936,8 @@ begin
     @FnDeleteSync := wglGetProcAddress('glDeleteSync');
   end;
   EnsureOutputTexture(SimW, SimH);
-
   if FOccTex = 0 then
     Exit;
-
   if FPBOFilled >= 2 then
   begin
     ReadSlot := (FPBOIndex + 1) mod 3;
@@ -4969,7 +4964,6 @@ begin
       glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     end;
   end;
-
   if FPickFilled >= 2 then
   begin
     glBindBuffer(GL_PIXEL_PACK_BUFFER, FPickPBOs[(FPickIndex + 1) mod 3]);
@@ -4982,7 +4976,6 @@ begin
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     UpdatePickFromData;
   end;
-
   FParamLock.Acquire;
   try
     FYaw := FYaw + (FYawTgt - FYaw) * 0.22;
@@ -4998,7 +4991,6 @@ begin
   finally
     FParamLock.Release;
   end;
-
   if (FControlCam = 2) or (not ComputeChaseCamera(Eye, Fwd, Right, UpV)) then
   begin
     if (FControlCam = 2) or (FMode = sbmHeli) then
@@ -5014,7 +5006,6 @@ begin
   FCamTanY := TanY;
   FCamTanX := TanY * SimW / Max(SimH, 1);
   FGame.SetAudioListener((Eye.X - FBoxMinX) / VOXEL_WORLD, (Eye.Y - FBoxMinY) / VOXEL_WORLD, (Eye.Z - FBoxMinZ) / VOXEL_WORLD, Right.X, Right.Z);
-
   Bar := ComputeToolbar(ViewW, ViewH);
   FParamLock.Acquire;
   try
@@ -5059,7 +5050,6 @@ begin
     CurWY := FBoxMinY + (CY + 0.5) * VOXEL_WORLD;
     CurWZ := FBoxMinZ + (CZ + 0.5) * VOXEL_WORLD;
   end;
-
   glUseProgram(FRenderProgram);
   glBindImageTexture(0, FOutputTex, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA8);
   glBindImageTexture(1, FOccTex, 0, 1, 0, GL_READ_ONLY, GL_R8UI);
@@ -5132,16 +5122,13 @@ begin
   if FBrickBuf <> 0 then
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, FBrickBuf);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, FProjTrailBuf);
-
   glDispatchCompute((SimW + 15) div 16, (SimH + 15) div 16, 1);
-
   glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT or GL_SHADER_STORAGE_BARRIER_BIT or GL_TEXTURE_FETCH_BARRIER_BIT);
   UploadShadows(Eye, Fwd);
   if FShadowCount > 0 then
     RunShadowPass(Eye, Fwd, Right, UpV, SimW, SimH, SettingsLocal.TimeOfDay);
   if FModelSplatTotal > 0 then
     RunModelSplatPass(Eye, Fwd, Right, UpV, SimW, SimH, FogOn, ATime);
-
   glBindBuffer(GL_COPY_READ_BUFFER, FPickBuf);
   glBindBuffer(GL_COPY_WRITE_BUFFER, FPickPBOs[FPickIndex]);
   glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, PICK_DATA_BYTES);
@@ -5150,7 +5137,6 @@ begin
   FPickIndex := (FPickIndex + 1) mod 3;
   if FPickFilled < 2 then
     Inc(FPickFilled);
-
   if (ImgFences[FPBOIndex] <> nil) and Assigned(FnDeleteSync) then
   begin
     FnDeleteSync(ImgFences[FPBOIndex]);
@@ -5164,7 +5150,6 @@ begin
   glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
   if Assigned(FnFenceSync) then
     ImgFences[FPBOIndex] := FnFenceSync(SYNC_GPU_COMMANDS_COMPLETE, 0);
-
   FPBOIndex := (FPBOIndex + 1) mod 3;
   if FPBOFilled < 2 then
     Inc(FPBOFilled);

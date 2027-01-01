@@ -35,7 +35,7 @@ unit Yutani.MeshLoader;
 interface
 
 uses
-  System.SysUtils, System.Classes, System.Types, System.Math,
+  System.SysUtils, System.Classes, System.Types, System.Math, System.IOUtils, System.Skia,
   System.Math.Vectors, System.JSON, System.Generics.Collections;
 
 type
@@ -962,6 +962,7 @@ var
   WeightsFlat, Times: TArray<Single>;
   NumTargets, FrameCount: Integer;
   Seq: TVertexFrameSequence;
+  TexArr, ImgArr: TJSONArray;
 
   function ReadVec3Accessor(AAccIndex: Integer; out AVecs: TArray<TPoint3D>): Boolean;
   var
@@ -1201,6 +1202,285 @@ var
     end;
   end;
 
+  type
+    TColor4f = record
+      R, G, B, A: Single;
+    end;
+    TDecodedTex = record
+      Loaded: Boolean;
+      Width, Height: Integer;
+      Pixels: TArray<Cardinal>; // $AARRGGBB
+    end;
+  var
+    MatTextures: TArray<TDecodedTex>;
+
+  function PackARGB(R, G, B, A: Single): Cardinal;
+  var
+    CR, CG, CB, CA: Byte;
+  begin
+    CR := Round(EnsureRange(R, 0.0, 1.0) * 255.0);
+    CG := Round(EnsureRange(G, 0.0, 1.0) * 255.0);
+    CB := Round(EnsureRange(B, 0.0, 1.0) * 255.0);
+    CA := Round(EnsureRange(A, 0.0, 1.0) * 255.0);
+    Result := (Cardinal(CA) shl 24) or (Cardinal(CR) shl 16) or
+              (Cardinal(CG) shl 8) or Cardinal(CB);
+  end;
+
+  function UnpackARGB(C: Cardinal): TColor4f;
+  begin
+    Result.A := ((C shr 24) and $FF) / 255.0;
+    Result.R := ((C shr 16) and $FF) / 255.0;
+    Result.G := ((C shr 8) and $FF) / 255.0;
+    Result.B := (C and $FF) / 255.0;
+  end;
+
+  function DecodeSkImageToTex(const AImg: ISkImage): TDecodedTex;
+  var
+    Info: TSkImageInfo;
+    Raw: TBytes;
+    I, PxCount: Integer;
+    R, G, B, A: Byte;
+  begin
+    Result := Default(TDecodedTex);
+    if (AImg = nil) or (AImg.Width <= 0) or (AImg.Height <= 0) then
+      Exit;
+    Info := TSkImageInfo.Create(AImg.Width, AImg.Height,
+      TSkColorType.RGBA8888, TSkAlphaType.Unpremul);
+    SetLength(Raw, AImg.Width * AImg.Height * 4);
+    if not AImg.ReadPixels(Info, @Raw[0], AImg.Width * 4, 0, 0) then
+      Exit;
+    Result.Loaded := True;
+    Result.Width := AImg.Width;
+    Result.Height := AImg.Height;
+    PxCount := AImg.Width * AImg.Height;
+    SetLength(Result.Pixels, PxCount);
+    for I := 0 to PxCount - 1 do
+    begin
+      R := Raw[I * 4];
+      G := Raw[I * 4 + 1];
+      B := Raw[I * 4 + 2];
+      A := Raw[I * 4 + 3];
+      Result.Pixels[I] := (Cardinal(A) shl 24) or (Cardinal(R) shl 16) or
+                          (Cardinal(G) shl 8) or Cardinal(B);
+    end;
+  end;
+
+  procedure PreloadMaterialTextures;
+  var
+    MI, TexIdx, ImgIdx, BVIdx, Offs, Len: Integer;
+    MatO, PbrO, BctO, TexO, ImgO, BVO: TJSONObject;
+    Uri, FullPath: string;
+    Slice: TBytes;
+    Img: ISkImage;
+  begin
+    if MatsArr = nil then
+      Exit;
+    SetLength(MatTextures, MatsArr.Count);
+    for MI := 0 to MatsArr.Count - 1 do
+    begin
+      MatTextures[MI] := Default(TDecodedTex);
+      MatO := JObj(MatsArr.Items[MI]);
+      PbrO := JObj(MatO.FindValue('pbrMetallicRoughness'));
+      if PbrO = nil then
+        Continue;
+      BctO := JObj(PbrO.FindValue('baseColorTexture'));
+      TexIdx := JInt(BctO, 'index', -1);
+      if (TexIdx < 0) or (TexArr = nil) or (TexIdx >= TexArr.Count) then
+        Continue;
+      TexO := JObj(TexArr.Items[TexIdx]);
+      ImgIdx := JInt(TexO, 'source', -1);
+      if (ImgIdx < 0) or (ImgArr = nil) or (ImgIdx >= ImgArr.Count) then
+        Continue;
+      ImgO := JObj(ImgArr.Items[ImgIdx]);
+      if ImgO = nil then
+        Continue;
+      Img := nil;
+      Uri := JStr(ImgO, 'uri', '');
+      if (Uri <> '') and (not Uri.StartsWith('data:', True)) then
+      begin
+        FullPath := TPath.Combine(ExtractFilePath(AFileName),
+          StringReplace(Uri, '/', PathDelim, [rfReplaceAll]));
+        if FileExists(FullPath) then
+          Img := TSkImage.MakeFromEncodedFile(FullPath);
+      end
+      else
+      begin
+        BVIdx := JInt(ImgO, 'bufferView', -1);
+        if (BVIdx >= 0) and (BVIdx < BVArr.Count) then
+        begin
+          BVO := JObj(BVArr.Items[BVIdx]);
+          Offs := JInt(BVO, 'byteOffset', 0);
+          Len := JInt(BVO, 'byteLength', 0);
+          if (Len > 0) and (BinStart + Offs + Len <= MS.Size) then
+          begin
+            SetLength(Slice, Len);
+            MS.Position := BinStart + Offs;
+            MS.ReadBuffer(Slice[0], Len);
+            Img := TSkImage.MakeFromEncoded(Slice);
+          end;
+        end;
+      end;
+      MatTextures[MI] := DecodeSkImageToTex(Img);
+    end;
+  end;
+
+  function ReadVec2Accessor(AAccIndex: Integer; out AUVs: TArray<TPointF>): Boolean;
+  var
+    Acc, BV: TJSONObject;
+    BVIndex, Count, ByteOffset, Stride, I, ElemCount, RawLen: Integer;
+    Avail: Int64;
+    Raw: TBytes;
+    U, V: Single;
+  begin
+    Result := False;
+    AUVs := nil;
+    if (AAccIndex < 0) or (AccArr = nil) or (AAccIndex >= AccArr.Count) then
+      Exit;
+    Acc := JObj(AccArr.Items[AAccIndex]);
+    if JInt(Acc, 'componentType', 0) <> 5126 then
+      Exit;
+    Count := JInt(Acc, 'count', 0);
+    BVIndex := JInt(Acc, 'bufferView', -1);
+    if (Count <= 0) or (BVIndex < 0) or (BVIndex >= BVArr.Count) then
+      Exit;
+    BV := JObj(BVArr.Items[BVIndex]);
+    ByteOffset := JInt(BV, 'byteOffset', 0) + JInt(Acc, 'byteOffset', 0);
+    Stride := Max(8, JInt(BV, 'byteStride', 8));
+    Avail := MS.Size - (BinStart + ByteOffset);
+    if Avail >= 8 then
+      ElemCount := Min(Count, Integer((Avail - 8) div Stride) + 1)
+    else
+      ElemCount := 0;
+    if ElemCount <= 0 then
+      Exit;
+    SetLength(AUVs, Count);
+    RawLen := (ElemCount - 1) * Stride + 8;
+    SetLength(Raw, RawLen);
+    MS.Position := BinStart + ByteOffset;
+    MS.ReadBuffer(Raw[0], RawLen);
+    for I := 0 to ElemCount - 1 do
+    begin
+      Move(Raw[I * Stride], U, 4);
+      Move(Raw[I * Stride + 4], V, 4);
+      AUVs[I] := PointF(U, V);
+    end;
+    Result := True;
+  end;
+
+  function ReadColor0Accessor(AAccIndex: Integer; out ACols: TArray<TColor4f>): Boolean;
+  var
+    Acc, BV: TJSONObject;
+    BVIndex, Count, ByteOffset, CompType, NumComps, CompSize, MinStride,
+      Stride, I, ElemCount, RawLen, BaseOff: Integer;
+    AccType: string;
+    Avail: Int64;
+    Raw: TBytes;
+    U8: Byte;
+    U16: Word;
+    F: Single;
+  begin
+    Result := False;
+    ACols := nil;
+    if (AAccIndex < 0) or (AccArr = nil) or (AAccIndex >= AccArr.Count) then
+      Exit;
+    Acc := JObj(AccArr.Items[AAccIndex]);
+    AccType := JStr(Acc, 'type', '');
+    if AccType = 'VEC4' then
+      NumComps := 4
+    else if AccType = 'VEC3' then
+      NumComps := 3
+    else
+      Exit;
+    CompType := JInt(Acc, 'componentType', 0);
+    case CompType of
+      5121: CompSize := 1;
+      5123: CompSize := 2;
+      5126: CompSize := 4;
+    else
+      Exit;
+    end;
+    Count := JInt(Acc, 'count', 0);
+    BVIndex := JInt(Acc, 'bufferView', -1);
+    if (Count <= 0) or (BVIndex < 0) or (BVIndex >= BVArr.Count) then
+      Exit;
+    BV := JObj(BVArr.Items[BVIndex]);
+    ByteOffset := JInt(BV, 'byteOffset', 0) + JInt(Acc, 'byteOffset', 0);
+    MinStride := NumComps * CompSize;
+    Stride := Max(MinStride, JInt(BV, 'byteStride', MinStride));
+    Avail := MS.Size - (BinStart + ByteOffset);
+    if Avail >= MinStride then
+      ElemCount := Min(Count, Integer((Avail - MinStride) div Stride) + 1)
+    else
+      ElemCount := 0;
+    if ElemCount <= 0 then
+      Exit;
+    SetLength(ACols, Count);
+    RawLen := (ElemCount - 1) * Stride + MinStride;
+    SetLength(Raw, RawLen);
+    MS.Position := BinStart + ByteOffset;
+    MS.ReadBuffer(Raw[0], RawLen);
+    for I := 0 to ElemCount - 1 do
+    begin
+      BaseOff := I * Stride;
+      ACols[I].A := 1.0;
+      case CompType of
+        5121:
+          begin
+            Move(Raw[BaseOff], U8, 1); ACols[I].R := U8 / 255.0;
+            Move(Raw[BaseOff + 1], U8, 1); ACols[I].G := U8 / 255.0;
+            Move(Raw[BaseOff + 2], U8, 1); ACols[I].B := U8 / 255.0;
+            if NumComps = 4 then
+            begin
+              Move(Raw[BaseOff + 3], U8, 1); ACols[I].A := U8 / 255.0;
+            end;
+          end;
+        5123:
+          begin
+            Move(Raw[BaseOff], U16, 2); ACols[I].R := U16 / 65535.0;
+            Move(Raw[BaseOff + 2], U16, 2); ACols[I].G := U16 / 65535.0;
+            Move(Raw[BaseOff + 4], U16, 2); ACols[I].B := U16 / 65535.0;
+            if NumComps = 4 then
+            begin
+              Move(Raw[BaseOff + 6], U16, 2); ACols[I].A := U16 / 65535.0;
+            end;
+          end;
+      else
+        begin
+          Move(Raw[BaseOff], F, 4); ACols[I].R := F;
+          Move(Raw[BaseOff + 4], F, 4); ACols[I].G := F;
+          Move(Raw[BaseOff + 8], F, 4); ACols[I].B := F;
+          if NumComps = 4 then
+          begin
+            Move(Raw[BaseOff + 12], F, 4); ACols[I].A := F;
+          end;
+        end;
+      end;
+    end;
+    Result := True;
+  end;
+
+  function SampleTexRepeat(const ATex: TDecodedTex; AU, AV: Single): TColor4f;
+  var
+    PX, PY: Integer;
+  begin
+    Result.R := 1.0;
+    Result.G := 1.0;
+    Result.B := 1.0;
+    Result.A := 1.0;
+    if not ATex.Loaded then
+      Exit;
+    AU := Frac(AU);
+    if AU < 0.0 then
+      AU := AU + 1.0;
+    AV := Frac(AV);
+    if AV < 0.0 then
+      AV := AV + 1.0;
+    PX := EnsureRange(Round(AU * (ATex.Width - 1)), 0, ATex.Width - 1);
+    PY := EnsureRange(Round(AV * (ATex.Height - 1)), 0, ATex.Height - 1);
+    Result := UnpackARGB(ATex.Pixels[PY * ATex.Width + PX]);
+  end;
+
+
   function ReadPrimBaseColor(APrim: TJSONObject): Cardinal;
   var
     LMatIdx: Integer;
@@ -1260,7 +1540,13 @@ var
     LHash: Cardinal;
     LPosSample, LNormSample: TPoint3D;
     LMeshName: string;
-   LBaseCol: Cardinal;
+    LBaseCol: Cardinal;
+    LUVs: TArray<TPointF>;
+    LVertCols: TArray<TColor4f>;
+    LHasUV, LHasCol0: Boolean;
+    LMatIdx: Integer;
+    LFactor, LVCol, LTCol: TColor4f;
+    LUS, LVS: Single;
   begin
     if (AMeshIdx < 0) or (MeshesArr = nil) or (AMeshIdx >= MeshesArr.Count) then
       Exit;
@@ -1271,11 +1557,6 @@ var
       LMeshName := MeshNameList[AMeshIdx]
     else
       LMeshName := '';
-    { When the UI passes an explicit IncludeNames list (user ticked parts in
-      the controls panel), the per-part include filter wins and the automatic
-      ExcludeKeywords list is bypassed - so a user can actually re-include
-      "hair", "teeth", ... by ticking them. Empty IncludeNames keeps the
-      default auto-exclude behaviour (drop hair/fur/mouth...). }
     if Length(AOptions.IncludeNames) > 0 then
     begin
       if not (IsIncluded(ANodeName, AOptions.IncludeNames) or IsIncluded(LMeshName, AOptions.IncludeNames)) then
@@ -1300,8 +1581,6 @@ var
         Continue;
       if not ReadVec3Accessor(LPosAcc, LPos) then
         Continue;
-      { One decoded index list serves both the normal recompute and the
-        surface sampling below. }
       LIdxAcc := JInt(LPrim, 'indices', -1);
       LHasIdx := ReadIndices(LIdxAcc, LIdxList) and (Length(LIdxList) >= 3);
       LNormAcc := JInt(LAttr, 'NORMAL', -1);
@@ -1317,6 +1596,11 @@ var
 
       LBase := Points.Count;
       LBaseCol := ReadPrimBaseColor(LPrim);
+      LFactor := UnpackARGB(LBaseCol);
+      LMatIdx := JInt(LPrim, 'material', -1);
+      LHasUV := ReadVec2Accessor(JInt(LAttr, 'TEXCOORD_0', -1), LUVs);
+      LHasCol0 := ReadColor0Accessor(JInt(LAttr, 'COLOR_0', -1), LVertCols);
+
       LRec.BaseStart := LBase;
       LRec.Count := Length(LPos);
       LRec.TargetDeltas := nil;
@@ -1329,7 +1613,18 @@ var
           LPt.Normal := TransformNormal(AWorld, LNorm[LTgt])
         else
           LPt.Normal := TPoint3D.Create(0, 0, 1);
-        LPt.Color := LBaseCol;
+        LVCol.R := 1.0; LVCol.G := 1.0; LVCol.B := 1.0; LVCol.A := 1.0;
+        if LHasCol0 and (LTgt <= High(LVertCols)) then
+          LVCol := LVertCols[LTgt];
+        LTCol.R := 1.0; LTCol.G := 1.0; LTCol.B := 1.0; LTCol.A := 1.0;
+        if LHasUV and (LTgt <= High(LUVs)) and
+           (LMatIdx >= 0) and (LMatIdx <= High(MatTextures)) then
+          LTCol := SampleTexRepeat(MatTextures[LMatIdx], LUVs[LTgt].X, LUVs[LTgt].Y);
+        LPt.Color := PackARGB(
+          LVCol.R * LTCol.R * LFactor.R,
+          LVCol.G * LTCol.G * LFactor.G,
+          LVCol.B * LTCol.B * LFactor.B,
+          LVCol.A * LTCol.A * LFactor.A);
         LPt.GroupTag := Cardinal(AMeshIdx);
         LPt.BodyPart := bpUnknown;
         Points.Add(LPt);
@@ -1356,7 +1651,6 @@ var
         end;
         if LTotalArea > 1e-6 then
         begin
-          { Deterministic LCG keeps triangle fill stable across reloads. }
           LHash := $9E3779B9;
           for LTI := 0 to LTriCnt - 1 do
           begin
@@ -1378,6 +1672,29 @@ var
                 LV := 1.0 - LV;
               end;
               LW := 1.0 - LU - LV;
+              LVCol.R := 1.0; LVCol.G := 1.0; LVCol.B := 1.0; LVCol.A := 1.0;
+              if LHasCol0 and (LI0 <= High(LVertCols)) and
+                 (LI1 <= High(LVertCols)) and (LI2 <= High(LVertCols)) then
+              begin
+                LVCol.R := LVertCols[LI0].R * LW + LVertCols[LI1].R * LU + LVertCols[LI2].R * LV;
+                LVCol.G := LVertCols[LI0].G * LW + LVertCols[LI1].G * LU + LVertCols[LI2].G * LV;
+                LVCol.B := LVertCols[LI0].B * LW + LVertCols[LI1].B * LU + LVertCols[LI2].B * LV;
+                LVCol.A := LVertCols[LI0].A * LW + LVertCols[LI1].A * LU + LVertCols[LI2].A * LV;
+              end;
+              LTCol.R := 1.0; LTCol.G := 1.0; LTCol.B := 1.0; LTCol.A := 1.0;
+              if LHasUV and (LI0 <= High(LUVs)) and (LI1 <= High(LUVs)) and
+                 (LI2 <= High(LUVs)) and (LMatIdx >= 0) and
+                 (LMatIdx <= High(MatTextures)) then
+              begin
+                LUS := LUVs[LI0].X * LW + LUVs[LI1].X * LU + LUVs[LI2].X * LV;
+                LVS := LUVs[LI0].Y * LW + LUVs[LI1].Y * LU + LUVs[LI2].Y * LV;
+                LTCol := SampleTexRepeat(MatTextures[LMatIdx], LUS, LVS);
+              end;
+              LPt.Color := PackARGB(
+                LVCol.R * LTCol.R * LFactor.R,
+                LVCol.G * LTCol.G * LFactor.G,
+                LVCol.B * LTCol.B * LFactor.B,
+                LVCol.A * LTCol.A * LFactor.A);
               LPosSample := TPoint3D.Create(
                 LPos[LI0].X * LW + LPos[LI1].X * LU + LPos[LI2].X * LV,
                 LPos[LI0].Y * LW + LPos[LI1].Y * LU + LPos[LI2].Y * LV,
@@ -1388,7 +1705,6 @@ var
                 LNorm[LI0].Z * LW + LNorm[LI1].Z * LU + LNorm[LI2].Z * LV);
               LPt.Position := TransformPoint(AWorld, LPosSample);
               LPt.Normal := TransformNormal(AWorld, LNormSample);
-              LPt.Color := LBaseCol;
               LPt.GroupTag := Cardinal(AMeshIdx);
               LPt.BodyPart := bpUnknown;
               Points.Add(LPt);
@@ -1542,6 +1858,10 @@ begin
       AccArr := JArr(Root.FindValue('accessors'));
       BVArr := JArr(Root.FindValue('bufferViews'));
       MatsArr := JArr(Root.FindValue('materials'));
+      TexArr := JArr(Root.FindValue('textures'));
+      ImgArr := JArr(Root.FindValue('images'));
+      PreloadMaterialTextures;
+
       if (MeshesArr = nil) or (AccArr = nil) or (BVArr = nil) then
         Exit;
 
