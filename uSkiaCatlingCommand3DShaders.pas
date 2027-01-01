@@ -2254,18 +2254,25 @@ begin
   Result := Result + '    float age = max(pj[b + 7], 0.0);'#10;
   Result := Result + '    bool enemy = (kindv - 8.0 * floor(kindv * 0.125)) >= 1.0;'#10;
   Result := Result + '    float kind = kindv - (enemy ? 8.0 : 0.0);'#10;
-  Result := Result + '    if (length(vel) < 0.01) continue;'#10;
+  Result := Result + '    float spd = length(vel);'#10;
+  Result := Result + '    if (spd < 0.01) continue;'#10;
   Result := Result + '    float segLen;'#10;
   Result := Result + '    float grav;'#10;
   Result := Result + '    if (kind < 0.5) { segLen = 1.45; grav = 30.0; }'#10;
   Result := Result + '    else if (kind < 1.5) { segLen = 0.90; grav = 18.0; }'#10;
   Result := Result + '    else { segLen = 0.55; grav = 6.0; }'#10;
   Result := Result + '    float span = min(segLen, max(age, 0.08));'#10;
+  Result := Result + '    vec3 midTrail = pos - vel * (span * 0.5) - vec3(0.0, 0.125 * grav * span * span, 0.0);'#10;
+  Result := Result + '    vec3 toMid = midTrail - roVox;'#10;
+  Result := Result + '    float midProj = max(dot(toMid, rdVox), 0.0);'#10;
+  Result := Result + '    float boundR = spd * span * 0.55 + 0.15 * grav * span * span + 4.5;'#10;
+  Result := Result + '    vec3 perp = toMid - rdVox * midProj;'#10;
+  Result := Result + '    if (dot(perp, perp) > boundR * boundR) continue;'#10;
   Result := Result + '    float minD = 1e9;'#10;
   Result := Result + '    float hitAge = 0.0;'#10;
-  Result := Result + '    for (int s = 0; s < 12; s++) {'#10;
-  Result := Result + '      float t0 = span * (float(s) / 12.0);'#10;
-  Result := Result + '      float t1 = span * (float(s + 1) / 12.0);'#10;
+  Result := Result + '    for (int s = 0; s < 6; s++) {'#10;
+  Result := Result + '      float t0 = span * (float(s) / 6.0);'#10;
+  Result := Result + '      float t1 = span * (float(s + 1) / 6.0);'#10;
   Result := Result + '      vec3 p0 = pos - vel * t0 - vec3(0.0, 0.5 * grav * t0 * t0, 0.0);'#10;
   Result := Result + '      vec3 p1 = pos - vel * t1 - vec3(0.0, 0.5 * grav * t1 * t1, 0.0);'#10;
   Result := Result + '      vec3 seg = p1 - p0;'#10;
@@ -2279,6 +2286,7 @@ begin
   Result := Result + '        hitAge = mix(t0, t1, u);'#10;
   Result := Result + '      }'#10;
   Result := Result + '    }'#10;
+  Result := Result + '    if (minD > 6.0) continue;'#10;
   Result := Result + '    float along = clamp(hitAge / segLen, 0.0, 1.0);'#10;
   Result := Result + '    float turb = 0.80 + 0.20 * sin(minD * 4.7 + uTime * 15.0 + float(i))'#10;
   Result := Result + '                         * sin(age * 9.0 - along * 6.0 - float(i) * 2.1);'#10;
@@ -2302,6 +2310,7 @@ begin
   Result := Result + '  }'#10;
   Result := Result + '  return sum;'#10;
   Result := Result + '}'#10;
+
 
   Result := Result + ''#10;
   Result := Result + '// Base albedo per material (the 2D reference palette).'#10;
@@ -2660,17 +2669,19 @@ begin
   Result := Result + '        vec3 w = roVox - noz;'#10;
   Result := Result + '        float bb = dot(rd, v);'#10;
   Result := Result + '        float cc = dot(v, v);'#10;
+  Result := Result + '        if (cc < 1e-5) continue;'#10;
   Result := Result + '        float dd = dot(rd, w);'#10;
   Result := Result + '        float ee = dot(v, w);'#10;
   Result := Result + '        float D = cc - bb * bb;   // rd is normalized (dot(rd, rd) = 1)'#10;
   Result := Result + '        float sc, tc;'#10;
   Result := Result + '        if (D < 1e-6) {'#10;
   Result := Result + '          sc = 0.0;'#10;
-  Result := Result + '          tc = (bb > cc) ? dd / bb : ee / cc;'#10;
+  Result := Result + '          tc = (bb > cc) ? dd / max(abs(bb), 1e-5) : ee / cc;'#10;
   Result := Result + '        } else {'#10;
   Result := Result + '          sc = (bb * ee - cc * dd) / D;'#10;
   Result := Result + '          tc = (ee - bb * dd) / D;'#10;
   Result := Result + '        }'#10;
+
   Result := Result + '        tc = clamp(tc, 0.0, 1.0);   // clamp onto the beam segment'#10;
   Result := Result + '        if (sc < 0.0) sc = 0.0;     // the pixel ray only runs forward'#10;
   Result := Result + '        float beamDist = length((roVox + rd * sc) - (noz + v * tc));'#10;

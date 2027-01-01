@@ -780,6 +780,7 @@ type
     FSpawnPadY: array[0..1] of Integer;
     FSpawnPadValid: array[0..1] of Boolean;
     FModuleOK: array[0..1, 0..2] of Boolean;  // [side, module kind]
+    FSiloHP: array[0..1] of Single;
 
     { serial / cluster id allocators }
     FNextSerial: Integer;
@@ -1549,6 +1550,8 @@ begin
   FHeliMoveSnd := nil;
   FCatMoveSnd := nil;
   StopAllMovementSfx;
+  FSiloHP[0] := 500.0;
+  FSiloHP[1] := 500.0;
 
   FLastExplodeIdx := -1;
   FLastImpactSfxTime := -10.0;
@@ -1638,6 +1641,8 @@ begin
   FGameTime := 0;
   FTick := 0;
   StopAllMovementSfx;
+  FSiloHP[0] := 500.0;
+  FSiloHP[1] := 500.0;
 
   FOnlyBuildCleanup := False;
   FSelectedCount := 0;
@@ -1924,17 +1929,17 @@ function TSandboxGame.SiloIntact(Side: Integer): Boolean;
 var
   CX, CY, CZ: Integer;
 begin
+  if (Side < 0) or (Side > 1) or (FSiloHP[Side] <= 0.0) then
+    Exit(False);
   if not SiloPos(Side, CX, CY, CZ) then
     Exit(False);
   if not FHeightValid then
-    Exit(True); // no terrain data yet - assume intact until proven otherwise
-  // exactly the ONE anchor cell: column top >= BaseH + 1 ...
+    Exit(True);
   Result := HeightAt(CX, CZ) >= CY + SBX_SILO_ANCHOR_DY;
-  // ... and its surface is still wall (sand piled over a buried anchor
-  // cannot launch shells either)
   if Result and FSurfaceValid then
     Result := (FSurface[CX + FGridW * CZ] = SBX_MAT_WALL);
 end;
+
 
 function TSandboxGame.ModuleIntact(Side: Integer; Kind: TSbxModuleKind): Boolean;
 var
@@ -2804,6 +2809,7 @@ var
   CenterDist, Falloff, Dmg, BaseDmg: Single;
   TrunkY: Integer;   // trunk voxel row of the trunk-hit test
   TrunkHit: Boolean;  // blast sphere reaches a trunk voxel
+  SX, SY, SZ: Integer;
 begin
   for I := 0 to FUnits.Count - 1 do
   begin
@@ -2906,6 +2912,19 @@ begin
     if Force >= 6 then
       SpawnTreeFires(Round(T.X), Round(T.Y + T.TrunkH), Round(T.Z), Radius, Force);
   end;
+  for I := 0 to 1 do
+    if (FSiloHP[I] > 0.0) and SiloPos(I, SX, SY, SZ) then
+    begin
+      CenterDist := Sqrt(Sqr(SX + 0.5 - VX) + Sqr(SY + 1.0 - VY) + Sqr(SZ + 0.5 - VZ));
+      if CenterDist <= Radius + 3.0 then
+      begin
+        Falloff := EnsureRange(1.0 - CenterDist / (Radius + 3.0), 0.15, 1.0);
+        FSiloHP[I] := Max(0.0, FSiloHP[I] - 25.0 * Falloff * DmgScale);
+        if FSiloHP[I] <= 0.0 then
+          AddDugCell(SX, SY + SBX_SILO_ANCHOR_DY, SZ);
+      end;
+    end;
+
 end;
 
 procedure TSandboxGame.FireShell(U: TSbxUnit; TX, TY, TZ: Single);
