@@ -24,6 +24,10 @@ v0.4: https://youtu.be/YC0kA5TJYKI
 * **Decoupled background simulation**: Heavy GPU compute and physics stay off the UI thread behind explicit locks, keeping input, camera control, and the Skia HUD responsive even on integrated graphics (tested on a Ryzen 4500U).
 * **Lightweight audio & portable data**: SFX and optional ambience loops stream via `MiniAudio4Delphi`, while placed Build props serialize to compact UTF-8 JSON with relative `Models/` paths. (work in progress)
 
+<img height="250" alt="download" src="https://github.com/user-attachments/assets/6cdccda7-e808-44f3-9dab-179c70079e27" />
+
+512 × 64 × 288 (9,437,184 live 3D falling-sand voxels) running at 40 FPS on integrated graphics — AMD Ryzen 5 4500U.   
+
 
 ## Features
 
