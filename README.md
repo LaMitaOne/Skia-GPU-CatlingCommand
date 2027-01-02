@@ -5,7 +5,7 @@
 
 A 3D falling-sand sandbox and real-time strategy game built with Delphi (FMX), Skia4Delphi, and OpenGL 4.3 compute shaders. Command **Catlings**, **Tanks**, and **Helicopters** across a destructible voxel battlefield, jump straight into any unit with direct control, or just mess around with sand, water, lava, acid, oil, wood, and explosives.  
    
-**Min requirements:** Intel Core m3 (ASUS UX305CA 8gb, dual-core, fanless) :D yea hes doing it still too. (no, not the big maps)      
+**Min requirements:** Intel Core m3 (ASUS UX305CA 8gb(but not needed for cc), dual-core, fanless) :D yea hes doing it still too. (no, not the big maps)      
                
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LaMitaOne/Skia-GPU-CatlingCommando)    
 
